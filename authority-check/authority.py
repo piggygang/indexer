@@ -77,6 +77,9 @@ GENESIS = {
 }
 
 COMMITMENT = "finalized"
+# The System program owns what is left of a closed account that was sent
+# lamports afterwards. Its address is thirty-two zero bytes, by definition.
+SYSTEM_PROGRAM = "1" * 32
 # The only hosts plain http is allowed to, and the only ones no proxy is used for.
 LOOPBACK = ("localhost", "127.0.0.1", "::1")
 # getMultipleAccounts takes 100 keys; an NFT is two of them.
@@ -561,7 +564,7 @@ class Rpc:
             {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}
         ).encode()
         problem = "no attempt made"
-        pause = None
+        pause, behind = None, 0
         for attempt in range(self._attempts):
             if attempt:
                 time.sleep(pause if pause is not None else min(30.0, 1.5**attempt) + random.random())
@@ -604,8 +607,12 @@ class Rpc:
                 if code in self.RETRY_RPC:
                     if code == -32016:
                         # Not overloaded, only a slot or two short of one this
-                        # run has already seen. It catches up in under a second.
-                        pause = 0.5
+                        # run has already seen, and usually there within a
+                        # second. Three quick tries; a node that is still
+                        # behind after that gets the ordinary backoff, or the
+                        # attempts would all be spent before it catches up.
+                        behind += 1
+                        pause = 0.5 if behind <= 3 else None
                     continue
                 raise RpcError(f"{method}: {problem}")
             if "result" not in payload:
@@ -1265,7 +1272,9 @@ def check_core(rpc: Rpc, collection: dict) -> dict:
         except DecodeError as error:
             exceptions.append({"address": asset_address, "problems": [f"asset account: {error}"]})
             continue
-        if asset["update_authority"] != address:
+        if asset["update_authority_type"] != "Collection" or asset["update_authority"] != address:
+            # `Address(c)` decodes to the same address as `Collection(c)`, and
+            # is not a member of anything.
             raise RpcError("getProgramAccounts returned an account its filters exclude")
         hosts[host_of(asset["uri"])] += 1
         own = []
@@ -1323,7 +1332,11 @@ def item_records_in_force(rpc: Rpc, programs: dict, authority: str, records: lis
     The answer is `True`, `False`, or a sentence saying why it could not be
     had. "No" is only ever a metadata account that is gone, or a sound one
     that names another authority; an account that cannot be read is not a no.
-    A record that is itself gone by this read has been revoked and is left out.
+    Gone means exactly three things: no account, an empty account the System
+    program owns (lamports sent to a closed address), or the single zero byte
+    a burn leaves behind. A record that is itself gone by this read has been
+    revoked and is left out; one that is still there with other bytes is not
+    the record that was found, and is not judged at all.
     """
     program = b58decode(programs["token_metadata"])
     in_force = {}
@@ -1335,12 +1348,16 @@ def item_records_in_force(rpc: Rpc, programs: dict, authority: str, records: lis
         )
         for index, (address, data, mint) in enumerate(chunk):
             record, metadata = accounts[index], accounts[len(chunk) + index]
-            if record is None or record["owner"] != programs["token_metadata"] or record["data"] != data:
+            if record is None or record["owner"] != programs["token_metadata"]:
                 continue
-            if metadata is None or len(metadata["data"]) <= 1:
-                in_force[address] = False  # closed, or the one-byte shell a burn leaves
+            if record["data"] != data:
+                in_force[address] = "the record changed between the two reads"
+            elif metadata is None or (metadata["owner"] == SYSTEM_PROGRAM and not metadata["data"]):
+                in_force[address] = False
             elif metadata["owner"] != programs["token_metadata"]:
                 in_force[address] = f"its metadata account is owned by {metadata['owner']}"
+            elif metadata["data"] == b"\0":
+                in_force[address] = False
             else:
                 try:
                     decoded = decode_metadata(metadata["data"])

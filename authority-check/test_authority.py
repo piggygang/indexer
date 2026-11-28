@@ -815,10 +815,21 @@ class Collections(unittest.TestCase):
         with contextlib.redirect_stderr(io.StringIO()):
             report = a.run_check(Racing(earlier, before), "devnet", self.loaded, PROGRAMS, "syn")
         self.assertEqual([r["active"] for r in report["update_authorities"][AUTHORITY]["delegate_records"]], [True])
-        # Revoked in between, it is no longer a record at all.
+        # Revoked in between, it is no longer a record at all. Nor is what is
+        # left when its closed address is sent lamports.
         revoked = dict(before)
         del revoked[record]
         self.assertEqual(judged(revoked), [])
+        self.assertEqual(judged(dict(before, **{record: {"owner": a.SYSTEM_PROGRAM, "data": b""}})), [])
+        # Still there with other bytes, it is not the record that was found:
+        # that is neither a revocation nor a no.
+        other = delegate_record(stray, address("somebody else entirely"))
+        with contextlib.redirect_stderr(io.StringIO()):
+            report = a.run_check(
+                Racing(before, dict(before, **{record: other})), "devnet", self.loaded, PROGRAMS, "syn")
+        entry = report["update_authorities"][AUTHORITY]
+        self.assertEqual([(r["record"], r["active"]) for r in entry["delegate_records"]], [(record, None)])
+        self.assertIn("the record changed between the two reads", a.unclean(report)[0])
         # The pair travels in one call, like an NFT's mint and metadata do.
         rpc = FakeRpc(before)
         with contextlib.redirect_stderr(io.StringIO()):
@@ -834,6 +845,12 @@ class Collections(unittest.TestCase):
                           "does not decode"),
             "another mint's": (metadata_account(address("some other mint")), "names another mint"),
             "another program's": (metadata_account(address("m"), owner=STRANGER), f"owned by {STRANGER}"),
+            # Short, and not one of the three shapes a closed account has.
+            "one byte that is not the burn's": (
+                {"owner": PROGRAMS["token_metadata"], "data": b"\x07"}, "does not decode"),
+            "empty, under the program": ({"owner": PROGRAMS["token_metadata"], "data": b""}, "does not decode"),
+            "empty, under a stranger": ({"owner": STRANGER, "data": b""}, f"owned by {STRANGER}"),
+            "the burn's byte, under a stranger": ({"owner": STRANGER, "data": b"\0"}, f"owned by {STRANGER}"),
         }
         for label, (metadata, said) in cases.items():
             with self.subTest(metadata=label):
@@ -852,6 +869,7 @@ class Collections(unittest.TestCase):
         # sound account under another key.
         for label, metadata in (
             ("gone", None),
+            ("closed, then sent lamports", {"owner": a.SYSTEM_PROGRAM, "data": b""}),
             ("a burn's shell", {"owner": PROGRAMS["token_metadata"], "data": b"\0"}),
             ("another authority", metadata_account(address("m"), authority=STRANGER)),
         ):
@@ -898,6 +916,18 @@ class Collections(unittest.TestCase):
         # asset, and the delegate query somebody else's record.
         with self.assertRaises(a.RpcError), contextlib.redirect_stderr(io.StringIO()):
             a.check_core(Unfiltered(chain), self.core)
+        # `Address(collection)` spells the same address as `Collection(collection)`
+        # and is not a member: the filter asks for the variant too.
+        impostor = core_asset("8")
+        impostor["data"] = impostor["data"][:33] + bytes([1]) + impostor["data"][34:]
+        self.assertEqual(a.decode_core_asset(impostor["data"])["update_authority"], COLLECTION)
+
+        class Loose(FakeRpc):
+            def program_accounts(self, program, filters, data_slice=None):
+                return super().program_accounts(program, filters, data_slice) + [(address("asset 8"), impostor)]
+
+        with self.assertRaises(a.RpcError), contextlib.redirect_stderr(io.StringIO()):
+            a.check_core(Loose(self.core_chain(size=3)), self.core)
         chain[address("foreign record")] = delegate_record(self.mints[0], address("d"), STRANGER)
         with self.assertRaises(a.RpcError), contextlib.redirect_stderr(io.StringIO()):
             a.run_check(Unfiltered(chain), "devnet", self.loaded, PROGRAMS, "syn")
@@ -1407,6 +1437,20 @@ class Wire(unittest.TestCase):
         self.assertEqual(rpc.accounts([address("x")]), [None])
         # Half a second each time, not the backoff an overloaded endpoint gets.
         self.assertEqual([call.args[0] for call in self.slept.call_args_list if call.args[0] >= 0.5], [0.5, 0.5])
+
+        # A node that stays behind is not given up on within four seconds:
+        # after three quick tries the ordinary backoff takes over.
+        script = iter([(200, result([None], 500))] + [(200, behind)] * 6 + [(200, result([None], 501))])
+        server = self.serve(lambda n, path, body: next(script))
+        rpc = a.Rpc(server.url, rps=1000)
+        rpc.accounts([address("x")])
+        self.slept.reset_mock()
+        self.assertEqual(rpc.accounts([address("x")]), [None])
+        waits = [call.args[0] for call in self.slept.call_args_list if call.args[0] >= 0.5]
+        self.assertEqual(waits[:3], [0.5, 0.5, 0.5])
+        self.assertEqual(len(waits), 6)
+        self.assertTrue(all(wait > 1.5**4 for wait in waits[3:]), waits)
+        self.assertEqual(server.requests[-1][1]["params"][1]["minContextSlot"], 500)
 
     def test_an_answer_of_the_wrong_shape_is_refused(self):
         server = self.serve(lambda n, path, body: (200, result([None, None])))
