@@ -77,6 +77,8 @@ GENESIS = {
 }
 
 COMMITMENT = "finalized"
+# The only hosts plain http is allowed to, and the only ones no proxy is used for.
+LOOPBACK = ("localhost", "127.0.0.1", "::1")
 # getMultipleAccounts takes 100 keys; an NFT is two of them.
 NFTS_PER_CALL = 50
 USER_AGENT = "authority-check/1 (python urllib)"
@@ -98,9 +100,27 @@ def now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def visible(text: object) -> str:
+    """Text fit for a terminal: control and format characters spelled out.
+
+    A name, a URI, an owner and an error message all come off the wire.
+    Printed raw, an escape sequence in one of them could redraw the very table
+    that is being read. Newlines are this tool's own and stay.
+    """
+    return "".join(
+        char if char == "\n" or char.isprintable() else char.encode("unicode_escape").decode("ascii")
+        for char in str(text)
+    )
+
+
+def emit(text: object = "", stream=None) -> None:
+    """Everything this tool prints goes through here, and so through `visible`."""
+    print(visible(text), file=stream or sys.stdout, flush=True)
+
+
 def progress(message: str) -> None:
     # stderr, so that stdout is the table and nothing else.
-    print(f"{now()} {message}", file=sys.stderr, flush=True)
+    emit(f"{now()} {message}", sys.stderr)
 
 
 def sha256_hex(data: bytes) -> str:
@@ -329,7 +349,7 @@ def _value(line: str, at: int, fail) -> tuple:
 def load_programs(path: Path) -> dict:
     """config/programs.toml: the two programs whose accounts are decoded here."""
     name = _relative(path)
-    doc = read_toml(_read(path), name)
+    doc = read_toml(_text(_read(path), name), name)
     programs = doc.get("programs")
     if doc.get("version") != 1 or not isinstance(programs, dict):
         raise ConfigError(f"{name}: expected `version = 1` and a [programs] table")
@@ -348,7 +368,8 @@ def load_registry(path: Path, cluster: str) -> dict:
     of them would be reported as burned.
     """
     name = _relative(path)
-    doc = read_toml(_read(path), name)
+    raw = _read(path)
+    doc = read_toml(_text(raw, name), name)
     if doc.get("cluster") != cluster:
         raise ConfigError(
             f"{name} is the registry of {doc.get('cluster')!r}, not of {cluster}"
@@ -377,7 +398,7 @@ def load_registry(path: Path, cluster: str) -> dict:
         collections.append(collection)
     return {
         "file": name,
-        "sha256": sha256_hex(path.read_bytes()),
+        "sha256": sha256_hex(raw),
         "base": path.parent,
         "collections": collections,
     }
@@ -408,10 +429,18 @@ def load_mints(registry: dict, collection: dict) -> dict:
     return {"file": name, "sha256": sha256_hex(raw), "mints": mints}
 
 
-def _read(path: Path) -> str:
+def _read(path: Path) -> bytes:
+    """A config file's bytes, read once: what is parsed is what is hashed."""
     if not path.is_file():
         raise ConfigError(f"{_relative(path)}: no such file")
-    return path.read_text(encoding="utf-8")
+    return path.read_bytes()
+
+
+def _text(raw: bytes, name: str) -> str:
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raise ConfigError(f"{name}: not UTF-8") from None
 
 
 def _relative(path: Path) -> str:
@@ -437,8 +466,7 @@ def parse_endpoint(raw: str) -> tuple:
         raise ConfigError("the RPC endpoint is not a URL") from None
     if parts.scheme not in ("https", "http") or not host:
         raise ConfigError("the RPC endpoint must be an https:// URL")
-    loopback = host in ("localhost", "127.0.0.1", "::1")
-    if parts.scheme == "http" and not loopback:
+    if parts.scheme == "http" and host not in LOOPBACK:
         raise ConfigError("the RPC endpoint must be https (plain http only to loopback)")
     if parts.username or parts.password:
         raise ConfigError("the RPC endpoint must not carry credentials")
@@ -486,16 +514,29 @@ class Rpc:
         self._attempts = attempts
         self._timeout = timeout
         self._last = 0.0
-        self._opener = urllib.request.build_opener(_NoRedirect)
+        handlers = [_NoRedirect]
+        if urlsplit(endpoint).hostname in LOOPBACK:
+            # A proxy has no business between this process and its own machine.
+            # An ambient `http_proxy` would otherwise be handed the request,
+            # in the clear, on the one kind of endpoint plain http is allowed to.
+            handlers.append(urllib.request.ProxyHandler({}))
+        self._opener = urllib.request.build_opener(*handlers)
         self.calls = 0
         # Every read asks for at least the slot the first one saw, so a node
         # that is behind cannot answer a later call from an earlier state.
         self.first_slot = None
         self.last_slot = None
 
-    def _mask(self, text: str) -> str:
-        text = str(text)[:300]
-        return text.replace(self._key, "***") if self._key else text
+    def _mask(self, text: object) -> str:
+        """Remote text, fit to repeat: the key taken out first, then cut short.
+
+        In that order. Cut first, a key that straddles the cut leaves its
+        first half behind.
+        """
+        text = str(text)
+        if self._key:
+            text = text.replace(self._key, "***")
+        return text[:300]
 
     def _said(self, error: urllib.error.HTTPError) -> str:
         """What a refusing endpoint said, when it said it as JSON-RPC.
@@ -548,7 +589,7 @@ class Rpc:
             if error is not None:
                 code = error.get("code") if isinstance(error, dict) else None
                 text = error.get("message") if isinstance(error, dict) else error
-                problem = f"error {code}: {self._mask(text)}"
+                problem = f"error {self._mask(code)}: {self._mask(text)}"
                 if code in self.RETRY_RPC:
                     continue
                 raise RpcError(f"{method}: {problem}")
@@ -567,11 +608,17 @@ class Rpc:
     def _note(self, result) -> list:
         if not isinstance(result, dict) or not isinstance(result.get("value"), list):
             raise RpcError("the endpoint answered without a context and a value")
-        slot = result.get("context", {}).get("slot")
+        context = result.get("context")
+        slot = context.get("slot") if isinstance(context, dict) else None
         if not isinstance(slot, int):
             raise RpcError("the endpoint answered without a context slot")
         if self.first_slot is None:
             self.first_slot = slot
+        elif slot < self.first_slot:
+            # It was sent `minContextSlot`. An endpoint that answers from before
+            # it is not honouring the request, and the data would be older than
+            # the slot range the report goes on to claim.
+            raise RpcError("the endpoint answered from before the slot it was asked not to go below")
         self.last_slot = max(self.last_slot or slot, slot)
         return result["value"]
 
@@ -764,6 +811,7 @@ CORE_EXTERNAL_PLUGINS = (
     "DataSection",
     "AgentIdentity",
 )
+CORE_LIFECYCLE_EVENTS = ("Create", "Transfer", "Burn", "Update", "Execute")
 CORE_UPDATE_AUTHORITY_COLLECTION = 2
 
 
@@ -803,15 +851,26 @@ def _core_plugins(data: bytes, at: int) -> tuple:
     ends = [offset for _, _, offset in records] + [registry_at]
     for _ in range(reader.u32()):
         kind = reader.u8()
-        authority = _core_authority(reader)
-        if reader.flag():  # lifecycle checks: (event, flags) pairs
-            reader.take(5 * reader.u32())
+        entry = {
+            "type": CORE_EXTERNAL_PLUGINS[kind] if kind < len(CORE_EXTERNAL_PLUGINS) else f"external {kind}",
+            "authority": _core_authority(reader),
+        }
+        if reader.flag():
+            # Which lifecycle events the adapter is consulted on, each with its
+            # flags as stored. Kept whole: a hook that starts weighing in on
+            # updates changes what an update depends on, with the same type
+            # and the same authority.
+            checks = {}
+            for _ in range(reader.u32()):
+                event = reader.u8()
+                label = CORE_LIFECYCLE_EVENTS[event] if event < len(CORE_LIFECYCLE_EVENTS) else f"event {event}"
+                checks[label] = reader.u32()
+            entry["lifecycle_checks"] = checks
         ends.append(reader.u64())
         for _ in range(2):  # data offset, data length
             if reader.flag():
                 reader.u64()
-        name = CORE_EXTERNAL_PLUGINS[kind] if kind < len(CORE_EXTERNAL_PLUGINS) else f"external {kind}"
-        external.append({"type": name, "authority": authority})
+        external.append(entry)
 
     ends.sort()
     plugins = []
@@ -843,6 +902,20 @@ def _core_plugins(data: bytes, at: int) -> tuple:
             plugin["data"] = data[body.at : end].hex()
         plugins.append(plugin)
     return plugins, external
+
+
+def other_signers(plugin: dict) -> list:
+    """Who an UpdateDelegate plugin lets sign besides the update authority.
+
+    The plugin's own authority when that is an address or the owner, and every
+    additional delegate. A plugin the update authority manages, with no
+    additional delegate, grants nothing to anyone else.
+    """
+    authority = plugin["authority"]
+    own = [] if authority in ("None", "UpdateAuthority") else [
+        "the owner" if authority == "Owner" else authority
+    ]
+    return own + plugin["additional_delegates"]
 
 
 def decode_core_collection(data: bytes) -> dict:
@@ -1077,8 +1150,13 @@ def check_core(rpc: Rpc, collection: dict) -> dict:
         external_plugins=decoded["external_plugins"],
     )
     problems = []
-    if any(p["type"] == "ImmutableMetadata" for p in decoded["plugins"]):
-        problems.append("ImmutableMetadata plugin: the collection's name and URI cannot be updated")
+    for plugin in decoded["plugins"]:
+        if plugin["type"] == "ImmutableMetadata":
+            problems.append("ImmutableMetadata plugin: the collection's name and URI cannot be updated")
+        if plugin["type"] == "UpdateDelegate" and other_signers(plugin):
+            problems.append(
+                "UpdateDelegate plugin: " + ", ".join(other_signers(plugin)) + " can sign for the collection too"
+            )
 
     # Membership of a Core collection *is* the asset's update authority, so the
     # assets are found by that field: key = AssetV1, then `Collection(address)`
@@ -1104,9 +1182,10 @@ def check_core(rpc: Rpc, collection: dict) -> dict:
             plugin_counts[plugin["type"]] += 1
             if plugin["type"] == "ImmutableMetadata":
                 own.append("ImmutableMetadata plugin: its name and URI cannot be updated")
-            if plugin["type"] == "UpdateDelegate":
-                keys = [plugin["authority"]] + plugin["additional_delegates"]
-                own.append("UpdateDelegate plugin of its own: " + ", ".join(keys) + " can update it")
+            if plugin["type"] == "UpdateDelegate" and other_signers(plugin):
+                own.append(
+                    "UpdateDelegate plugin of its own: " + ", ".join(other_signers(plugin)) + " can update it"
+                )
         for plugin in asset["external_plugins"]:
             plugin_counts[plugin["type"]] += 1
         if own:
@@ -1167,7 +1246,11 @@ def check_authority(rpc: Rpc, programs: dict, authority: str, lists: dict, read:
             ]})
 
     # key, bump, mint, delegate, update authority: 98 bytes. The role is in the
-    # record's address, not its data, so any record at all is reported.
+    # record's address, not its data, so any record at all is reported. But the
+    # program honours a record only while the metadata's update authority is
+    # the one the record was made under, and `mints` is exactly what answers to
+    # this key now. A record left behind by a mint that has since moved to
+    # another authority lets nobody sign: it is listed, and is no exception.
     records = rpc.program_accounts(program, [
         {"memcmp": {"offset": 0, "bytes": b58encode(bytes([METADATA_DELEGATE]))}},
         {"memcmp": {"offset": 66, "bytes": authority}},
@@ -1177,11 +1260,13 @@ def check_authority(rpc: Rpc, programs: dict, authority: str, lists: dict, read:
         data = account["data"]
         if len(data) < 98 or data[0] != METADATA_DELEGATE or b58encode(data[66:98]) != authority:
             raise RpcError("getProgramAccounts returned an account its filters exclude")
-        record = {"record": address, "mint": b58encode(data[2:34]), "delegate": b58encode(data[34:66])}
+        mint = b58encode(data[2:34])
+        record = {"record": address, "mint": mint, "delegate": b58encode(data[34:66]), "active": mint in mints}
         report["delegate_records"].append(record)
-        exceptions.append({"address": address, "problems": [
-            f"metadata delegate record: {record['delegate']} can sign for {record['mint']} too"
-        ]})
+        if record["active"]:
+            exceptions.append({"address": address, "problems": [
+                f"metadata delegate record: {record['delegate']} can sign for {mint} too"
+            ]})
     report["exceptions"] = exceptions
     progress(f"{authority}: {len(mints)} metadata accounts, {len(records)} delegate records")
     return report
@@ -1198,7 +1283,7 @@ def run_check(rpc: Rpc, cluster: str, registry: dict, programs: dict, only: str 
     lists = {
         c["slug"]: load_mints(registry, c)
         for c in registry["collections"]
-        if c["enabled"] and c["standard"] == "token_metadata" and checkable(c)
+        if c["enabled"] and c["standard"] == "token_metadata" and "mints" in c
     }
     collections = {}
     for collection in registry["collections"]:
@@ -1287,10 +1372,14 @@ def facts(report: dict) -> dict:
             out[f"{slug}: update authorities of live mints"] = ", ".join(
                 sorted(collection["live_update_authorities"])
             )
-        for kind in ("plugins", "external_plugins"):
-            for plugin in collection.get(kind, []):
-                detail = {k: v for k, v in plugin.items() if k != "type"}
-                out[f"{slug}: {kind[:-1]} {plugin['type']}"] = json.dumps(detail, sort_keys=True)
+        for plugin in collection.get("plugins", []):
+            detail = {k: v for k, v in plugin.items() if k != "type"}
+            out[f"{slug}: plugin {plugin['type']}"] = json.dumps(detail, sort_keys=True)
+        # An account holds one plugin of each type, but any number of adapters
+        # of one type, so these are told apart by position.
+        for index, plugin in enumerate(collection.get("external_plugins", [])):
+            detail = {k: v for k, v in plugin.items() if k != "type"}
+            out[f"{slug}: external plugin {index} {plugin['type']}"] = json.dumps(detail, sort_keys=True)
         for exception in collection.get("exceptions", []):
             who = exception.get("mint") or exception.get("address")
             detail = {k: v for k, v in exception.items() if k not in ("mint", "address")}
@@ -1392,7 +1481,9 @@ def render(report: dict) -> str:
             row("", mint)
         if len(entry["unlisted"]) > 20:
             row("", f"… and {len(entry['unlisted']) - 20} more, all in the report")
-        row("delegate records", len(entry["delegate_records"]) or "none")
+        records = entry["delegate_records"]
+        active = sum(1 for record in records if record["active"])
+        row("delegate records", f"{len(records)}, {active} of them still in force" if records else "none")
         problems(entry["exceptions"])
     return "\n".join(lines)
 
@@ -1429,8 +1520,17 @@ def command_check(args: argparse.Namespace) -> int:
         key = os.environ.get(args.api_key_env, "")
         if not key:
             raise ConfigError(f"--api-key-env names {args.api_key_env}, which is not set")
+    if key and not endpoint.startswith("https://"):
+        raise ConfigError("a key is only ever sent over https, and this endpoint is plain http")
     if args.write and args.slug:
         raise ConfigError("--write records the whole registry; it cannot be combined with --slug")
+    if args.write and args.expect_unchanged:
+        # Together they would overwrite the report and then compare against
+        # it: a change would fail once, and pass on the very next run.
+        raise ConfigError(
+            "--write replaces the recorded report and --expect-unchanged compares with it: "
+            "use one or the other"
+        )
     if args.rps <= 0:
         raise ConfigError("--rps must be positive")
 
@@ -1458,30 +1558,30 @@ def command_check(args: argparse.Namespace) -> int:
     rpc = Rpc(endpoint, key, args.rps)
     report = run_check(rpc, cluster, registry, programs, args.slug)
     progress(f"{rpc.calls} RPC calls")
-    print(render(report))
+    emit(render(report))
 
     if args.write:
         REPORTS.mkdir(exist_ok=True)
         recorded_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-        print(f"\nwrote {_relative(recorded_path)}")
+        emit(f"\nwrote {_relative(recorded_path)}")
 
     if recorded is not None:
         for line in drift(recorded, report):
-            print(f"moved since {recorded['generated_at']}: {line}")
+            emit(f"moved since {recorded['generated_at']}: {line}")
         changed = differences(recorded, report)
         if changed:
-            print(f"\nCHANGED since {recorded['generated_at']} ({_relative(recorded_path)}):")
+            emit(f"\nCHANGED since {recorded['generated_at']} ({_relative(recorded_path)}):")
             for line in changed:
-                print(f"  {line}")
+                emit(f"  {line}")
             return 1
-        print(f"\nwho can sign is unchanged since {recorded['generated_at']}")
+        emit(f"\nwho can sign is unchanged since {recorded['generated_at']}")
         return 0
 
     reasons = unclean(report)
     if reasons:
-        print(f"\nNOT CLEAN: {len(reasons)} exception(s)")
+        emit(f"\nNOT CLEAN: {len(reasons)} exception(s)")
         return 1
-    print("\nclean: every live mint and asset answers to the authority recorded above, and to no other")
+    emit("\nclean: every live mint and asset answers to the authority recorded above, and to no other")
     return 0
 
 
@@ -1519,7 +1619,7 @@ def main(argv: list = None) -> int:
     try:
         return command_check(args)
     except (ConfigError, RpcError) as error:
-        print(f"error: {error}", file=sys.stderr)
+        emit(f"error: {error}", sys.stderr)
         return 2
 
 

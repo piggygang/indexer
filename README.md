@@ -2552,7 +2552,9 @@ python3 -I -m unittest discover -s authority-check                              
 ```
 
 The first form exits 1 on any exception: a live mint under another key, an immutable one,
-an account that is not what its address promises, a delegate. `--expect-unchanged` asks
+an account that is not what its address promises, a delegate of any kind — a Token
+Metadata delegate record still in force, or an `UpdateDelegate` plugin that lets somebody
+but the update authority sign. `--expect-unchanged` asks
 the question a release gate actually has — *has who-can-sign moved since the table was
 written* — and compares with the committed report instead: the authorities, every
 exception, the Core collection's root authority, plugins and URI, and anything the key
@@ -2561,11 +2563,13 @@ Pigs are burned and swapped every week, which changes how many there are and not
 holds the pen; the counts that moved are printed and nothing more. So the day the app's
 key becomes an update delegate (PIG-226), or the authorities move (PIG-216), the gate
 fails until the new state is recorded with `--write` and committed — which is the point.
+The two flags cannot be combined: a run that replaced the report it was comparing against
+would fail once and pass the next time.
 
 `--rpc` takes the bare endpoint, by the rules `indexer-config` applies: https, no query
 string, no credentials, and only its origin is ever printed. A provider that wants a key
 gets it from the environment — `--rpc https://mainnet.helius-rpc.com --api-key-env
-HELIUS_API_KEY --rps 10` — never from the command line. Exit status 2 means the check
+HELIUS_API_KEY --rps 10` — never from the command line, and only over https. Exit status 2 means the check
 could not be made (wrong chain, unreachable endpoint, a registry it will not guess its
 way around), which is never to be read as a pass. Standard library only and Python 3.9,
 because that is what macOS ships: the registry is read by a strict reader for the part of
