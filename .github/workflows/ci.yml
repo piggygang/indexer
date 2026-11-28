@@ -286,3 +286,20 @@ jobs:
       # codegen breaks, the contract is not usable no matter how valid it is.
       - name: Contract generates a TypeScript client
         run: npx --yes openapi-typescript@7 openapi/v1.yaml -o /tmp/api.gen.ts
+
+  # The PIG-182 authority check. It is in no image, but it is what says who can
+  # sign a mainnet metadata update, so its decoders are tested like code: a
+  # wrong offset there reads as "all clean". No network and no key — the RPC
+  # tests talk to a loopback server the test file starts itself. The runner's
+  # Python also has `tomllib`, which the 3.9 that macOS ships has not, so this
+  # is where the tool's own reading of the committed registries is held to a
+  # real TOML parser's; on a workstation that one test is skipped.
+  #
+  # A job of its own with no `needs:`, in THIS workflow, for the reasons given
+  # at `openapi` above.
+  authority-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Unit tests (synthetic keys, no network)
+        run: python3 -I -m unittest discover -s authority-check

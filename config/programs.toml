@@ -1,0 +1,17 @@
+# Programs the authority check decodes accounts of (PIG-182).
+#
+# One file for every cluster, like marketplaces.toml: a program id names the
+# same program wherever it is deployed. No indexer binary reads this — the live
+# pipeline takes ownership from token balances and needs neither id, and a Core
+# collection's own program is in its registry entry. The only reader is
+# authority-check/authority.py, which derives every mint's metadata address
+# from `token_metadata` and then refuses any account the named program does not
+# own, so a wrong id here finds nothing rather than something else.
+version = 1
+
+[programs]
+# Metaplex Token Metadata: owns the metadata account of every Piggy SOL Gang,
+# Piggy Girl Gang and Pig Mud mint.
+token_metadata = "metaqbxxUerdq28cj1RbAWkYQm3ybzjb6a8bt518x1s"
+# SPL Token: owns the mint accounts themselves.
+spl_token = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
