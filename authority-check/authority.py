@@ -54,6 +54,7 @@ import json
 import os
 import random
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -1714,6 +1715,61 @@ def drift(recorded: dict, observed: dict) -> list:
     return lines
 
 
+def read_report(path: Path, only: str = None) -> dict:
+    """The recorded report, or a refusal — never a comparison against half of one.
+
+    A report that cannot be read, or is not one this version wrote, is a check
+    that could not be made (exit 2). It must not surface as "who can sign has
+    changed" (exit 1), which is a statement about the chain. So it is put
+    through the same reading a comparison will give it, here, where a failure
+    is still a failure to read.
+    """
+    name = _relative(path)
+    if not path.is_file():
+        raise ConfigError(f"{name}: nothing recorded to compare with")
+    try:
+        report = json.loads(path.read_text(encoding="utf-8"))
+        if report["version"] != 1:
+            raise ValueError("another version")
+        if only is not None:
+            # One collection was asked about, so one is compared — and with it
+            # the update authority it answers to, which is read whole either way.
+            report["collections"] = {slug: c for slug, c in report["collections"].items() if slug == only}
+            report["update_authorities"] = {
+                authority: entry
+                for authority, entry in report.get("update_authorities", {}).items()
+                if only in entry["collections"]
+            }
+        facts(report), drift(report, report), report["generated_at"]
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        raise ConfigError(
+            f"{name}: not a report this version can compare with (cut short, edited, or older)"
+        ) from None
+    return report
+
+
+def write_report(path: Path, report: dict) -> None:
+    """Replace the recorded report in one step.
+
+    Written beside it and renamed over it, so there is no moment at which the
+    file a comparison reads is half of a report: an interrupted write leaves
+    the previous one exactly as it was.
+    """
+    text = json.dumps(report, indent=2) + "\n"
+    try:
+        path.parent.mkdir(exist_ok=True)
+        handle, name = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".", suffix=".tmp")
+        try:
+            with os.fdopen(handle, "w", encoding="utf-8") as stream:
+                stream.write(text)
+            os.replace(name, path)
+        except BaseException:
+            Path(name).unlink()
+            raise
+    except OSError as error:
+        raise ConfigError(f"{_relative(path)}: could not be written ({type(error).__name__})") from None
+
+
 def command_check(args: argparse.Namespace) -> int:
     cluster = args.cluster or os.environ.get("SOLANA_CLUSTER", "")
     if cluster not in GENESIS:
@@ -1746,22 +1802,7 @@ def command_check(args: argparse.Namespace) -> int:
     registry = load_registry(args.registry or CONFIG / cluster / "collections.toml", cluster)
     programs = load_programs(args.programs)
     recorded_path = REPORTS / f"{cluster}.json"
-    recorded = None
-    if args.expect_unchanged:
-        if not recorded_path.is_file():
-            raise ConfigError(f"{_relative(recorded_path)}: nothing recorded to compare with")
-        recorded = json.loads(recorded_path.read_text(encoding="utf-8"))
-        if args.slug:
-            # One collection was asked about, so one is compared — and with it
-            # the update authority it answers to, which is read whole either way.
-            recorded["collections"] = {
-                slug: c for slug, c in recorded["collections"].items() if slug == args.slug
-            }
-            recorded["update_authorities"] = {
-                authority: entry
-                for authority, entry in recorded.get("update_authorities", {}).items()
-                if args.slug in entry["collections"]
-            }
+    recorded = read_report(recorded_path, args.slug) if args.expect_unchanged else None
 
     progress(f"{cluster} via {origin}{' with a key' if key else ''}, {args.rps:g} requests/s")
     rpc = Rpc(endpoint, key, args.rps)
@@ -1772,8 +1813,7 @@ def command_check(args: argparse.Namespace) -> int:
     emit()
 
     if args.write:
-        REPORTS.mkdir(exist_ok=True)
-        recorded_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        write_report(recorded_path, report)
         emit(f"wrote {_relative(recorded_path)}")
 
     if recorded is not None:

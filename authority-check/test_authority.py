@@ -1641,6 +1641,53 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual(self.check("--expect-unchanged")[0], 1)
         self.assertEqual(self.check("--expect-unchanged")[0], 1)
 
+    def test_a_recorded_report_that_cannot_be_read_is_a_check_not_made_and_never_a_change(self):
+        self.assertEqual(self.check("--write")[0], 0)
+        path = self.reports / "devnet.json"
+        whole = path.read_text()
+        good = json.loads(whole)
+        broken = {
+            "cut short": whole[: len(whole) // 2],
+            "empty": "",
+            "not an object": "[]",
+            "another version": json.dumps(dict(good, version=2)),
+            "no collections": json.dumps({k: v for k, v in good.items() if k != "collections"}),
+            "collections that are not a table": json.dumps(dict(good, collections=[1, 2])),
+            "exceptions that are not a list": json.dumps(dict(good, collections={
+                "syn": dict(good["collections"]["syn"], exceptions=7)})),
+            "an authority entry that is a string": json.dumps(dict(good, update_authorities={AUTHORITY: "x"})),
+            "no timestamp": json.dumps({k: v for k, v in good.items() if k != "generated_at"}),
+        }
+        for label, text in broken.items():
+            for extra in ((), ("--slug", "syn")):
+                with self.subTest(report=label, extra=extra):
+                    path.write_text(text)
+                    requests = len(self.server.requests)
+                    status, out, err = self.check("--expect-unchanged", *extra)
+                    self.assertEqual((status, out), (2, ""))
+                    self.assertIn("not a report this version can compare with", err)
+                    self.assertEqual(len(self.server.requests), requests, "refused before anything is read")
+        path.write_text(whole)
+        self.assertEqual(self.check("--expect-unchanged")[0], 0)
+
+    def test_an_interrupted_write_leaves_the_recorded_report_as_it_was(self):
+        self.assertEqual(self.check("--write")[0], 0)
+        path = self.reports / "devnet.json"
+        before = path.read_bytes()
+        self.chain[COLLECTION] = core_collection(authority=STRANGER, plugins=[ROYALTIES])
+        for label, target in (("the rename fails", "replace"), ("the disk fills", "fdopen")):
+            with self.subTest(failure=label):
+                with mock.patch.object(a.os, target, side_effect=OSError("no space left on device")):
+                    status, _, err = self.check("--write")
+                self.assertEqual(status, 2)
+                self.assertIn("could not be written (OSError)", err)
+                self.assertEqual(path.read_bytes(), before)
+                self.assertEqual(sorted(f.name for f in self.reports.iterdir()), ["devnet.json"])
+        # And when it does go through, the whole new report is there.
+        self.assertEqual(self.check("--write")[0], 0)
+        self.assertEqual(json.loads(path.read_text())["collections"]["syn-core"]["update_authority"], STRANGER)
+        self.assertEqual(sorted(f.name for f in self.reports.iterdir()), ["devnet.json"])
+
     def test_a_key_is_never_sent_over_plain_http(self):
         status, out, err = self.check("--api-key-env", "A_KEY", env={"A_KEY": "s3cr3t-k3y"})
         self.assertEqual((status, out), (2, ""))
