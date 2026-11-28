@@ -825,6 +825,45 @@ class Collections(unittest.TestCase):
             a.run_check(rpc, "devnet", self.loaded, PROGRAMS, "syn")
         self.assertIn([record, metadata_of(stray)], rpc.asked)
 
+    def test_a_record_whose_mint_cannot_be_read_is_not_passed_off_as_harmless(self):
+        delegate = address("a delegate")
+        chain = dict(chain_for(self.mints), **self.core_chain())
+        cases = {
+            # Whole as far as the mint, so the reverse query still finds it, and cut off after.
+            "truncated": ({"owner": PROGRAMS["token_metadata"], "data": metadata_account(address("m"))["data"][:70]},
+                          "does not decode"),
+            "another mint's": (metadata_account(address("some other mint")), "names another mint"),
+            "another program's": (metadata_account(address("m"), owner=STRANGER), f"owned by {STRANGER}"),
+        }
+        for label, (metadata, said) in cases.items():
+            with self.subTest(metadata=label):
+                mint = address("m")
+                record = record_address(mint, "data_item_delegate", delegate)
+                report = self.reach(dict(chain, **{
+                    metadata_of(mint): metadata, record: delegate_record(mint, delegate)}))
+                entry = report["update_authorities"][AUTHORITY]
+                self.assertEqual([r["active"] for r in entry["delegate_records"]], [None])
+                reasons = a.unclean(report)
+                self.assertEqual(len(reasons), 1)
+                self.assertIn(f"whether {delegate} can sign for {mint} could not be established", reasons[0])
+                self.assertIn(said, reasons[0])
+                self.assertIn("NOT ESTABLISHED", a.render(report))
+        # A confirmed no: no metadata account, the shell a burn leaves, or a
+        # sound account under another key.
+        for label, metadata in (
+            ("gone", None),
+            ("a burn's shell", {"owner": PROGRAMS["token_metadata"], "data": b"\0"}),
+            ("another authority", metadata_account(address("m"), authority=STRANGER)),
+        ):
+            with self.subTest(metadata=label):
+                mint = address("m")
+                record = record_address(mint, "data_item_delegate", delegate)
+                report = self.reach(dict(chain, **{
+                    metadata_of(mint): metadata, record: delegate_record(mint, delegate)}))
+                entry = report["update_authorities"][AUTHORITY]
+                self.assertEqual([r["active"] for r in entry["delegate_records"]], [False])
+                self.assertEqual(a.unclean(report), [])
+
     def test_a_record_for_a_collection_counts_wherever_the_collection_nft_has_gone(self):
         # The program looks a collection-level record up with the collection's
         # mint and the update authority of the ITEM being updated. So when the
@@ -1340,42 +1379,71 @@ class Wire(unittest.TestCase):
             a.Rpc("http://127.0.0.1:1", rps=1000, attempts=2, timeout=2).call("getSlot", [])
         self.assertIn("gave up after 2 attempts", str(raised.exception))
 
-    def test_later_reads_never_accept_an_older_slot_than_the_first(self):
-        slots = iter([500, 510, 505])
+    def test_no_read_is_answered_from_before_an_earlier_one(self):
+        slots = iter([500, 510, 510, 505])
         server = self.serve(lambda n, path, body: (200, result([None], next(slots))))
         rpc = a.Rpc(server.url, rps=1000)
         for _ in range(3):
             rpc.accounts([address("x")])
+        # The floor is the newest slot seen so far, not the first: what the
+        # second read found, the third cannot be answered from before.
+        with self.assertRaises(a.RpcError) as raised:
+            rpc.program_accounts("p", [])
+        self.assertIn("before the slot", str(raised.exception))
         configs = [body["params"][1] for _, body in server.requests]
         self.assertNotIn("minContextSlot", configs[0])
-        self.assertEqual([c["minContextSlot"] for c in configs[1:]], [500, 500])
+        self.assertEqual([c["minContextSlot"] for c in configs[1:]], [500, 510, 510])
         self.assertEqual({c["commitment"] for c in configs}, {"finalized"})
         self.assertEqual((rpc.first_slot, rpc.last_slot), (500, 510))
+
+    def test_a_node_that_is_a_slot_short_is_asked_again_soon(self):
+        behind = {"jsonrpc": "2.0", "id": 1, "error": {
+            "code": -32016, "message": "Minimum context slot has not been reached"}}
+        script = iter([(200, result([None], 500)), (200, behind), (200, behind), (200, result([None], 501))])
+        server = self.serve(lambda n, path, body: next(script))
+        rpc = a.Rpc(server.url, rps=1000)
+        rpc.accounts([address("x")])
+        self.slept.reset_mock()
+        self.assertEqual(rpc.accounts([address("x")]), [None])
+        # Half a second each time, not the backoff an overloaded endpoint gets.
+        self.assertEqual([call.args[0] for call in self.slept.call_args_list if call.args[0] >= 0.5], [0.5, 0.5])
 
     def test_an_answer_of_the_wrong_shape_is_refused(self):
         server = self.serve(lambda n, path, body: (200, result([None, None])))
         with self.assertRaises(a.RpcError):
             a.Rpc(server.url, rps=1000).accounts([address("x")])
-        server = self.serve(lambda n, path, body: (200, result([{"owner": "x"}])))
-        with self.assertRaises(a.RpcError):
-            a.Rpc(server.url, rps=1000).accounts([address("x")])
-        # An owner or an address that is not a string would otherwise travel on
-        # as one, into a comparison, a dictionary key or a message.
-        good = {"owner": "x", "data": ["", "base64"]}
-        for label, method, value in (
-            ("an owner that is a list", "accounts", [{"owner": ["x"], "data": ["", "base64"]}]),
+        good = {"owner": "p", "data": ["", "base64"]}
+        cases = (
+            ("no data", "accounts", [{"owner": "p"}]),
+            # An owner or an address that is not a string would otherwise travel
+            # on as one, into a comparison, a dictionary key or a message.
+            ("an owner that is a list", "accounts", [{"owner": ["p"], "data": ["", "base64"]}]),
             ("an address that is a list", "program_accounts", [{"pubkey": ["x"], "account": good}]),
             ("an address that is a number", "program_accounts", [{"pubkey": 7, "account": good}]),
             ("no account behind an address", "program_accounts", [{"pubkey": "x", "account": None}]),
             ("an entry that is not an object", "program_accounts", ["x"]),
-        ):
+            # b64decode drops what it does not know unless told otherwise, and
+            # "!!!!" would come out as no data at all: a closed account.
+            ("data that is not base64", "accounts", [{"owner": "p", "data": ["!!!!", "base64"]}]),
+            ("data cut short", "accounts", [{"owner": "p", "data": ["QUJD=", "base64"]}]),
+            ("another encoding", "accounts", [{"owner": "p", "data": ["", "base58"]}]),
+            ("a bare string", "accounts", [{"owner": "p", "data": "QUJD"}]),
+            ("three parts", "accounts", [{"owner": "p", "data": ["QUJD", "base64", "x"]}]),
+            ("data that is a number", "accounts", [{"owner": "p", "data": [7, "base64"]}]),
+            # getProgramAccounts answers with accounts the program owns, or it has not answered.
+            ("an account of another program", "program_accounts",
+             [{"pubkey": "x", "account": {"owner": "q", "data": ["", "base64"]}}]),
+        )
+        for label, method, value in cases:
             with self.subTest(case=label):
                 server = self.serve(lambda n, path, body: (200, result(value)))
                 rpc = a.Rpc(server.url, rps=1000)
                 with self.assertRaises(a.RpcError):
                     rpc.accounts([address("x")]) if method == "accounts" else rpc.program_accounts("p", [])
-        server = self.serve(lambda n, path, body: (200, result([{"pubkey": "x", "account": good}])))
-        self.assertEqual(a.Rpc(server.url, rps=1000).program_accounts("p", []), [("x", {"owner": "x", "data": b""})])
+        server = self.serve(lambda n, path, body: (200, result([
+            {"pubkey": "x", "account": good}, {"pubkey": "y", "account": dict(good, data=["QUJD", "base64"])}])))
+        self.assertEqual(a.Rpc(server.url, rps=1000).program_accounts("p", []),
+                         [("x", {"owner": "p", "data": b""}), ("y", {"owner": "p", "data": b"ABC"})])
 
 
 class EndToEnd(unittest.TestCase):
@@ -1410,13 +1478,16 @@ class EndToEnd(unittest.TestCase):
 
         if method == "getGenesisHash":
             return 200, {"jsonrpc": "2.0", "id": 1, "result": self.genesis}
+        # Every reply is one slot on from the last, as a live chain's are.
+        self.slot = getattr(self, "slot", 1000) + 1
+        self.floors = getattr(self, "floors", []) + [(method, params[1].get("minContextSlot"), self.slot)]
         if method == "getMultipleAccounts":
-            return 200, result([wire(self.chain.get(k)) for k in params[0]])
+            return 200, result([wire(self.chain.get(k)) for k in params[0]], self.slot)
         if method == "getProgramAccounts":
             piece = params[1].get("dataSlice")
             found = FakeRpc(self.chain).program_accounts(
                 params[0], params[1]["filters"], (piece["offset"], piece["length"]) if piece else None)
-            return 200, result([{"pubkey": k, "account": wire(v)} for k, v in found])
+            return 200, result([{"pubkey": k, "account": wire(v)} for k, v in found], self.slot)
         return 200, {"jsonrpc": "2.0", "id": 1, "error": {"code": -32601, "message": "Method not found"}}
 
     def check(self, *extra: str, env: dict = None) -> tuple:
@@ -1495,6 +1566,26 @@ class EndToEnd(unittest.TestCase):
                 status, _, err = self.check(*extra)
                 self.assertEqual(status, 2)
                 self.assertIn(said, err)
+
+    def test_every_read_asks_for_the_newest_slot_an_earlier_one_saw(self):
+        delegate = address("a delegate")
+        record = record_address(self.mints[5], "data_item_delegate", delegate)
+        self.chain[record] = delegate_record(self.mints[5], delegate)
+        status, out, _ = self.check()
+        self.assertEqual(status, 1)
+        self.assertIn(f"data_item_delegate record: {delegate} can sign for {self.mints[5]} too", out)
+        asked = [floor for _, floor, _ in self.floors]
+        seen = [slot for _, _, slot in self.floors]
+        self.assertIsNone(asked[0])
+        self.assertEqual(asked[1:], seen[:-1])
+        # In particular the read that judges a delegate record is at or after
+        # the query that found it: an older node could not have the record
+        # yet, and its absence would read as a revocation.
+        methods = [method for method, _, _ in self.floors]
+        found_at = len(methods) - 1 - methods[::-1].index("getProgramAccounts")
+        self.assertEqual(methods[found_at + 1], "getMultipleAccounts")
+        self.assertEqual(asked[found_at + 1], seen[found_at])
+        self.assertIn("slots 1001..%d" % seen[-1], out)
 
     def test_the_recorded_report_survives_being_asked_for_both_at_once(self):
         self.assertEqual(self.check("--write")[0], 0)

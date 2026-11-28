@@ -2522,10 +2522,10 @@ to a second signer) returns none.
    `getMultipleAccounts` and filtered `getProgramAccounts` at `finalized`, never from
    DAS: DAS is an index of these accounts that trails them, and the indexer built on it
    is wrong about which mints are live (below). An NFT's mint and metadata accounts
-   travel in the same call, so both are seen at one slot, and every later call carries
-   the first one's slot as `minContextSlot`, so a lagging node cannot answer from an
-   earlier state. It also means no API key — the public RPC serves every call the check
-   makes: 17 073 mints in about 350 requests, three to six minutes at its rate limit.
+   travel in the same call, so both are seen at one slot, and every call carries
+   the newest slot any earlier call saw as `minContextSlot`, so the run never steps back
+   in time and a lagging node cannot answer from before something already found. It also means no API key — the public RPC serves every call the check
+   makes: 17 073 mints in about 350 requests, three to eight minutes depending on the day.
 2. **Nothing is trusted for where it was found.** A metadata account has to be owned by
    the Token Metadata program and name the mint it was derived from; a mint account has
    to be owned by the token program; the collection by the Core program the registry

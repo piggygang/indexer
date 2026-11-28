@@ -524,8 +524,10 @@ class Rpc:
             handlers.append(urllib.request.ProxyHandler({}))
         self._opener = urllib.request.build_opener(*handlers)
         self.calls = 0
-        # Every read asks for at least the slot the first one saw, so a node
-        # that is behind cannot answer a later call from an earlier state.
+        # Every read asks for at least the newest slot any earlier read saw, so
+        # the run never steps back in time: what one call found, the next one
+        # cannot be answered from before. A node that is a slot or two short
+        # says so, and is asked again.
         self.first_slot = None
         self.last_slot = None
 
@@ -559,9 +561,11 @@ class Rpc:
             {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}
         ).encode()
         problem = "no attempt made"
+        pause = None
         for attempt in range(self._attempts):
             if attempt:
-                time.sleep(min(30.0, 1.5**attempt) + random.random())
+                time.sleep(pause if pause is not None else min(30.0, 1.5**attempt) + random.random())
+            pause = None
             wait = self._last + self._interval - time.monotonic()
             if wait > 0:
                 time.sleep(wait)
@@ -598,6 +602,10 @@ class Rpc:
                 number = self._mask(str(code)) if isinstance(code, int) and not isinstance(code, bool) else "?"
                 problem = f"error {number}: {self._mask(text)}"
                 if code in self.RETRY_RPC:
+                    if code == -32016:
+                        # Not overloaded, only a slot or two short of one this
+                        # run has already seen. It catches up in under a second.
+                        pause = 0.5
                     continue
                 raise RpcError(f"{method}: {problem}")
             if "result" not in payload:
@@ -608,30 +616,32 @@ class Rpc:
 
     def _read_config(self) -> dict:
         config = {"encoding": "base64", "commitment": COMMITMENT}
-        if self.first_slot is not None:
-            config["minContextSlot"] = self.first_slot
+        if self.last_slot is not None:
+            config["minContextSlot"] = self.last_slot
         return config
 
-    def _note(self, result) -> list:
+    def _note(self, result, floor) -> list:
+        """The value of a reply, once its slot is known to be no older than `floor`."""
         if not isinstance(result, dict) or not isinstance(result.get("value"), list):
             raise RpcError("the endpoint answered without a context and a value")
         context = result.get("context")
         slot = context.get("slot") if isinstance(context, dict) else None
         if not isinstance(slot, int) or isinstance(slot, bool):
             raise RpcError("the endpoint answered without a context slot")
+        if floor is not None and slot < floor:
+            # It was sent `minContextSlot`. An endpoint that answers from before
+            # it is not honouring the request, and the answer could be from
+            # before something an earlier read already found.
+            raise RpcError("the endpoint answered from before the slot it was asked not to go below")
         if self.first_slot is None:
             self.first_slot = slot
-        elif slot < self.first_slot:
-            # It was sent `minContextSlot`. An endpoint that answers from before
-            # it is not honouring the request, and the data would be older than
-            # the slot range the report goes on to claim.
-            raise RpcError("the endpoint answered from before the slot it was asked not to go below")
         self.last_slot = max(self.last_slot or slot, slot)
         return result["value"]
 
     def accounts(self, keys: list) -> list:
         """`getMultipleAccounts`: one entry per key, `None` where nothing is."""
-        value = self._note(self.call("getMultipleAccounts", [keys, self._read_config()]))
+        config = self._read_config()
+        value = self._note(self.call("getMultipleAccounts", [keys, config]), config.get("minContextSlot"))
         if len(value) != len(keys):
             raise RpcError("getMultipleAccounts answered for a different number of keys")
         return [_account(entry) for entry in value]
@@ -645,26 +655,43 @@ class Rpc:
         config = dict(self._read_config(), withContext=True, filters=filters)
         if data_slice is not None:
             config["dataSlice"] = {"offset": data_slice[0], "length": data_slice[1]}
-        value = self._note(self.call("getProgramAccounts", [program, config]))
+        value = self._note(self.call("getProgramAccounts", [program, config]), config.get("minContextSlot"))
         try:
             pairs = [(entry["pubkey"], _account(entry["account"])) for entry in value]
         except (KeyError, TypeError):
             raise RpcError("getProgramAccounts answered in an unexpected shape") from None
         if not all(isinstance(address, str) and account is not None for address, account in pairs):
             raise RpcError("getProgramAccounts answered in an unexpected shape")
+        if any(account["owner"] != program for _, account in pairs):
+            # The method returns accounts the program owns. One that it does
+            # not own is not an answer to the question that was asked.
+            raise RpcError("getProgramAccounts returned an account the program does not own")
         return pairs
 
 
 def _account(entry) -> dict:
+    """An account as the endpoint returned it, or `None` where there is none.
+
+    Strict about the shape, because a lenient reading turns a broken reply
+    into a plausible account: `base64.b64decode` drops characters it does not
+    know unless told otherwise, so `"!!!!"` would decode to no data at all,
+    which is what a closed account looks like.
+    """
     if entry is None:
         return None
     try:
-        account = {"owner": entry["owner"], "data": base64.b64decode(entry["data"][0])}
-    except (KeyError, IndexError, TypeError, ValueError):
+        owner, data = entry["owner"], entry["data"]
+        if not isinstance(owner, str) or not isinstance(data, list) or len(data) != 2 or data[1] != "base64":
+            raise ValueError("not an owner and base64 data")
+        decoded = base64.b64decode(data[0], validate=True)
+        if base64.b64encode(decoded).decode("ascii") != data[0]:
+            # `validate` checks the alphabet and nothing more: stray padding
+            # and loose ends still decode. Only the one canonical spelling of
+            # the bytes is taken.
+            raise ValueError("not canonical base64")
+        return {"owner": owner, "data": decoded}
+    except (KeyError, TypeError, ValueError):
         raise RpcError("the endpoint returned an account in an unexpected shape") from None
-    if not isinstance(account["owner"], str):
-        raise RpcError("the endpoint returned an account in an unexpected shape")
-    return account
 
 
 # --- account layouts -------------------------------------------------------
@@ -1238,7 +1265,7 @@ def check_core(rpc: Rpc, collection: dict) -> dict:
         except DecodeError as error:
             exceptions.append({"address": asset_address, "problems": [f"asset account: {error}"]})
             continue
-        if asset["update_authority"] != address or asset_account["owner"] != program:
+        if asset["update_authority"] != address:
             raise RpcError("getProgramAccounts returned an account its filters exclude")
         hosts[host_of(asset["uri"])] += 1
         own = []
@@ -1287,11 +1314,16 @@ def item_records_in_force(rpc: Rpc, programs: dict, authority: str, records: lis
     """For delegate records made for one mint: record address -> does it still count.
 
     Each record is read again in the same call as its mint's metadata account,
-    so the two are seen at one slot, like an NFT's mint and metadata are. Judged
-    against the earlier list of what answers to the key instead, a mint that
-    changed hands between the two reads would be classified wrongly, in either
-    direction, and nothing would show it. A record that is gone by this read
-    has been revoked and is left out of the result altogether.
+    so the two are seen at one slot, like an NFT's mint and metadata are, and
+    at a slot no older than the query that found the record. Judged against
+    the earlier list of what answers to the key instead, a mint that changed
+    hands between the two reads would be classified wrongly, in either
+    direction, and nothing would show it.
+
+    The answer is `True`, `False`, or a sentence saying why it could not be
+    had. "No" is only ever a metadata account that is gone, or a sound one
+    that names another authority; an account that cannot be read is not a no.
+    A record that is itself gone by this read has been revoked and is left out.
     """
     program = b58decode(programs["token_metadata"])
     in_force = {}
@@ -1305,17 +1337,18 @@ def item_records_in_force(rpc: Rpc, programs: dict, authority: str, records: lis
             record, metadata = accounts[index], accounts[len(chunk) + index]
             if record is None or record["owner"] != programs["token_metadata"] or record["data"] != data:
                 continue
-            try:
-                decoded = (
-                    decode_metadata(metadata["data"])
-                    if metadata is not None and metadata["owner"] == programs["token_metadata"]
-                    else None
-                )
-            except DecodeError:
-                decoded = None
-            in_force[address] = (
-                decoded is not None and decoded["mint"] == mint and decoded["update_authority"] == authority
-            )
+            if metadata is None or len(metadata["data"]) <= 1:
+                in_force[address] = False  # closed, or the one-byte shell a burn leaves
+            elif metadata["owner"] != programs["token_metadata"]:
+                in_force[address] = f"its metadata account is owned by {metadata['owner']}"
+            else:
+                try:
+                    decoded = decode_metadata(metadata["data"])
+                    if decoded["mint"] != mint:
+                        raise DecodeError("it names another mint")
+                    in_force[address] = decoded["update_authority"] == authority
+                except DecodeError as error:
+                    in_force[address] = f"its metadata account does not decode ({error})"
     return in_force
 
 
@@ -1395,14 +1428,23 @@ def check_authority(rpc: Rpc, programs: dict, authority: str, lists: dict, read:
             active = in_force[address]
         else:
             active = bool(mints)
-        record = {"record": address, "mint": mint, "delegate": delegate, "role": role, "active": active}
+        unknown = active if isinstance(active, str) else None
+        record = {
+            "record": address, "mint": mint, "delegate": delegate, "role": role,
+            "active": None if unknown else active,
+        }
         report["delegate_records"].append(record)
-        if not active:
-            continue
-        exceptions.append({"address": address, "problems": [
-            f"{role} record: {delegate} can sign for {mint} too" if role in ITEM_DELEGATE_ROLES
-            else f"{role} record: {delegate} can sign, through collection {mint}, for mints that answer to this key"
-        ]})
+        if unknown:
+            # Not a yes, and not allowed to pass for a no.
+            exceptions.append({"address": address, "problems": [
+                f"{role} record: whether {delegate} can sign for {mint} could not be established: {unknown}"
+            ]})
+        elif active:
+            exceptions.append({"address": address, "problems": [
+                f"{role} record: {delegate} can sign for {mint} too" if role in ITEM_DELEGATE_ROLES
+                else f"{role} record: {delegate} can sign, through collection {mint}, "
+                "for mints that answer to this key"
+            ]})
     report["exceptions"] = exceptions
     progress(f"{authority}: {len(mints)} metadata accounts, {len(records)} delegate records")
     return report
@@ -1633,7 +1675,7 @@ def render(report: dict) -> str:
         row("delegate records", f"{len(records)}, {active} of them still in force" if records else "none")
         for record in records:
             row("", f"{record['role']}: {record['delegate']} for {record['mint']}"
-                + ("" if record["active"] else " (not in force)"))
+                + {True: "", False: " (not in force)", None: " (NOT ESTABLISHED)"}[record["active"]])
         problems(entry["exceptions"])
     return safe()
 
