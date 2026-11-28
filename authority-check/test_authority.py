@@ -476,6 +476,19 @@ class Layouts(unittest.TestCase):
             {"type": "AppData", "authority": "UpdateAuthority", "config": b"app-data-header".hex()},
         ])
 
+    def test_an_empty_data_section_and_the_plugin_behind_it_share_an_offset(self):
+        # AppData with nothing in it yet: its data offset is the very byte the
+        # next plugin starts on. Both are in the registry, and neither is an end.
+        base = core_collection()["data"]
+        at = len(base) + 9
+        data = base + bytes([3]) + u64(at + 4) + b"hdr" + bytes([12])
+        data += bytes([4]) + u32(1) + bytes([12, 0]) + u64(at + 3)
+        data += u32(1) + bytes([APP_DATA, 2, 0]) + u64(at) + bytes([1]) + u64(at + 3) + bytes([1]) + u64(0)
+        decoded = a.decode_core_collection(data)
+        self.assertEqual(decoded["plugins"], [{"type": "ImmutableMetadata", "authority": "None"}])
+        self.assertEqual(decoded["external_plugins"],
+                         [{"type": "AppData", "authority": "UpdateAuthority", "config": b"hdr".hex()}])
+
     def facts_of(self, adapters: list) -> dict:
         collection = a.decode_core_collection(with_adapters(core_collection(), adapters)["data"])
         return {"collections": {"syn-core": dict(collection, standard="core", exceptions=[])}}
@@ -766,6 +779,51 @@ class Collections(unittest.TestCase):
         again = self.reach(chain)["update_authorities"][AUTHORITY]
         self.assertEqual(sorted(r["active"] for r in again["delegate_records"]), [False, True])
         self.assertEqual(len(again["exceptions"]), 1)
+
+    def test_a_record_for_one_mint_is_judged_from_one_read_of_both(self):
+        delegate, stray = address("a delegate"), address("a mint outside the lists")
+        record = record_address(stray, "data_item_delegate", delegate)
+        before = dict(chain_for(self.mints), **self.core_chain())
+        before[metadata_of(stray)] = metadata_account(stray)
+        before[record] = delegate_record(stray, delegate)
+
+        class Racing(FakeRpc):
+            """The chain moves on between the query for the records and the read that judges them."""
+
+            def __init__(self, chain, after):
+                super().__init__(chain)
+                self.after = after
+
+            def program_accounts(self, program, filters, data_slice=None):
+                found = super().program_accounts(program, filters, data_slice)
+                if filters[0]["memcmp"]["bytes"] == a.b58encode(bytes([12])):
+                    self.chain = self.after
+                return found
+
+        def judged(after: dict) -> list:
+            with contextlib.redirect_stderr(io.StringIO()):
+                report = a.run_check(Racing(before, after), "devnet", self.loaded, PROGRAMS, "syn")
+            return [(r["record"], r["active"]) for r in report["update_authorities"][AUTHORITY]["delegate_records"]]
+
+        self.assertEqual(judged(before), [(record, True)])
+        # The mint was still the key's when the key was asked what it controls,
+        # and has left by the time the record is read: the record lets nobody sign.
+        left = dict(before, **{metadata_of(stray): metadata_account(stray, authority=STRANGER)})
+        self.assertEqual(judged(left), [(record, False)])
+        # The other way round: it was not the key's then, and is now.
+        earlier = dict(before, **{metadata_of(stray): metadata_account(stray, authority=STRANGER)})
+        with contextlib.redirect_stderr(io.StringIO()):
+            report = a.run_check(Racing(earlier, before), "devnet", self.loaded, PROGRAMS, "syn")
+        self.assertEqual([r["active"] for r in report["update_authorities"][AUTHORITY]["delegate_records"]], [True])
+        # Revoked in between, it is no longer a record at all.
+        revoked = dict(before)
+        del revoked[record]
+        self.assertEqual(judged(revoked), [])
+        # The pair travels in one call, like an NFT's mint and metadata do.
+        rpc = FakeRpc(before)
+        with contextlib.redirect_stderr(io.StringIO()):
+            a.run_check(rpc, "devnet", self.loaded, PROGRAMS, "syn")
+        self.assertIn([record, metadata_of(stray)], rpc.asked)
 
     def test_a_record_for_a_collection_counts_wherever_the_collection_nft_has_gone(self):
         # The program looks a collection-level record up with the collection's
@@ -1189,6 +1247,20 @@ class Wire(unittest.TestCase):
         self.assertNotIn(secret[:6], said)
         self.assertIn("error ?: " + "x" * 290 + "***", said)
 
+    def test_a_key_made_of_digits_is_masked_in_an_integer_code_too(self):
+        secret = "4815162342"
+        server = self.serve(lambda n, path, body: (
+            200, {"jsonrpc": "2.0", "id": 1, "error": {"code": int(secret), "message": "no"}}))
+        with self.assertRaises(a.RpcError) as raised:
+            a.Rpc(server.url, secret, rps=1000).call("getSlot", [])
+        self.assertEqual(str(raised.exception), "getSlot: error ***: no")
+        # An ordinary code is still shown.
+        server = self.serve(lambda n, path, body: (
+            200, {"jsonrpc": "2.0", "id": 1, "error": {"code": -32602, "message": "no"}}))
+        with self.assertRaises(a.RpcError) as raised:
+            a.Rpc(server.url, secret, rps=1000).call("getSlot", [])
+        self.assertEqual(str(raised.exception), "getSlot: error -32602: no")
+
     def test_what_is_not_text_is_never_turned_into_text_to_be_repeated(self):
         # `str()` of a list escapes the backslash, and the key would slip past the mask.
         secret = "s3cr3t\\k3y"
@@ -1287,6 +1359,23 @@ class Wire(unittest.TestCase):
         server = self.serve(lambda n, path, body: (200, result([{"owner": "x"}])))
         with self.assertRaises(a.RpcError):
             a.Rpc(server.url, rps=1000).accounts([address("x")])
+        # An owner or an address that is not a string would otherwise travel on
+        # as one, into a comparison, a dictionary key or a message.
+        good = {"owner": "x", "data": ["", "base64"]}
+        for label, method, value in (
+            ("an owner that is a list", "accounts", [{"owner": ["x"], "data": ["", "base64"]}]),
+            ("an address that is a list", "program_accounts", [{"pubkey": ["x"], "account": good}]),
+            ("an address that is a number", "program_accounts", [{"pubkey": 7, "account": good}]),
+            ("no account behind an address", "program_accounts", [{"pubkey": "x", "account": None}]),
+            ("an entry that is not an object", "program_accounts", ["x"]),
+        ):
+            with self.subTest(case=label):
+                server = self.serve(lambda n, path, body: (200, result(value)))
+                rpc = a.Rpc(server.url, rps=1000)
+                with self.assertRaises(a.RpcError):
+                    rpc.accounts([address("x")]) if method == "accounts" else rpc.program_accounts("p", [])
+        server = self.serve(lambda n, path, body: (200, result([{"pubkey": "x", "account": good}])))
+        self.assertEqual(a.Rpc(server.url, rps=1000).program_accounts("p", []), [("x", {"owner": "x", "data": b""})])
 
 
 class EndToEnd(unittest.TestCase):

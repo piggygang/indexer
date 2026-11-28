@@ -594,7 +594,8 @@ class Rpc:
             if error is not None:
                 code = error.get("code") if isinstance(error, dict) else None
                 text = error.get("message") if isinstance(error, dict) else error
-                number = code if isinstance(code, int) and not isinstance(code, bool) else "?"
+                # Digits only, so `str()` is exact and a key made of digits is still found.
+                number = self._mask(str(code)) if isinstance(code, int) and not isinstance(code, bool) else "?"
                 problem = f"error {number}: {self._mask(text)}"
                 if code in self.RETRY_RPC:
                     continue
@@ -646,18 +647,24 @@ class Rpc:
             config["dataSlice"] = {"offset": data_slice[0], "length": data_slice[1]}
         value = self._note(self.call("getProgramAccounts", [program, config]))
         try:
-            return [(entry["pubkey"], _account(entry["account"])) for entry in value]
+            pairs = [(entry["pubkey"], _account(entry["account"])) for entry in value]
         except (KeyError, TypeError):
             raise RpcError("getProgramAccounts answered in an unexpected shape") from None
+        if not all(isinstance(address, str) and account is not None for address, account in pairs):
+            raise RpcError("getProgramAccounts answered in an unexpected shape")
+        return pairs
 
 
 def _account(entry) -> dict:
     if entry is None:
         return None
     try:
-        return {"owner": entry["owner"], "data": base64.b64decode(entry["data"][0])}
+        account = {"owner": entry["owner"], "data": base64.b64decode(entry["data"][0])}
     except (KeyError, IndexError, TypeError, ValueError):
         raise RpcError("the endpoint returned an account in an unexpected shape") from None
+    if not isinstance(account["owner"], str):
+        raise RpcError("the endpoint returned an account in an unexpected shape")
+    return account
 
 
 # --- account layouts -------------------------------------------------------
@@ -910,7 +917,9 @@ def _core_plugins(data: bytes, at: int) -> tuple:
     for kind, authority, offset in records:
         if offset >= registry_at:
             raise DecodeError("a plugin lies behind the plugin registry")
-        end = ends[ends.index(offset) + 1]
+        # Strictly further on: an adapter with an empty data section points at
+        # the very byte the next plugin starts on, and that is not an end.
+        end = next(end for end in ends if end > offset)
         body = Reader(data[:end], offset)
         if body.u8() != kind:
             raise DecodeError("a plugin is not of the type its registry record names")
@@ -1274,6 +1283,42 @@ def delegate_role(record: str, mint: bytes, delegate: bytes, authority: bytes, p
     return "unknown"
 
 
+def item_records_in_force(rpc: Rpc, programs: dict, authority: str, records: list) -> dict:
+    """For delegate records made for one mint: record address -> does it still count.
+
+    Each record is read again in the same call as its mint's metadata account,
+    so the two are seen at one slot, like an NFT's mint and metadata are. Judged
+    against the earlier list of what answers to the key instead, a mint that
+    changed hands between the two reads would be classified wrongly, in either
+    direction, and nothing would show it. A record that is gone by this read
+    has been revoked and is left out of the result altogether.
+    """
+    program = b58decode(programs["token_metadata"])
+    in_force = {}
+    for start in range(0, len(records), NFTS_PER_CALL):
+        chunk = records[start : start + NFTS_PER_CALL]
+        accounts = rpc.accounts(
+            [address for address, _, _ in chunk]
+            + [b58encode(metadata_address(b58decode(mint), program)) for _, _, mint in chunk]
+        )
+        for index, (address, data, mint) in enumerate(chunk):
+            record, metadata = accounts[index], accounts[len(chunk) + index]
+            if record is None or record["owner"] != programs["token_metadata"] or record["data"] != data:
+                continue
+            try:
+                decoded = (
+                    decode_metadata(metadata["data"])
+                    if metadata is not None and metadata["owner"] == programs["token_metadata"]
+                    else None
+                )
+            except DecodeError:
+                decoded = None
+            in_force[address] = (
+                decoded is not None and decoded["mint"] == mint and decoded["update_authority"] == authority
+            )
+    return in_force
+
+
 def check_authority(rpc: Rpc, programs: dict, authority: str, lists: dict, read: dict) -> dict:
     """Everything on chain that answers to one update authority.
 
@@ -1320,9 +1365,10 @@ def check_authority(rpc: Rpc, programs: dict, authority: str, lists: dict, read:
     # on that role, because the program looks a record up by the update
     # authority of the *item being updated*:
     #
-    #   * a record for one mint counts while that mint answers to this key,
-    #     and `mints` is exactly what answers to it now. Left behind by a mint
-    #     that has since moved to another authority, it lets nobody sign;
+    #   * a record for one mint counts while that mint answers to this key.
+    #     Left behind by a mint that has since moved to another authority, it
+    #     lets nobody sign. That is settled by `item_records_in_force`, from one
+    #     read of the record and the mint together;
     #   * a record for a collection is looked up with the collection's mint and
     #     the item's authority. Where the collection NFT itself has gone makes
     #     no difference, so it counts for as long as anything answers to this
@@ -1331,19 +1377,27 @@ def check_authority(rpc: Rpc, programs: dict, authority: str, lists: dict, read:
         {"memcmp": {"offset": 0, "bytes": b58encode(bytes([METADATA_DELEGATE]))}},
         {"memcmp": {"offset": 66, "bytes": authority}},
     ])
-    report["delegate_records"] = []
+    found_records = []
     for address, account in sorted(records, key=lambda pair: pair[0]):
         data = account["data"]
         if len(data) < 98 or data[0] != METADATA_DELEGATE or b58encode(data[66:98]) != authority:
             raise RpcError("getProgramAccounts returned an account its filters exclude")
-        mint, delegate = b58encode(data[2:34]), b58encode(data[34:66])
         role = delegate_role(address, data[2:34], data[34:66], b58decode(authority), b58decode(program))
-        record = {
-            "record": address, "mint": mint, "delegate": delegate, "role": role,
-            "active": mint in mints if role in ITEM_DELEGATE_ROLES else bool(mints),
-        }
+        found_records.append((address, data, b58encode(data[2:34]), b58encode(data[34:66]), role))
+    in_force = item_records_in_force(rpc, programs, authority, [
+        (address, data, mint) for address, data, mint, _, role in found_records if role in ITEM_DELEGATE_ROLES
+    ])
+    report["delegate_records"] = []
+    for address, _, mint, delegate, role in found_records:
+        if role in ITEM_DELEGATE_ROLES:
+            if address not in in_force:
+                continue  # revoked while it was being read: no longer a record
+            active = in_force[address]
+        else:
+            active = bool(mints)
+        record = {"record": address, "mint": mint, "delegate": delegate, "role": role, "active": active}
         report["delegate_records"].append(record)
-        if not record["active"]:
+        if not active:
             continue
         exceptions.append({"address": address, "problems": [
             f"{role} record: {delegate} can sign for {mint} too" if role in ITEM_DELEGATE_ROLES
