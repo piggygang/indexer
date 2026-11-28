@@ -2554,11 +2554,12 @@ python3 -I -m unittest discover -s authority-check                              
 The first form exits 1 on any exception: a live mint under another key, an immutable one,
 an account that is not what its address promises, a delegate of any kind — a Token
 Metadata delegate record still in force, or an `UpdateDelegate` plugin that lets somebody
-but the update authority sign. `--expect-unchanged` asks
+but the update authority sign — and a Core adapter (an Oracle, a lifecycle hook) that is
+consulted on updates. `--expect-unchanged` asks
 the question a release gate actually has — *has who-can-sign moved since the table was
 written* — and compares with the committed report instead: the authorities, every
-exception, the Core collection's root authority, plugins and URI, and anything the key
-controls beyond the mint lists. Counts are deliberately not part of that comparison.
+exception, the Core collection's root authority, plugins, adapters and URI, an asset's
+own adapters, and anything the key controls beyond the mint lists. Counts are deliberately not part of that comparison.
 Pigs are burned and swapped every week, which changes how many there are and not who
 holds the pen; the counts that moved are printed and nothing more. So the day the app's
 key becomes an update delegate (PIG-226), or the authorities move (PIG-216), the gate

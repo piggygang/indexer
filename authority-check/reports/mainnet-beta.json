@@ -1,13 +1,13 @@
 {
   "version": 1,
   "issue": "PIG-182",
-  "generated_at": "2026-11-28T18:26:45Z",
+  "generated_at": "2026-11-28T21:03:19Z",
   "cluster": "mainnet-beta",
   "genesis_hash": "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d",
   "commitment": "finalized",
   "slots": {
-    "first": 475053177,
-    "last": 475053873
+    "first": 475096556,
+    "last": 475097787
   },
   "inputs": {
     "registry": {
@@ -164,6 +164,7 @@
       "assets": {
         "found": 745,
         "plugins": {},
+        "external_plugins": {},
         "uri_hosts": {
           "pub-b1a45763f0a64d8fa271f66f5514a561.r2.dev": 745
         }

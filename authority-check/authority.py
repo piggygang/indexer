@@ -101,21 +101,23 @@ def now() -> str:
 
 
 def visible(text: object) -> str:
-    """Text fit for a terminal: control and format characters spelled out.
+    """Text fit for one line of a terminal: every control character spelled out.
 
     A name, a URI, an owner and an error message all come off the wire.
     Printed raw, an escape sequence in one of them could redraw the very table
-    that is being read. Newlines are this tool's own and stay.
+    that is being read, and a newline could add a row to it. So a value never
+    brings a line break of its own: the only line breaks in this tool's output
+    are the ones it puts between lines it has already made safe.
     """
     return "".join(
-        char if char == "\n" or char.isprintable() else char.encode("unicode_escape").decode("ascii")
+        char if char.isprintable() else char.encode("unicode_escape").decode("ascii")
         for char in str(text)
     )
 
 
-def emit(text: object = "", stream=None) -> None:
-    """Everything this tool prints goes through here, and so through `visible`."""
-    print(visible(text), file=stream or sys.stdout, flush=True)
+def emit(line: object = "", stream=None) -> None:
+    """One line of output. Everything this tool prints goes through here."""
+    print(visible(line), file=stream or sys.stdout, flush=True)
 
 
 def progress(message: str) -> None:
@@ -530,10 +532,13 @@ class Rpc:
     def _mask(self, text: object) -> str:
         """Remote text, fit to repeat: the key taken out first, then cut short.
 
-        In that order. Cut first, a key that straddles the cut leaves its
-        first half behind.
+        In that order: cut first, a key that straddles the cut leaves its first
+        half behind. And only ever a string. Anything else would have to be
+        turned into one first, and `str()` of a list escapes what is inside it,
+        so a key with a backslash in it would no longer be found.
         """
-        text = str(text)
+        if not isinstance(text, str):
+            return "(not text)"
         if self._key:
             text = text.replace(self._key, "***")
         return text[:300]
@@ -589,7 +594,8 @@ class Rpc:
             if error is not None:
                 code = error.get("code") if isinstance(error, dict) else None
                 text = error.get("message") if isinstance(error, dict) else error
-                problem = f"error {self._mask(code)}: {self._mask(text)}"
+                number = code if isinstance(code, int) and not isinstance(code, bool) else "?"
+                problem = f"error {number}: {self._mask(text)}"
                 if code in self.RETRY_RPC:
                     continue
                 raise RpcError(f"{method}: {problem}")
@@ -610,7 +616,7 @@ class Rpc:
             raise RpcError("the endpoint answered without a context and a value")
         context = result.get("context")
         slot = context.get("slot") if isinstance(context, dict) else None
-        if not isinstance(slot, int):
+        if not isinstance(slot, int) or isinstance(slot, bool):
             raise RpcError("the endpoint answered without a context slot")
         if self.first_slot is None:
             self.first_slot = slot
@@ -700,6 +706,21 @@ class Reader:
 # Token Metadata's account keys (`Key` in its state/mod.rs), the two read here.
 METADATA_V1 = 4
 METADATA_DELEGATE = 12
+# A delegate record does not store its role: the role is one of the seeds of
+# the record's address. These are the roles as that seed spells them
+# (`MetadataDelegateRole`), the first four scoped to the one mint they name.
+ITEM_DELEGATE_ROLES = (
+    "authority_item_delegate",
+    "data_item_delegate",
+    "collection_item_delegate",
+    "prog_config_item_delegate",
+)
+COLLECTION_DELEGATE_ROLES = (
+    "collection_delegate",
+    "data_delegate",
+    "programmable_config_delegate",
+    "use_delegate",
+)
 TOKEN_STANDARDS = (
     "NonFungible",
     "FungibleAsset",
@@ -845,9 +866,10 @@ def _core_plugins(data: bytes, at: int) -> tuple:
     for _ in range(reader.u32()):
         kind = reader.u8()
         records.append((kind, _core_authority(reader), reader.u64()))
-    external = []
-    # Everything a plugin can end at: the next plugin of either kind, or the
-    # registry, which is always the last thing in the account.
+    external, external_at = [], []
+    # Everything a plugin can end at: the next plugin of either kind, an
+    # adapter's data section, or the registry, which is always the last thing
+    # in the account.
     ends = [offset for _, _, offset in records] + [registry_at]
     for _ in range(reader.u32()):
         kind = reader.u8()
@@ -866,13 +888,24 @@ def _core_plugins(data: bytes, at: int) -> tuple:
                 label = CORE_LIFECYCLE_EVENTS[event] if event < len(CORE_LIFECYCLE_EVENTS) else f"event {event}"
                 checks[label] = reader.u32()
             entry["lifecycle_checks"] = checks
-        ends.append(reader.u64())
-        for _ in range(2):  # data offset, data length
-            if reader.flag():
-                reader.u64()
+        external_at.append(reader.u64())
+        ends.append(external_at[-1])
+        if reader.flag():  # where the adapter keeps its data, when it has any
+            ends.append(reader.u64())
+        if reader.flag():  # and how much of it there is
+            reader.u64()
         external.append(entry)
 
     ends.sort()
+    for entry, offset in zip(external, external_at):
+        if offset >= registry_at:
+            raise DecodeError("an external plugin lies behind the plugin registry")
+        # The adapter as it is stored, up to whatever comes next: for an
+        # Oracle, which account answers and at what offset. Two Oracles that
+        # read different accounts are the same type under the same authority
+        # with the same checks. Its data section starts at a boundary of its
+        # own, so what an application writes there is not part of this.
+        entry["config"] = data[offset : next(end for end in ends if end > offset)].hex()
     plugins = []
     for kind, authority, offset in records:
         if offset >= registry_at:
@@ -902,6 +935,20 @@ def _core_plugins(data: bytes, at: int) -> tuple:
             plugin["data"] = data[body.at : end].hex()
         plugins.append(plugin)
     return plugins, external
+
+
+def consulted_on_updates(external: list, what: str) -> list:
+    """The adapters that have a say when metadata is updated, as problems.
+
+    An Oracle or a lifecycle hook registered for `Update` is asked before the
+    update goes through. The update authority's signature is then not all an
+    update depends on, which is what a clean result claims.
+    """
+    return [
+        f"{plugin['type']} adapter is consulted on {what} (flags {plugin['lifecycle_checks']['Update']})"
+        for plugin in external
+        if "Update" in plugin.get("lifecycle_checks", {})
+    ]
 
 
 def other_signers(plugin: dict) -> list:
@@ -1150,6 +1197,13 @@ def check_core(rpc: Rpc, collection: dict) -> dict:
         external_plugins=decoded["external_plugins"],
     )
     problems = []
+    if "update_authority" in collection:
+        # The registry has no such field for a Core collection today. If an
+        # entry states one anyway, it is checked, not carried along unread.
+        report["expected_update_authority"] = collection["update_authority"]
+        if collection["update_authority"] != decoded["update_authority"]:
+            problems.append("root update authority is not the registry's")
+    problems += consulted_on_updates(decoded["external_plugins"], "every update in the collection")
     for plugin in decoded["plugins"]:
         if plugin["type"] == "ImmutableMetadata":
             problems.append("ImmutableMetadata plugin: the collection's name and URI cannot be updated")
@@ -1168,6 +1222,7 @@ def check_core(rpc: Rpc, collection: dict) -> dict:
     ])
     progress(f"{collection['slug']}: {len(found)} assets")
     plugin_counts, hosts = Counter(), Counter()
+    adapters = {}
     for asset_address, asset_account in sorted(found, key=lambda pair: pair[0]):
         try:
             asset = decode_core_asset(asset_account["data"])
@@ -1188,6 +1243,9 @@ def check_core(rpc: Rpc, collection: dict) -> dict:
                 )
         for plugin in asset["external_plugins"]:
             plugin_counts[plugin["type"]] += 1
+        if asset["external_plugins"]:
+            adapters[asset_address] = asset["external_plugins"]
+        own += consulted_on_updates(asset["external_plugins"], "its updates")
         if own:
             exceptions.append({"address": asset_address, "problems": own})
     if len(found) != decoded["current_size"]:
@@ -1199,9 +1257,21 @@ def check_core(rpc: Rpc, collection: dict) -> dict:
     report["assets"] = {
         "found": len(found),
         "plugins": _counted(plugin_counts),
+        # By address, for the assets that have any: the counts above cannot
+        # show one asset's adapter changing what it checks.
+        "external_plugins": adapters,
         "uri_hosts": _counted(hosts),
     }
     return finish()
+
+
+def delegate_role(record: str, mint: bytes, delegate: bytes, authority: bytes, program: bytes) -> str:
+    """The role a delegate record was made for, told from the record's address."""
+    for role in ITEM_DELEGATE_ROLES + COLLECTION_DELEGATE_ROLES:
+        seeds = [b"metadata", program, mint, role.encode(), authority, delegate]
+        if b58encode(find_program_address(seeds, program)[0]) == record:
+            return role
+    return "unknown"
 
 
 def check_authority(rpc: Rpc, programs: dict, authority: str, lists: dict, read: dict) -> dict:
@@ -1245,12 +1315,18 @@ def check_authority(rpc: Rpc, programs: dict, authority: str, lists: dict, read:
                 "reads does this — run the check again)"
             ]})
 
-    # key, bump, mint, delegate, update authority: 98 bytes. The role is in the
-    # record's address, not its data, so any record at all is reported. But the
-    # program honours a record only while the metadata's update authority is
-    # the one the record was made under, and `mints` is exactly what answers to
-    # this key now. A record left behind by a mint that has since moved to
-    # another authority lets nobody sign: it is listed, and is no exception.
+    # key, bump, mint, delegate, update authority: 98 bytes, and the role in the
+    # record's address. Whether a record still lets its delegate sign depends
+    # on that role, because the program looks a record up by the update
+    # authority of the *item being updated*:
+    #
+    #   * a record for one mint counts while that mint answers to this key,
+    #     and `mints` is exactly what answers to it now. Left behind by a mint
+    #     that has since moved to another authority, it lets nobody sign;
+    #   * a record for a collection is looked up with the collection's mint and
+    #     the item's authority. Where the collection NFT itself has gone makes
+    #     no difference, so it counts for as long as anything answers to this
+    #     key. So does a record whose role cannot be told from its address.
     records = rpc.program_accounts(program, [
         {"memcmp": {"offset": 0, "bytes": b58encode(bytes([METADATA_DELEGATE]))}},
         {"memcmp": {"offset": 66, "bytes": authority}},
@@ -1260,13 +1336,19 @@ def check_authority(rpc: Rpc, programs: dict, authority: str, lists: dict, read:
         data = account["data"]
         if len(data) < 98 or data[0] != METADATA_DELEGATE or b58encode(data[66:98]) != authority:
             raise RpcError("getProgramAccounts returned an account its filters exclude")
-        mint = b58encode(data[2:34])
-        record = {"record": address, "mint": mint, "delegate": b58encode(data[34:66]), "active": mint in mints}
+        mint, delegate = b58encode(data[2:34]), b58encode(data[34:66])
+        role = delegate_role(address, data[2:34], data[34:66], b58decode(authority), b58decode(program))
+        record = {
+            "record": address, "mint": mint, "delegate": delegate, "role": role,
+            "active": mint in mints if role in ITEM_DELEGATE_ROLES else bool(mints),
+        }
         report["delegate_records"].append(record)
-        if record["active"]:
-            exceptions.append({"address": address, "problems": [
-                f"metadata delegate record: {record['delegate']} can sign for {mint} too"
-            ]})
+        if not record["active"]:
+            continue
+        exceptions.append({"address": address, "problems": [
+            f"{role} record: {delegate} can sign for {mint} too" if role in ITEM_DELEGATE_ROLES
+            else f"{role} record: {delegate} can sign, through collection {mint}, for mints that answer to this key"
+        ]})
     report["exceptions"] = exceptions
     progress(f"{authority}: {len(mints)} metadata accounts, {len(records)} delegate records")
     return report
@@ -1380,6 +1462,12 @@ def facts(report: dict) -> dict:
         for index, plugin in enumerate(collection.get("external_plugins", [])):
             detail = {k: v for k, v in plugin.items() if k != "type"}
             out[f"{slug}: external plugin {index} {plugin['type']}"] = json.dumps(detail, sort_keys=True)
+        for address, plugins in collection.get("assets", {}).get("external_plugins", {}).items():
+            for index, plugin in enumerate(plugins):
+                detail = {k: v for k, v in plugin.items() if k != "type"}
+                out[f"{slug}: asset {address} external plugin {index} {plugin['type']}"] = json.dumps(
+                    detail, sort_keys=True
+                )
         for exception in collection.get("exceptions", []):
             who = exception.get("mint") or exception.get("address")
             detail = {k: v for k, v in exception.items() if k not in ("mint", "address")}
@@ -1423,6 +1511,9 @@ def render(report: dict) -> str:
     def row(label: str, value: object) -> None:
         lines.append(f"  {label:<22} {value}")
 
+    def safe() -> str:
+        return "\n".join(visible(line) for line in lines)
+
     def histogram(label: str, counts: dict) -> None:
         for index, (key, count) in enumerate(counts.items()):
             row(label if index == 0 else "", f"{count:>6}  {key}")
@@ -1458,6 +1549,8 @@ def render(report: dict) -> str:
             row("collection", c["address"])
             if "update_authority" in c:
                 row("root update authority", c["update_authority"])
+                if "expected_update_authority" in c:
+                    row("registry expects", c["expected_update_authority"])
                 row("name / uri", f"{c['name']} / {c['uri']}")
                 row("assets", f"{c['num_minted']} minted, current size {c['current_size']}, "
                     f"{c['assets']['found']} found on chain")
@@ -1484,8 +1577,11 @@ def render(report: dict) -> str:
         records = entry["delegate_records"]
         active = sum(1 for record in records if record["active"])
         row("delegate records", f"{len(records)}, {active} of them still in force" if records else "none")
+        for record in records:
+            row("", f"{record['role']}: {record['delegate']} for {record['mint']}"
+                + ("" if record["active"] else " (not in force)"))
         problems(entry["exceptions"])
-    return "\n".join(lines)
+    return safe()
 
 
 def drift(recorded: dict, observed: dict) -> list:
@@ -1558,30 +1654,32 @@ def command_check(args: argparse.Namespace) -> int:
     rpc = Rpc(endpoint, key, args.rps)
     report = run_check(rpc, cluster, registry, programs, args.slug)
     progress(f"{rpc.calls} RPC calls")
-    emit(render(report))
+    for line in render(report).split("\n"):
+        emit(line)
+    emit()
 
     if args.write:
         REPORTS.mkdir(exist_ok=True)
         recorded_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-        emit(f"\nwrote {_relative(recorded_path)}")
+        emit(f"wrote {_relative(recorded_path)}")
 
     if recorded is not None:
         for line in drift(recorded, report):
             emit(f"moved since {recorded['generated_at']}: {line}")
         changed = differences(recorded, report)
         if changed:
-            emit(f"\nCHANGED since {recorded['generated_at']} ({_relative(recorded_path)}):")
+            emit(f"CHANGED since {recorded['generated_at']} ({_relative(recorded_path)}):")
             for line in changed:
                 emit(f"  {line}")
             return 1
-        emit(f"\nwho can sign is unchanged since {recorded['generated_at']}")
+        emit(f"who can sign is unchanged since {recorded['generated_at']}")
         return 0
 
     reasons = unclean(report)
     if reasons:
-        emit(f"\nNOT CLEAN: {len(reasons)} exception(s)")
+        emit(f"NOT CLEAN: {len(reasons)} exception(s)")
         return 1
-    emit("\nclean: every live mint and asset answers to the authority recorded above, and to no other")
+    emit("clean: every live mint and asset answers to the authority recorded above, and to no other")
     return 0
 
 

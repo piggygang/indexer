@@ -97,6 +97,36 @@ def core_asset(label: str, plugins: list = None, collection: str = COLLECTION) -
 
 
 ROYALTIES = (0, bytes([2]), (500).to_bytes(2, "little") + u32(1) + key("royalty wallet") + bytes([100, 0]))
+ORACLE, APP_DATA = 1, 2  # external plugin adapter types
+UPDATE, TRANSFER = 3, 1  # lifecycle events
+
+
+def with_adapters(account: dict, adapters: list) -> dict:
+    """The account with external plugin adapters behind its own fields, and no plugins.
+
+    Each adapter is `(type, checks, config, data)`: its lifecycle checks as
+    `(event, flags)` pairs or None, the bytes of the adapter itself, and the
+    bytes of its data section or None.
+    """
+    base = account["data"]
+    at = len(base) + 9
+    bodies = records = b""
+    for kind, checks, config, data in adapters:
+        record = bytes([kind, 2])  # managed by the update authority
+        if checks is None:
+            record += bytes([0])
+        else:
+            record += bytes([1]) + u32(len(checks)) + b"".join(bytes([e]) + u32(f) for e, f in checks)
+        record += u64(at)
+        if data is None:
+            record += bytes([0, 0])
+        else:
+            record += bytes([1]) + u64(at + len(config)) + bytes([1]) + u64(len(data))
+        bodies += config + (data or b"")
+        at += len(config) + len(data or b"")
+        records += record
+    registry = bytes([4]) + u32(0) + u32(len(adapters)) + records
+    return dict(account, data=base + bytes([3]) + u64(at) + bodies + registry)
 
 
 class FakeRpc:
@@ -198,6 +228,14 @@ def metadata_of(mint: str) -> str:
 def delegate_record(mint: str, delegate: str, authority: str = AUTHORITY) -> dict:
     data = bytes([12, 255]) + a.b58decode(mint) + a.b58decode(delegate) + a.b58decode(authority)
     return {"owner": PROGRAMS["token_metadata"], "data": data}
+
+
+def record_address(mint: str, role: str, delegate: str, authority: str = AUTHORITY) -> str:
+    """Where the program keeps a delegate record: the role is one of the seeds."""
+    program = a.b58decode(PROGRAMS["token_metadata"])
+    seeds = [b"metadata", program, a.b58decode(mint), role.encode(),
+             a.b58decode(authority), a.b58decode(delegate)]
+    return a.b58encode(a.find_program_address(seeds, program)[0])
 
 
 class Toml(unittest.TestCase):
@@ -420,38 +458,49 @@ class Layouts(unittest.TestCase):
         data += u32(1) + bytes([1, 2, 0]) + u64(external_at) + bytes([0, 0])
         asset = a.decode_core_asset(data)
         self.assertEqual(asset["plugins"], [{"type": "FreezeDelegate", "authority": "Owner", "data": "01"}])
-        self.assertEqual(asset["external_plugins"], [{"type": "Oracle", "authority": "UpdateAuthority"}])
+        self.assertEqual(asset["external_plugins"],
+                         [{"type": "Oracle", "authority": "UpdateAuthority", "config": "aabbccdd"}])
 
-    def oracle(self, checks: list) -> bytes:
-        """A collection whose only plugin is an Oracle adapter with these lifecycle checks."""
-        base = core_collection()["data"]
-        at = len(base) + 9
-        pairs = b"".join(bytes([event]) + u32(flags) for event, flags in checks)
-        record = bytes([1, 2, 1]) + u32(len(checks)) + pairs + u64(at) + bytes([0, 0])
-        return base + bytes([3]) + u64(at + 4) + b"\xaa\xbb\xcc\xdd" + bytes([4]) + u32(0) + u32(1) + record
-
-    def test_what_an_external_plugin_is_consulted_on_is_kept(self):
-        decoded = a.decode_core_collection(self.oracle([(1, 4), (3, 4), (9, 1)]))
-        self.assertEqual(decoded["external_plugins"], [{
-            "type": "Oracle", "authority": "UpdateAuthority",
-            "lifecycle_checks": {"Transfer": 4, "Update": 4, "event 9": 1},
-        }])
+    def test_an_adapter_keeps_what_it_is_consulted_on_and_its_own_configuration(self):
+        account = with_adapters(core_collection(), [
+            (ORACLE, [(TRANSFER, 4), (UPDATE, 4), (9, 1)], b"oracle-account-A", None),
+            (APP_DATA, None, b"app-data-header", b"whatever the application wrote"),
+        ])
+        decoded = a.decode_core_collection(account["data"])
         self.assertEqual(decoded["plugins"], [])
+        self.assertEqual(decoded["external_plugins"], [
+            {"type": "Oracle", "authority": "UpdateAuthority",
+             "lifecycle_checks": {"Transfer": 4, "Update": 4, "event 9": 1},
+             "config": b"oracle-account-A".hex()},
+            # The data section is the application's, and is not the adapter.
+            {"type": "AppData", "authority": "UpdateAuthority", "config": b"app-data-header".hex()},
+        ])
 
-    def test_a_change_in_those_checks_alone_is_a_change(self):
-        def report_for(checks: list) -> dict:
-            collection = dict(a.decode_core_collection(self.oracle(checks)), standard="core", exceptions=[])
-            return {"collections": {"syn-core": collection}}
+    def facts_of(self, adapters: list) -> dict:
+        collection = a.decode_core_collection(with_adapters(core_collection(), adapters)["data"])
+        return {"collections": {"syn-core": dict(collection, standard="core", exceptions=[])}}
 
-        only_transfers, updates_too = report_for([(1, 4)]), report_for([(1, 4), (3, 4)])
-        self.assertEqual(a.differences(only_transfers, report_for([(1, 4)])), [])
-        changed = a.differences(only_transfers, updates_too)
-        self.assertEqual(len(changed), 1)
-        self.assertIn("syn-core: external plugin 0 Oracle", changed[0])
-        self.assertIn('"Update": 4', changed[0])
+    def test_a_change_in_an_adapter_alone_is_a_change(self):
+        recorded = self.facts_of([(ORACLE, [(TRANSFER, 4)], b"oracle-account-A", None)])
+        same = self.facts_of([(ORACLE, [(TRANSFER, 4)], b"oracle-account-A", None)])
+        self.assertEqual(a.differences(recorded, same), [])
+        for label, adapters, expected in (
+            ("it starts weighing in on updates",
+             [(ORACLE, [(TRANSFER, 4), (UPDATE, 4)], b"oracle-account-A", None)], '"Update": 4'),
+            ("it reads another account",
+             [(ORACLE, [(TRANSFER, 4)], b"oracle-account-B", None)], b"oracle-account-B".hex()),
+        ):
+            with self.subTest(change=label):
+                changed = a.differences(recorded, self.facts_of(adapters))
+                self.assertEqual(len(changed), 1)
+                self.assertIn("syn-core: external plugin 0 Oracle", changed[0])
+                self.assertIn(expected, changed[0])
+        # What an application writes into its data section is not a change.
+        app = [(APP_DATA, None, b"header", b"one")]
+        rewritten = self.facts_of([(APP_DATA, None, b"header", b"two!")])
+        self.assertEqual(a.differences(self.facts_of(app), rewritten), [])
         # Two adapters of one type are two facts, not one overwriting the other.
-        two = report_for([(1, 4)])
-        two["collections"]["syn-core"]["external_plugins"] *= 2
+        two = self.facts_of([(ORACLE, None, b"A", None), (ORACLE, None, b"B", None)])
         self.assertEqual(len([k for k in a.facts(two) if "external plugin" in k]), 2)
 
     def test_a_core_account_that_lies_about_its_plugins_is_refused(self):
@@ -685,27 +734,31 @@ class Collections(unittest.TestCase):
     def test_a_delegate_record_is_a_second_key_that_can_sign(self):
         chain = dict(chain_for(self.mints), **self.core_chain())
         delegate = address("a delegate")
-        chain[address("record")] = delegate_record(self.mints[7], delegate)
+        record = record_address(self.mints[7], "data_item_delegate", delegate)
+        chain[record] = delegate_record(self.mints[7], delegate)
         # Somebody else's record, for somebody else's authority: not ours to report.
         chain[address("foreign record")] = delegate_record(address("other mint"), delegate, STRANGER)
         report = self.reach(chain)
         entry = report["update_authorities"][AUTHORITY]
-        self.assertEqual(entry["delegate_records"], [
-            {"record": address("record"), "mint": self.mints[7], "delegate": delegate, "active": True}])
+        self.assertEqual(entry["delegate_records"], [{
+            "record": record, "mint": self.mints[7], "delegate": delegate,
+            "role": "data_item_delegate", "active": True}])
         reasons = a.unclean(report)
         self.assertEqual(len(reasons), 1)
-        self.assertIn(f"{delegate} can sign for {self.mints[7]} too", reasons[0])
+        self.assertIn(f"data_item_delegate record: {delegate} can sign for {self.mints[7]} too", reasons[0])
 
-    def test_a_delegate_record_left_behind_by_a_mint_that_moved_lets_nobody_sign(self):
+    def test_a_record_for_one_mint_counts_only_while_that_mint_answers_to_the_key(self):
         chain = dict(chain_for(self.mints), **self.core_chain())
+        delegate = address("a delegate")
         gone = address("a mint that left for another authority")
         chain[metadata_of(gone)] = metadata_account(gone, authority=STRANGER)
-        chain[address("stale record")] = delegate_record(gone, address("a delegate"))
+        chain[record_address(gone, "authority_item_delegate", delegate)] = delegate_record(gone, delegate)
         closed = address("a mint whose metadata is gone")
-        chain[address("orphan record")] = delegate_record(closed, address("a delegate"))
+        chain[record_address(closed, "data_item_delegate", delegate)] = delegate_record(closed, delegate)
         report = self.reach(chain)
         entry = report["update_authorities"][AUTHORITY]
-        self.assertEqual([r["active"] for r in entry["delegate_records"]], [False, False])
+        self.assertEqual(sorted((r["role"], r["active"]) for r in entry["delegate_records"]),
+                         [("authority_item_delegate", False), ("data_item_delegate", False)])
         self.assertEqual(a.unclean(report), [])
         self.assertIn("2, 0 of them still in force", a.render(report))
         # The day the mint answers to the key again, the record counts again.
@@ -713,6 +766,29 @@ class Collections(unittest.TestCase):
         again = self.reach(chain)["update_authorities"][AUTHORITY]
         self.assertEqual(sorted(r["active"] for r in again["delegate_records"]), [False, True])
         self.assertEqual(len(again["exceptions"]), 1)
+
+    def test_a_record_for_a_collection_counts_wherever_the_collection_nft_has_gone(self):
+        # The program looks a collection-level record up with the collection's
+        # mint and the update authority of the ITEM being updated. So when the
+        # collection NFT moves to another authority, its delegate can still
+        # sign for the members that stayed.
+        chain = dict(chain_for(self.mints), **self.core_chain())
+        delegate, collection = address("a delegate"), address("the collection nft")
+        chain[metadata_of(collection)] = metadata_account(collection, authority=STRANGER)
+        for role in ("data_delegate", "collection_delegate", "programmable_config_delegate"):
+            with self.subTest(role=role):
+                record = record_address(collection, role, delegate)
+                report = self.reach(dict(chain, **{record: delegate_record(collection, delegate)}))
+                entry = report["update_authorities"][AUTHORITY]
+                self.assertEqual(entry["delegate_records"], [{
+                    "record": record, "mint": collection, "delegate": delegate, "role": role, "active": True}])
+                self.assertEqual(len(a.unclean(report)), 1)
+                self.assertIn(f"{role} record: {delegate} can sign, through collection {collection}",
+                              a.unclean(report)[0])
+        # A record whose role cannot be told from its address is never waved through.
+        chain[address("somewhere else")] = delegate_record(address("no such mint"), delegate)
+        entry = self.reach(chain)["update_authorities"][AUTHORITY]
+        self.assertEqual([(r["role"], r["active"]) for r in entry["delegate_records"]], [("unknown", True)])
 
     def test_an_endpoint_that_ignores_its_filters_is_not_believed(self):
         chain = dict(chain_for(self.mints), **self.core_chain())
@@ -786,7 +862,8 @@ class Collections(unittest.TestCase):
         self.assertEqual((report["num_minted"], report["current_size"]), (3, 2))
         self.assertEqual([p["type"] for p in report["plugins"]], ["Royalties"])
         self.assertEqual(report["assets"], {
-            "found": 2, "plugins": {"FreezeDelegate": 1}, "uri_hosts": {"example.invalid": 2},
+            "found": 2, "plugins": {"FreezeDelegate": 1}, "external_plugins": {},
+            "uri_hosts": {"example.invalid": 2},
         })
         self.assertEqual(report["exceptions"], [])
         # The assets are found by the two fields that make them members.
@@ -839,6 +916,53 @@ class Collections(unittest.TestCase):
             report = a.check_core(FakeRpc(chain), self.core)
         self.assertEqual(report["exceptions"], [{"address": address("asset 4"), "problems": [
             "UpdateDelegate plugin of its own: the owner can update it"]}])
+
+    def test_a_root_authority_the_registry_states_is_checked_and_not_carried_along(self):
+        for stated, problems in ((AUTHORITY, []), (STRANGER, ["root update authority is not the registry's"])):
+            with self.subTest(stated=stated):
+                with contextlib.redirect_stderr(io.StringIO()):
+                    report = a.check_core(FakeRpc(self.core_chain()), dict(self.core, update_authority=stated))
+                self.assertEqual(report["expected_update_authority"], stated)
+                self.assertEqual([e["problems"] for e in report["exceptions"]], [problems] if problems else [])
+                self.assertIn(f"registry expects       {stated}", a.render({
+                    "cluster": "devnet", "commitment": "finalized", "generated_at": "now",
+                    "slots": {"first": 1, "last": 1},
+                    "inputs": {"registry": {"file": "x", "sha256": "0" * 64}},
+                    "collections": {"syn-core": report}}))
+        # Without one, the root is reported and nothing is expected of it.
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertNotIn("expected_update_authority", a.check_core(FakeRpc(self.core_chain()), self.core))
+
+    def test_an_adapter_that_is_consulted_on_updates_is_an_exception_and_is_kept_by_address(self):
+        def run(asset_checks, collection_checks=None):
+            chain = self.core_chain()
+            chain[address("asset 1")] = with_adapters(core_asset("1"), [(ORACLE, asset_checks, b"oracle-A", None)])
+            if collection_checks is not None:
+                chain[COLLECTION] = with_adapters(
+                    core_collection(), [(ORACLE, collection_checks, b"oracle-C", None)])
+            with contextlib.redirect_stderr(io.StringIO()):
+                return a.check_core(FakeRpc(chain), self.core)
+
+        quiet = run([(TRANSFER, 4)])
+        self.assertEqual(quiet["exceptions"], [])
+        self.assertEqual(quiet["assets"]["external_plugins"], {address("asset 1"): [{
+            "type": "Oracle", "authority": "UpdateAuthority",
+            "lifecycle_checks": {"Transfer": 4}, "config": b"oracle-A".hex()}]})
+        self.assertEqual(quiet["assets"]["plugins"], {"FreezeDelegate": 1, "Oracle": 1})
+
+        asked = run([(TRANSFER, 4), (UPDATE, 4)])
+        self.assertEqual(asked["exceptions"], [{"address": address("asset 1"), "problems": [
+            "Oracle adapter is consulted on its updates (flags 4)"]}])
+        # Nothing else about the collection moved, and it is still a change.
+        as_report = lambda c: {"collections": {"syn-core": c}}
+        changed = a.differences(as_report(quiet), as_report(asked))
+        self.assertEqual(len(changed), 2)
+        self.assertIn(f"syn-core: asset {address('asset 1')} external plugin 0 Oracle", changed[0])
+        self.assertIn(f"syn-core: exception {address('asset 1')}: new", changed[1])
+
+        whole = run([(TRANSFER, 4)], collection_checks=[(UPDATE, 2)])
+        self.assertEqual(whole["exceptions"], [{"address": COLLECTION, "problems": [
+            "Oracle adapter is consulted on every update in the collection (flags 2)"]}])
 
     def test_a_collection_account_that_is_not_the_registrys_is_an_exception(self):
         for label, account in (
@@ -1063,10 +1187,30 @@ class Wire(unittest.TestCase):
             a.Rpc(server.url, secret, rps=1000).call("getSlot", [])
         said = str(raised.exception)
         self.assertNotIn(secret[:6], said)
-        self.assertIn("error ***: " + "x" * 290 + "***", said)
+        self.assertIn("error ?: " + "x" * 290 + "***", said)
+
+    def test_what_is_not_text_is_never_turned_into_text_to_be_repeated(self):
+        # `str()` of a list escapes the backslash, and the key would slip past the mask.
+        secret = "s3cr3t\\k3y"
+        for label, error in (
+            ("the code", {"code": [secret], "message": "plain"}),
+            ("the message", {"code": -32602, "message": [secret]}),
+            ("both", {"code": {"k": secret}, "message": {"k": secret}}),
+            ("the error itself", [secret]),
+        ):
+            with self.subTest(carried_in=label):
+                server = self.serve(lambda n, path, body: (200, {"jsonrpc": "2.0", "id": 1, "error": error}))
+                with self.assertRaises(a.RpcError) as raised:
+                    a.Rpc(server.url, secret, rps=1000).call("getSlot", [])
+                self.assertNotIn("s3cr3t", str(raised.exception))
+        server = self.serve(lambda n, path, body: (403, {"error": {"message": [secret]}}))
+        with self.assertRaises(a.RpcError) as raised:
+            a.Rpc(server.url, secret, rps=1000).call("getSlot", [])
+        self.assertEqual(str(raised.exception), "getSlot: HTTP 403 — (not text)")
 
     def test_a_reply_without_a_context_or_from_before_the_floor_is_refused(self):
-        for label, context in (("null", None), ("a list", []), ("no slot", {}), ("a string slot", {"slot": "7"})):
+        for label, context in (("null", None), ("a list", []), ("no slot", {}), ("a string slot", {"slot": "7"}),
+                               ("a boolean slot", {"slot": True})):
             with self.subTest(context=label):
                 server = self.serve(lambda n, path, body: (
                     200, {"jsonrpc": "2.0", "id": 1, "result": {"context": context, "value": [None]}}))
@@ -1290,6 +1434,26 @@ class EndToEnd(unittest.TestCase):
             self.assertNotIn(raw, out)
         self.assertIn("Piggy\\x1b[2J\\x1b[HGang\\u202e", out)
         self.assertIn("mint account owned by evil\\x1b]0;owned\\x07", out)
+        # A value cannot bring a line of its own either: no forged row, no forged verdict.
+        forged = "Piggy Gang\n  exceptions             none\n\nclean: every live mint and asset answers"
+        self.chain[COLLECTION] = core_collection(plugins=[ROYALTIES], name=forged, uri="https://x.invalid/\n  y")
+        self.chain[self.mints[0]] = mint_account()
+        clean_status, clean_out, _ = self.check()
+        self.assertEqual(clean_status, 0)
+        self.assertEqual(self.check("--write")[0], 0)
+        self.chain[COLLECTION] = core_collection(plugins=[ROYALTIES], name="x\nwho can sign is unchanged since")
+        status, changed_out, _ = self.check("--expect-unchanged")
+        self.assertEqual(status, 1)
+        for text in (clean_out, changed_out):
+            lines = text.split("\n")
+            self.assertEqual(sum(line.startswith("clean:") for line in lines), text is clean_out)
+            self.assertEqual(sum(line.startswith("who can sign is unchanged") for line in lines), 0)
+            self.assertEqual(sum(line.lstrip().startswith("exceptions") for line in lines), 3)
+        self.assertIn("Piggy Gang\\n  exceptions             none\\n\\nclean:", clean_out)
+        self.assertIn("x\\nwho can sign is unchanged since", changed_out)
+        self.chain[COLLECTION] = core_collection(
+            plugins=[ROYALTIES], name="Piggy\x1b[2J\x1b[HGang\u202e", uri="https://example.invalid/c\r.json")
+        self.chain[self.mints[0]] = mint_account(owner="evil\x1b]0;owned\x07")
         # The report keeps the bytes as they are; JSON escapes them on its own.
         self.assertEqual(self.check("--write")[0], 1)
         written = (self.reports / "devnet.json").read_text()
