@@ -1652,6 +1652,9 @@ class EndToEnd(unittest.TestCase):
             "not an object": "[]",
             "another version": json.dumps(dict(good, version=2)),
             "no collections": json.dumps({k: v for k, v in good.items() if k != "collections"}),
+            # Read as empty by the comparison, which a clean run would then equal.
+            "no update authorities": json.dumps({k: v for k, v in good.items() if k != "update_authorities"}),
+            "update authorities that are not a table": json.dumps(dict(good, update_authorities=[])),
             "collections that are not a table": json.dumps(dict(good, collections=[1, 2])),
             "exceptions that are not a list": json.dumps(dict(good, collections={
                 "syn": dict(good["collections"]["syn"], exceptions=7)})),
@@ -1667,6 +1670,9 @@ class EndToEnd(unittest.TestCase):
                     self.assertEqual((status, out), (2, ""))
                     self.assertIn("not a report this version can compare with", err)
                     self.assertEqual(len(self.server.requests), requests, "refused before anything is read")
+        # Whole, and with nothing recorded under any authority, is still a report.
+        path.write_text(json.dumps(dict(good, update_authorities={})))
+        self.assertEqual(self.check("--expect-unchanged")[0], 0)
         path.write_text(whole)
         self.assertEqual(self.check("--expect-unchanged")[0], 0)
 

@@ -1731,13 +1731,19 @@ def read_report(path: Path, only: str = None) -> dict:
         report = json.loads(path.read_text(encoding="utf-8"))
         if report["version"] != 1:
             raise ValueError("another version")
+        # Every section a comparison reads has to be there, as a table. The
+        # comparison itself reads a missing one as empty, which is right for a
+        # registry with nothing to say and wrong for a report that lost it: a
+        # clean run would then compare equal to a report that records nothing.
+        if not all(isinstance(report[section], dict) for section in ("collections", "update_authorities")):
+            raise ValueError("a section is not a table")
         if only is not None:
             # One collection was asked about, so one is compared — and with it
             # the update authority it answers to, which is read whole either way.
             report["collections"] = {slug: c for slug, c in report["collections"].items() if slug == only}
             report["update_authorities"] = {
                 authority: entry
-                for authority, entry in report.get("update_authorities", {}).items()
+                for authority, entry in report["update_authorities"].items()
                 if only in entry["collections"]
             }
         facts(report), drift(report, report), report["generated_at"]
