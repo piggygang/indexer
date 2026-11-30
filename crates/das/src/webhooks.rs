@@ -278,6 +278,7 @@ impl WebhookClient {
             return Err(DasError::Rpc {
                 method: method.into(),
                 message: format!("HTTP {status}: {excerpt}"),
+                code: None,
             });
         }
         serde_json::from_str(&body).map_err(|source| DasError::Decode {

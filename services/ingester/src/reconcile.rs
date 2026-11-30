@@ -32,9 +32,9 @@
 //!    `getMultipleAccounts`, 100 a call, about 150 calls. A supply of zero is
 //!    a burn. The transaction that did it is then replayed by the walk tier 2
 //!    uses, so the burn becomes an activity row, and the asset is marked
-//!    burned whether or not that row could be written — unless the endpoint
-//!    did not answer for the walk at all, in which case the next sweep starts
-//!    over rather than this one closing the question half-asked.
+//!    burned whether or not that row could be written — unless the walk
+//!    ended without a final answer, in which case the next sweep starts over
+//!    rather than this one closing the question half-asked.
 //!
 //! What this cannot recover, stated rather than papered over: an ownership
 //! round-trip inside one gap (the state diff sees no change), and a
@@ -122,8 +122,9 @@ pub struct CollectionReport {
     /// the walk found no transaction it could read a burn from, or failed on
     /// an answer that asking again will not change. A missing *event*.
     pub burns_unrecorded: u64,
-    /// Of those, the ones left as they are for the next sweep: the endpoint
-    /// did not answer for their history, so neither half was settled.
+    /// Of those, the ones left as they are for the next sweep: their walk
+    /// ended without a final answer — the endpoint silent, a node saying "not
+    /// yet", the database failing — so neither half was settled.
     pub burns_deferred: u64,
     /// Signatures the targeted recovery walked.
     pub signatures: u64,
@@ -918,8 +919,8 @@ struct BurnRepair {
     marked: u64,
     /// The asset is burned and its timeline still holds no burn.
     unrecorded: bool,
-    /// Nothing was settled: the endpoint did not answer for the asset's
-    /// history, and the next sweep starts over.
+    /// Nothing was settled: the walk ended without a final answer, and the
+    /// next sweep starts over.
     deferred: bool,
 }
 
@@ -942,22 +943,23 @@ struct BurnRepair {
 /// **Then the fact — once the chain has been heard.** The supply is zero
 /// whether or not a transaction could be found, fetched and decoded, and
 /// three things can stop the event from doing the job: the walk finds nothing
-/// it can read a burn from; it fails on an *answer* (a transaction the node
-/// refuses to serve will be refused again); or the burn was stored long ago
-/// but never *applied* — the writer flags an event whose sender contradicts
-/// the open interval instead of applying it, and the rebuild that follows
-/// re-derives intervals, not `burned`. In all three the row is marked burned
-/// here; `apply_state` is a no-op when the event got there first.
+/// it can read a burn from; it fails on a *final answer* (a transaction the
+/// node refuses to serve will be refused again); or the burn was stored long
+/// ago but never *applied* — the writer flags an event whose sender
+/// contradicts the open interval instead of applying it, and the rebuild that
+/// follows re-derives intervals, not `burned`. In all three the row is marked
+/// burned here; `apply_state` is a no-op when the event got there first.
 ///
-/// **One case is left alone: the endpoint did not answer** ([`unanswered`]).
-/// Nothing has been learned about the asset's history then, and marking it
-/// burned would close the only door a later sweep has. A burned asset is no
+/// **One case is left alone: the walk was [`inconclusive`]** — no answer from
+/// the endpoint, a node saying "not yet", or the database failing under it.
+/// Nothing final has been learned about the asset's history then, and marking
+/// it burned would close the only door a later sweep has. A burned asset is no
 /// longer read by this tier; the generic walk stops *at* the newest recorded
 /// slot, so a burn sharing that slot is beyond it for good, and an asset with
 /// no recorded history is not in its backlog at all. So the asset stays as the
 /// supply read found it, counted and logged, and the next sweep does the whole
 /// of this again. It costs the API an hour of an already wrong answer, on a
-/// run in which the endpoint was failing anyway.
+/// run in which something was failing anyway.
 ///
 /// An asset marked burned with no burn in its timeline is logged by address
 /// and counted, never left to be noticed. One that *has* recorded history then
@@ -988,7 +990,7 @@ async fn settle_burn(
             // The walk may have recorded the burn before it failed further
             // down; then there is nothing left to wait for.
             Err(error)
-                if unanswered(&error) && !activity::burn_recorded(pool, asset.id).await? =>
+                if inconclusive(&error) && !activity::burn_recorded(pool, asset.id).await? =>
             {
                 log::warn!(
                     "{}: mint supply is 0, but its history could not be read ({error:#}); \
@@ -1026,23 +1028,39 @@ async fn settle_burn(
     Ok(repair)
 }
 
-/// Did a walk fail because the endpoint gave no answer, rather than an answer
-/// that was an error?
+/// Did a walk fail without a final answer — in a way the next sweep's walk
+/// could go differently?
 ///
-/// The client has already retried a transport fault or a 5xx four times by
-/// the time it reports one, so this is an endpoint that is down, throttling
-/// (a 429 is never retried) or refusing the key — and asking again in an hour
-/// is the whole remedy. A JSON-RPC error is the opposite: the node's
-/// considered reply to this request, which the same request will get again.
-/// Anything that is not the RPC at all — the database — is not this either;
-/// the state write that follows a walk would fail on it too, and say so.
-fn unanswered(error: &anyhow::Error) -> bool {
-    error.chain().any(|cause| {
-        matches!(
-            cause.downcast_ref::<DasError>(),
-            Some(DasError::Transport(_) | DasError::Status { .. })
-        )
-    })
+/// Three kinds of failure are that:
+///
+/// - **The endpoint did not answer.** A transport fault or a 5xx has already
+///   been retried four times by the client when it is reported, so this is an
+///   endpoint that is down, throttling (a 429 is never retried) or refusing
+///   the key.
+/// - **The node answered "not yet".** A JSON-RPC error is an answer, but not
+///   always a refusal: "Block not available for slot", "Node is behind by N
+///   slots" and their like are the node describing itself, not the request.
+///   [`DasError::is_final`] holds the codes.
+/// - **The database failed mid-walk.** Chosen, not obvious: the walk writes
+///   one transaction per event, so a failure can be confined to one of them —
+///   a pool timeout, a serialization failure — and the state write that
+///   follows a walk would then go through and close the question. The events
+///   the decoder produces satisfy the schema's checks by construction, so a
+///   database error here is far likelier to pass than to repeat. If one does
+///   repeat, the asset stays unburned, counted and logged every hour, which
+///   is the failure that can be seen.
+///
+/// What is left is the node's considered reply to this request — a
+/// transaction version it will not serve, a malformed response — which the
+/// same request gets again in an hour.
+fn inconclusive(error: &anyhow::Error) -> bool {
+    match error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<DasError>())
+    {
+        Some(answer) => !answer.is_final(),
+        None => true,
+    }
 }
 
 /// Walks one asset's signatures back to `floor` and replays them through the

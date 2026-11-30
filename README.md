@@ -1419,6 +1419,14 @@ one owner: `backfill-activity --address <mint> --reclassify`, which replaces an
 asset's rows as a set and prices what it re-inserts. The live path, every
 recovery walk and the crawl itself all go through the same rule.
 
+The limit of that rule: it is a check followed by a write, not one statement.
+Two writers running *different* decoders that reach the same transaction at the
+same moment — the overlap of a rolling deploy, a rollback — can still leave a
+mixture, because the unique key deduplicates rows, not readings. Closing that
+would mean writing a signature's events for an asset in one transaction under
+the asset lock, which the writer contract describes and the pipeline has never
+done (it commits per event).
+
 **Metaplex Core has no token balances, so its moves are read from the
 instruction.** A Core asset instruction opens with `(asset, collection)`, and the
 first data byte is Core's discriminator — a protocol constant, not an address.
@@ -1670,21 +1678,36 @@ one is settled in two steps:
    half of.
 2. **The fact, once the chain has been heard.** The row is marked burned whether
    or not an event could be written. The walk can find no transaction a burn is
-   readable from; it can fail on an *answer* — a transaction the node refuses to
-   serve will be refused again; and a burn can have been stored long ago without
-   being *applied* — the writer flags an event whose sender contradicts the open
-   interval instead of applying it, and the rebuild re-derives intervals, not
-   `burned`, so that asset stayed live with a burn in its own timeline.
+   readable from; it can fail on a *final answer* — a transaction the node
+   refuses to serve will be refused again; and a burn can have been stored long
+   ago without being *applied* — the writer flags an event whose sender
+   contradicts the open interval instead of applying it, and the rebuild
+   re-derives intervals, not `burned`, so that asset stayed live with a burn in
+   its own timeline.
 
-One case is left alone: **the endpoint did not answer** for the walk — a
-transport fault or a 5xx that outlasted the client's retries, a 429. Nothing has
-been learned about the asset then, and marking it burned would close the only
-door a later sweep has: a burned asset is not read by this tier again, the
-generic walk stops *at* the newest recorded slot (so a burn sharing that slot is
-beyond it for good), and an asset with no recorded history is in no backlog at
-all. So it stays as the supply read found it, counted in `burns_deferred`, and
-the next sweep does all of this again. The price is one more hour of an answer
-that was already wrong, on a run in which the endpoint was failing anyway.
+One case is left alone: **the walk ended without a final answer.** That is
+three things:
+
+- the endpoint did not answer — a transport fault or a 5xx that outlasted the
+  client's retries, a 429;
+- the node answered *not yet*. That is a JSON-RPC error too, but one about the
+  node rather than the request: block not available (-32004), node unhealthy or
+  behind (-32005), block status not available yet (-32014), minimum context
+  slot not reached (-32016), long-term storage unreachable (-32019). The client
+  now keeps the code, and `DasError::is_final` holds the list. An unsupported
+  transaction version is -32015, and final;
+- the database failed under the walk. It writes one transaction per event, so a
+  failure can be confined to one of them and the state write after it would
+  still go through.
+
+Nothing final has been learned about the asset in any of these, and marking it
+burned would close the only door a later sweep has: a burned asset is not read
+by this tier again, the generic walk stops *at* the newest recorded slot (so a
+burn sharing that slot is beyond it for good), and an asset with no recorded
+history is in no backlog at all. So it stays as the supply read found it,
+counted in `burns_deferred`, and the next sweep does all of this again. The
+price is one more hour of an answer that was already wrong, on a run in which
+something was failing anyway.
 
 The rules it keeps, and why:
 
@@ -1852,8 +1875,8 @@ does not show it to the sweep. Three numbers qualify it:
 - `burns_unrecorded` — of those, the ones now burned with **no burn event** in
   their timeline. This is the missing-event number, and the log names each
   asset.
-- `burns_deferred` — of those, the ones left untouched because the endpoint did
-  not answer for their history. They are in `burned_on_chain` again next sweep.
+- `burns_deferred` — of those, the ones left untouched because their walk ended
+  without a final answer. They are in `burned_on_chain` again next sweep.
 - `supply_unread` — mints the run could not read at all, which says how far a
   `burned_on_chain` of zero can be trusted.
 

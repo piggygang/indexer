@@ -51,8 +51,15 @@ pub enum DasError {
     Transport(String),
     #[error("{method} returned HTTP {status}")]
     Status { method: String, status: StatusCode },
-    #[error("{method} returned a JSON-RPC error: {message}")]
-    Rpc { method: String, message: String },
+    #[error("{method} returned a JSON-RPC error{}: {message}", .code.map(|code| format!(" {code}")).unwrap_or_default())]
+    Rpc {
+        method: String,
+        message: String,
+        /// The JSON-RPC `error.code`, when the node gave one. `None` for an
+        /// error this client words itself — a result of the wrong shape, an
+        /// HTTP error body.
+        code: Option<i64>,
+    },
     #[error("malformed {method} response: {0}", .source)]
     Decode {
         method: String,
@@ -65,7 +72,37 @@ pub enum DasError {
     TooManyAccounts(usize),
 }
 
+/// The JSON-RPC error codes with which a Solana node says "not now" rather
+/// than "no": the block is not available yet (-32004), the node is unhealthy
+/// or behind (-32005), the block's status is not available yet (-32014), the
+/// minimum context slot has not been reached (-32016), long-term storage could
+/// not be queried, "please try again" (-32019). The numbers and the wording
+/// are Agave's `rpc-client-api/src/custom_error.rs`, read on 2026-11-30.
+/// Every other code there is a statement about the request itself — an
+/// unsupported transaction version is -32015 — and gets the same answer again.
+const NOT_YET: [i64; 5] = [-32004, -32005, -32014, -32016, -32019];
+
 impl DasError {
+    /// Is this the endpoint's final answer to the request — one the same
+    /// request would get again?
+    ///
+    /// The other question from [`is_retryable`], which is about the next few
+    /// seconds and a retry loop. This one is for a caller that must choose
+    /// between acting on a failure and coming back in an hour: the sweep marks
+    /// an asset burned without its burn event only when asking again could not
+    /// have produced one. So no answer at all is not final — a transport
+    /// fault, any HTTP status — and neither is a JSON-RPC error that is one of
+    /// the node's own "not yet" codes. A refusal is.
+    pub fn is_final(&self) -> bool {
+        match self {
+            DasError::Transport(_) | DasError::Status { .. } => false,
+            DasError::Rpc { code, .. } => !code.is_some_and(|code| NOT_YET.contains(&code)),
+            DasError::Decode { .. } | DasError::BatchTooLarge(_) | DasError::TooManyAccounts(_) => {
+                true
+            }
+        }
+    }
+
     /// Was this a rate limit or a spent plan?
     ///
     /// Distinct from "retryable" on purpose. Retrying a 429 is what makes a
@@ -319,6 +356,7 @@ impl DasClient {
             .ok_or_else(|| DasError::Rpc {
                 method: "getGenesisHash".into(),
                 message: format!("expected a string, got {result}"),
+                code: None,
             })
     }
 
@@ -329,6 +367,7 @@ impl DasClient {
         result.as_i64().ok_or_else(|| DasError::Rpc {
             method: "getSlot".into(),
             message: format!("expected a number, got {result}"),
+            code: None,
         })
     }
 
@@ -422,6 +461,7 @@ impl DasClient {
                 // Positions are the only thing tying an answer to its mint, so
                 // a list of another length answers for none of them.
                 message: format!("expected {} accounts in `value`", mints.len()),
+                code: None,
             })?;
         Ok(accounts.iter().map(mint_supply).collect())
     }
@@ -651,6 +691,7 @@ impl DasClient {
                                     // The server's words, and these errors are
                                     // logged and stored: see [`mask`].
                                     message: mask(&error.message, &[&self.api_key]),
+                                    code: error.code,
                                 });
                             }
                             Ok(RpcResponse { result, .. }) => {
@@ -771,6 +812,8 @@ struct RpcResponse {
 struct RpcError {
     #[serde(default)]
     message: String,
+    #[serde(default)]
+    code: Option<i64>,
 }
 
 /// One `getMultipleAccounts` entry, read as a mint.
@@ -1173,6 +1216,7 @@ mod tests {
         assert!(!is_retryable(&DasError::Rpc {
             method: "getSlot".into(),
             message: "bad".into(),
+            code: None,
         }));
     }
 
@@ -1448,6 +1492,70 @@ mod tests {
         let client = DasClient::with_endpoint(&short, "").unwrap();
         let error = client.get_mint_supplies(&mints).await.unwrap_err();
         assert!(matches!(error, DasError::Rpc { .. }), "{error:?}");
+    }
+
+    /// "Not now" and "no" are both JSON-RPC errors, and a caller that marks an
+    /// asset burned on the second must not do it on the first.
+    #[test]
+    fn a_not_yet_from_the_node_is_not_its_final_answer() {
+        let rpc = |code: Option<i64>| DasError::Rpc {
+            method: "getTransaction".into(),
+            message: "…".into(),
+            code,
+        };
+        // Agave's `custom_error.rs`: block not available, node unhealthy,
+        // block status not yet available, minimum context slot not reached,
+        // long-term storage unreachable.
+        for code in [-32004, -32005, -32014, -32016, -32019] {
+            assert!(!rpc(Some(code)).is_final(), "{code}");
+        }
+        // An unsupported transaction version, invalid params, a method the
+        // endpoint does not have, a slot that was skipped — and an error this
+        // client worded itself, which has no code.
+        for code in [Some(-32015), Some(-32602), Some(-32601), Some(-32007), None] {
+            assert!(rpc(code).is_final(), "{code:?}");
+        }
+        // No answer at all is never final, whatever the status.
+        assert!(!DasError::Transport("reset".into()).is_final());
+        for status in [429u16, 500, 503, 401] {
+            assert!(
+                !DasError::Status {
+                    method: "getTransaction".into(),
+                    status: StatusCode::from_u16(status).unwrap(),
+                }
+                .is_final(),
+                "{status}"
+            );
+        }
+        assert!(DasError::TooManyAccounts(101).is_final());
+    }
+
+    /// The code has to survive the trip: it is all that tells the two apart.
+    #[tokio::test]
+    async fn a_json_rpc_error_keeps_its_code() {
+        let endpoint = test_support::answering_with("200 OK", |_request| {
+            json!({"jsonrpc": "2.0", "id": "indexer",
+                   "error": {"code": -32005, "message": "Node is behind by 42 slots"}})
+            .to_string()
+        })
+        .await;
+        let client = DasClient::with_endpoint(&endpoint, "").unwrap();
+        let error = client.get_transaction("SYNsig").await.unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                DasError::Rpc {
+                    code: Some(-32005),
+                    ..
+                }
+            ),
+            "{error:?}"
+        );
+        assert!(!error.is_final());
+        assert_eq!(
+            error.to_string(),
+            "getTransaction returned a JSON-RPC error -32005: Node is behind by 42 slots"
+        );
     }
 
     /// A transaction newer than the client claims to read is refused with an

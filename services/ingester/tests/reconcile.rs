@@ -56,8 +56,13 @@ struct Script {
     /// a test of "no answer" does not have to sit through its backoff.)
     throttled: BTreeSet<String>,
     /// Signatures `getTransaction` refuses with a JSON-RPC error — an answer,
-    /// and the same one every time.
+    /// and the same one every time (-32015, a transaction version this client
+    /// did not ask for).
     refused: BTreeSet<String>,
+    /// Signatures `getTransaction` answers "not yet" for: also a JSON-RPC
+    /// error, and about the node rather than the request (-32004, "Block not
+    /// available for slot").
+    not_yet: BTreeSet<String>,
 }
 
 /// A mint account as `getMultipleAccounts` returns it under `jsonParsed`.
@@ -220,11 +225,14 @@ async fn handle(
         return stream.flush().await;
     }
 
-    let mut error: Option<&str> = None;
+    let mut error: Option<(i64, &str)> = None;
     let result = match body["method"].as_str() {
         Some("getSlot") => json!(script.slot),
         Some("getMultipleAccounts") if script.mints_unreadable => {
-            error = Some("getMultipleAccounts is not available on this endpoint");
+            error = Some((
+                -32601,
+                "getMultipleAccounts is not available on this endpoint",
+            ));
             Value::Null
         }
         Some("getMultipleAccounts") => {
@@ -273,7 +281,13 @@ async fn handle(
             let signature = body["params"][0].as_str().unwrap_or_default();
             fetched.lock().unwrap().push(signature.to_string());
             if script.refused.contains(signature) {
-                error = Some("Transaction version (9) is not supported by the requesting client.");
+                error = Some((
+                    -32015,
+                    "Transaction version (9) is not supported by the requesting client.",
+                ));
+            }
+            if script.not_yet.contains(signature) {
+                error = Some((-32004, "Block not available for slot 500"));
             }
             script
                 .transactions
@@ -285,8 +299,8 @@ async fn handle(
     };
 
     let payload = match error {
-        Some(message) => json!({"jsonrpc": "2.0", "id": "indexer",
-                                "error": {"code": -32601, "message": message}}),
+        Some((code, message)) => json!({"jsonrpc": "2.0", "id": "indexer",
+                                        "error": {"code": code, "message": message}}),
         None => json!({"jsonrpc": "2.0", "id": "indexer", "result": result}),
     }
     .to_string();
@@ -1918,4 +1932,93 @@ async fn a_burned_asset_das_still_names_an_owner_for_does_not_end_the_probe(pool
     assert_eq!(report.scanned, AGREE_STREAK + 1, "{report:?}");
     assert_eq!(report.stale, 1, "the moved owner behind it is still found");
     assert_eq!(report.updated, 1);
+}
+
+#[sqlx::test(migrations = "../../crates/data-model/migrations")]
+#[ignore = "needs DATABASE_URL"]
+async fn a_node_that_says_not_yet_leaves_the_burn_for_the_next_sweep(pool: PgPool) {
+    // A JSON-RPC error is an answer, but not always a refusal. "Block not
+    // available for slot" is the node describing itself, and it will have the
+    // block in a moment. Taken as final, it marked the asset burned with no
+    // burn event — and for an asset with no recorded history nothing ever
+    // walks it again.
+    let (mint, holder) = (pk(1), pk(10));
+    let collection_id = allowlist_collection(&pool, std::slice::from_ref(&mint)).await;
+    insert_asset(&pool, collection_id, &mint, &holder, 100).await;
+    let script = || Script {
+        slot: 1_000,
+        assets: BTreeMap::from([(mint.clone(), das_asset(&mint, &holder, false))]),
+        signatures: BTreeMap::from([(mint.clone(), vec![signature_at(&sig(1), 500)])]),
+        transactions: BTreeMap::from([(sig(1), burn_tx(&mint, &holder, 500))]),
+        mints: BTreeMap::from([(mint.clone(), mint_account("0"))]),
+        ..Script::default()
+    };
+
+    let mut behind = FakeHelius::bind().await;
+    behind.serve(Script {
+        not_yet: BTreeSet::from([sig(1)]),
+        ..script()
+    });
+    let das = behind.client();
+    let report = reconcile::run(&pool, &das, &pipeline(&pool, &das), Some(1_000))
+        .await
+        .unwrap();
+    report.log("test");
+    assert_eq!(report.collections[0].burns_deferred, 1);
+    assert_eq!(report.collections[0].burns_unrecorded, 0);
+    assert_eq!(
+        asset_state(&pool, &mint).await,
+        (false, Some(holder.clone()), Some(100)),
+        "not marked burned on a 'not yet'"
+    );
+
+    // The next sweep, once the node has caught up.
+    let mut caught_up = FakeHelius::bind().await;
+    caught_up.serve(script());
+    let das = caught_up.client();
+    let report = reconcile::run(&pool, &das, &pipeline(&pool, &das), Some(1_000))
+        .await
+        .unwrap();
+    assert_eq!(report.recorded(), 1, "the burn event, an hour late");
+    assert_eq!(report.collections[0].burns_deferred, 0);
+    assert_eq!(asset_state(&pool, &mint).await, (true, None, None));
+}
+
+#[sqlx::test(migrations = "../../crates/data-model/migrations")]
+#[ignore = "needs DATABASE_URL"]
+async fn a_database_failure_inside_the_walk_defers_the_burn_too(pool: PgPool) {
+    // The walk writes one transaction per event, so the database can fail
+    // under one of them and still take the state write that follows. That
+    // write would close the question with the burn event unwritten — so a
+    // failure that is not the RPC's final answer leaves the asset alone.
+    //
+    // The failure here is forced: a burn whose token account names an owner
+    // that is not a public key, which `activity`'s own CHECK refuses.
+    let (mint, holder) = (pk(1), pk(10));
+    let collection_id = allowlist_collection(&pool, std::slice::from_ref(&mint)).await;
+    insert_asset(&pool, collection_id, &mint, &holder, 100).await;
+
+    let mut fake = FakeHelius::bind().await;
+    fake.serve(Script {
+        slot: 1_000,
+        assets: BTreeMap::from([(mint.clone(), das_asset(&mint, &holder, false))]),
+        signatures: BTreeMap::from([(mint.clone(), vec![signature_at(&sig(1), 500)])]),
+        transactions: BTreeMap::from([(sig(1), burn_tx(&mint, "not a public key", 500))]),
+        mints: BTreeMap::from([(mint.clone(), mint_account("0"))]),
+        ..Script::default()
+    });
+    let das = fake.client();
+    let pipeline = pipeline(&pool, &das);
+
+    let report = reconcile::run(&pool, &das, &pipeline, Some(1_000))
+        .await
+        .unwrap();
+    report.log("test");
+    assert_eq!(report.burned_on_chain(), 1);
+    assert_eq!(report.collections[0].burns_deferred, 1);
+    assert_eq!(report.collections[0].burns_unrecorded, 0);
+    assert_eq!(
+        asset_state(&pool, &mint).await,
+        (false, Some(holder), Some(100))
+    );
 }
