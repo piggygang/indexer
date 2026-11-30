@@ -1,0 +1,189 @@
+{
+  "version": 1,
+  "issue": "PIG-182",
+  "generated_at": "2026-11-28T21:03:19Z",
+  "cluster": "mainnet-beta",
+  "genesis_hash": "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d",
+  "commitment": "finalized",
+  "slots": {
+    "first": 475096556,
+    "last": 475097787
+  },
+  "inputs": {
+    "registry": {
+      "file": "config/mainnet-beta/collections.toml",
+      "sha256": "74cdb46d677eaa3257c28e797c764e5e9f7d33109a32e177259ba8c28202c9cc"
+    },
+    "programs": {
+      "token_metadata": "metaqbxxUerdq28cj1RbAWkYQm3ybzjb6a8bt518x1s",
+      "spl_token": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+    }
+  },
+  "collections": {
+    "piggy-sol-gang": {
+      "standard": "token_metadata",
+      "expected_update_authority": "7NsngNMtXJNdHgeK4znQDZ5xVzT2nkGoGRGhMWApejCV",
+      "mints": {
+        "file": "config/mainnet-beta/seeds/piggy-sol-gang.mints.json",
+        "sha256": "a02e1e62ff3d328fb5ab32f90d4f043dc37e48e003240704a238b1730f894b90",
+        "count": 10000
+      },
+      "live": 7841,
+      "burned": 2159,
+      "burned_metadata_closed": 1892,
+      "burned_metadata_left_open": 267,
+      "unknown": 0,
+      "metadata_under_expected_authority": 8108,
+      "live_update_authorities": {
+        "7NsngNMtXJNdHgeK4znQDZ5xVzT2nkGoGRGhMWApejCV": 7841
+      },
+      "live_mutable": 7841,
+      "live_immutable": 0,
+      "exceptions": [],
+      "context": {
+        "uri_hosts": {
+          "pub-b1a45763f0a64d8fa271f66f5514a561.r2.dev": 7825,
+          "shdw-drive.genesysgo.net": 16
+        },
+        "token_standards": {
+          "NonFungible": 7825,
+          "(not set)": 16
+        },
+        "collections": {
+          "(not set)": 7841
+        },
+        "creators": {
+          "Pigv3gFWLWJL8QwrFBkdZLe1RYzNJTSJPGEUNVimJjh 0% verified, 7NsngNMtXJNdHgeK4znQDZ5xVzT2nkGoGRGhMWApejCV 100%": 7841
+        },
+        "seller_fee_basis_points": {
+          "500": 7841
+        }
+      }
+    },
+    "piggy-girl-gang": {
+      "standard": "token_metadata",
+      "expected_update_authority": "7NsngNMtXJNdHgeK4znQDZ5xVzT2nkGoGRGhMWApejCV",
+      "mints": {
+        "file": "config/mainnet-beta/seeds/piggy-girl-gang.mints.json",
+        "sha256": "697f9ab31700bfded2e4a0656bc0be72f6d201e82d4dfc19c2b77efe33f45370",
+        "count": 5000
+      },
+      "live": 4416,
+      "burned": 584,
+      "burned_metadata_closed": 0,
+      "burned_metadata_left_open": 584,
+      "unknown": 0,
+      "metadata_under_expected_authority": 5000,
+      "live_update_authorities": {
+        "7NsngNMtXJNdHgeK4znQDZ5xVzT2nkGoGRGhMWApejCV": 4416
+      },
+      "live_mutable": 4416,
+      "live_immutable": 0,
+      "exceptions": [],
+      "context": {
+        "uri_hosts": {
+          "rk2cjjujjgvqwsmy.public.blob.vercel-storage.com": 4416
+        },
+        "token_standards": {
+          "(not set)": 4416
+        },
+        "collections": {
+          "(not set)": 4416
+        },
+        "creators": {
+          "Pigv3gFWLWJL8QwrFBkdZLe1RYzNJTSJPGEUNVimJjh 0% verified, 7NsngNMtXJNdHgeK4znQDZ5xVzT2nkGoGRGhMWApejCV 100%": 4416
+        },
+        "seller_fee_basis_points": {
+          "500": 4416
+        }
+      }
+    },
+    "pig-mud": {
+      "standard": "token_metadata",
+      "expected_update_authority": "7NsngNMtXJNdHgeK4znQDZ5xVzT2nkGoGRGhMWApejCV",
+      "mints": {
+        "file": "config/mainnet-beta/seeds/pig-mud.mints.json",
+        "sha256": "2d7265bf2cc02a79cbe0f9ce8762f2c9be3bb191ab838d4a9e87866e66a99047",
+        "count": 2073
+      },
+      "live": 1995,
+      "burned": 78,
+      "burned_metadata_closed": 7,
+      "burned_metadata_left_open": 71,
+      "unknown": 0,
+      "metadata_under_expected_authority": 2066,
+      "live_update_authorities": {
+        "7NsngNMtXJNdHgeK4znQDZ5xVzT2nkGoGRGhMWApejCV": 1995
+      },
+      "live_mutable": 1995,
+      "live_immutable": 0,
+      "exceptions": [],
+      "context": {
+        "uri_hosts": {
+          "shdw-drive.genesysgo.net": 1982,
+          "storageapi.fleek.co": 13
+        },
+        "token_standards": {
+          "NonFungible": 1995
+        },
+        "collections": {
+          "(not set)": 1995
+        },
+        "creators": {
+          "5uJo36TpiSjGCjLQXvyqCugZRJAPWs4F97m68hrxV6bJ 0% verified, 7NsngNMtXJNdHgeK4znQDZ5xVzT2nkGoGRGhMWApejCV 100%": 1995
+        },
+        "seller_fee_basis_points": {
+          "500": 1995
+        }
+      }
+    },
+    "piggy-gang": {
+      "standard": "core",
+      "address": "J3nHgSDJj6CPj2ypuDWNuvuiYii965RcSmFAPQVDWA18",
+      "program": "CoREENxT6tW1HoK8ypY1SxRMZTcVPm7R94rH4PZNhX7d",
+      "update_authority": "7NsngNMtXJNdHgeK4znQDZ5xVzT2nkGoGRGhMWApejCV",
+      "name": "Piggy Gang",
+      "uri": "https://piggysolgang.s3.amazonaws.com/metadata/03dd82c0e9889c567422.json",
+      "num_minted": 747,
+      "current_size": 745,
+      "plugins": [
+        {
+          "type": "Royalties",
+          "authority": "UpdateAuthority",
+          "basis_points": 500,
+          "creators": [
+            {
+              "address": "5VPGC9GwjG8FtCTigFmCzWY4Wk6qLGayNrxtJj1TYm6U",
+              "percentage": 100
+            }
+          ],
+          "rule_set": "None"
+        }
+      ],
+      "external_plugins": [],
+      "assets": {
+        "found": 745,
+        "plugins": {},
+        "external_plugins": {},
+        "uri_hosts": {
+          "pub-b1a45763f0a64d8fa271f66f5514a561.r2.dev": 745
+        }
+      },
+      "exceptions": []
+    }
+  },
+  "update_authorities": {
+    "7NsngNMtXJNdHgeK4znQDZ5xVzT2nkGoGRGhMWApejCV": {
+      "collections": [
+        "pig-mud",
+        "piggy-girl-gang",
+        "piggy-sol-gang"
+      ],
+      "metadata_accounts": 15174,
+      "in_the_mint_lists": 15174,
+      "unlisted": [],
+      "delegate_records": [],
+      "exceptions": []
+    }
+  }
+}

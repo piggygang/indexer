@@ -92,6 +92,7 @@ config/              the ONLY home of on-chain addresses
     seeds/*.mints.json closed mint lists for Token Metadata collections without a certified collection
     raffles.toml       the raffles program id and deploy slot, or "not deployed"
   marketplaces.toml  marketplace program id → label; one file for every cluster
+  programs.toml      the two programs the authority check decodes accounts of; one file for every cluster
 openapi/
   v1.yaml            the frozen v1 API contract (ALG-620); redocly.yaml lints it
 crates/
@@ -104,6 +105,9 @@ services/
 asset-backup/
   backup.py    PIG-217 — the one-off copy of the PSG and Piggy Gang files off third-party hosts
   manifests/   sha256 of every file in that backup; no binary reads them
+authority-check/
+  authority.py PIG-182 — who can sign a metadata update, per collection, read from the chain
+  reports/     what it read, one file per cluster; `check --expect-unchanged` compares against it
 ```
 
 `services/ingester` (ALG-623) is the third binary. The `api` service deliberately does not watch `config/**` or
@@ -2474,6 +2478,152 @@ whose job is to write other people's files to disk.
 Not covered, on purpose: Piggy Girl Gang, which already sits on Vercel Blob (whose
 account that store is in is PIG-184's question, not this one's), and the 79 PSG mints the
 map leaves out, which have no art id to fetch (PIG-183).
+
+## Authority check (PIG-182)
+
+Not part of the indexer either; it lives here because the registry and the mint lists it
+checks do. Every metadata update the migration plan makes needs one signature, and whose
+it is was an assumption: the registry *states* an `update_authority` for each Token
+Metadata collection, and nothing had ever compared that with the chain.
+`authority-check/authority.py` does, for every enabled collection in a cluster's
+registry, and `authority-check/reports/<cluster>.json` records what it read.
+
+### The run (2026-11-28, mainnet-beta)
+
+| collection | standard | listed | live | burned | update authority of the live ones | `isMutable` | exceptions |
+|---|---|---|---|---|---|---|---|
+| `piggy-sol-gang` | Token Metadata | 10 000 | 7 841 | 2 159 | `7Nsng…ejCV` on all 7 841 | all | 0 |
+| `piggy-girl-gang` | Token Metadata | 5 000 | 4 416 | 584 | `7Nsng…ejCV` on all 4 416 | all | 0 |
+| `pig-mud` | Token Metadata | 2 073 | 1 995 | 78 | `7Nsng…ejCV` on all 1 995 | all | 0 |
+| `piggy-gang` | Core | 747 minted | 745 | 2 | root `7Nsng…ejCV`; every asset defers to the collection | no `ImmutableMetadata` anywhere | 0 |
+
+One key signs for all four: `7NsngNMtXJNdHgeK4znQDZ5xVzT2nkGoGRGhMWApejCV`, the
+`update_authority` the registry already named for the three Token Metadata collections —
+and, which the registry has no field for, the root update authority of the Piggy Gang
+Core collection. That collection account carries one plugin, Royalties (5%, one
+recipient, no rule set, managed by the update authority), and **no `UpdateDelegate`**;
+its URI is the S3 document the backup section above describes. None of the 745 assets
+has a plugin of its own, so nothing sits between the root authority and any of them.
+
+### Asked from both sides
+
+The per-mint read starts from the registry, so on its own it can only confirm what the
+registry already lists. The check therefore asks the Token Metadata program the opposite
+question as well: every metadata account, anywhere, whose update authority is that key.
+It returns 15 174 — exactly the 14 252 live mints above plus the 922 burned ones whose
+metadata account was left open, and the same accounts, not just the same number. The key
+controls nothing outside the three mint lists, and no listed mint answers to anyone else.
+The same query for delegate records (Token Metadata lets an update authority hand a mint
+to a second signer) returns none.
+
+### Why a row can be believed
+
+1. **The accounts, not an index of them.** Every figure comes from
+   `getMultipleAccounts` and filtered `getProgramAccounts` at `finalized`, never from
+   DAS: DAS is an index of these accounts that trails them, and the indexer built on it
+   is wrong about which mints are live (below). An NFT's mint and metadata accounts
+   travel in the same call, so both are seen at one slot, and every call carries
+   the newest slot any earlier call saw as `minContextSlot`, so the run never steps back
+   in time and a lagging node cannot answer from before something already found. It also means no API key — the public RPC serves every call the check
+   makes: 17 073 mints in about 350 requests, three to eight minutes depending on the day.
+2. **Nothing is trusted for where it was found.** A metadata account has to be owned by
+   the Token Metadata program and name the mint it was derived from; a mint account has
+   to be owned by the token program; the collection by the Core program the registry
+   names; and the endpoint has to state the cluster's genesis hash first, because on the
+   wrong chain every mint is merely missing, which would read as "all burned". The
+   metadata address derivation is thirty lines of Python, pinned in the tests to
+   addresses `solana find-program-derived-address` produced.
+3. **Decoded the way the programs decode.** A metadata account is read as Token
+   Metadata's own lenient deserializer reads it — an account the program cannot
+   deserialize is one nobody can update, so that is an exception rather than a guess —
+   and the Core layouts are the declarations in `mpl-core`'s source, in their order. The
+   tests build every account from synthetic keys and run in CI.
+4. **Counted twice, from opposite ends.** For Token Metadata that is the section above.
+   For Core, the 745 assets found by filtering on their update authority equal the
+   `current_size` the collection account keeps for itself.
+
+### Running it
+
+```bash
+python3 -I authority-check/authority.py check --cluster mainnet-beta --rpc https://api.mainnet-beta.solana.com
+python3 -I authority-check/authority.py check --cluster mainnet-beta --rpc <endpoint> --expect-unchanged   # before every mainnet update
+python3 -I authority-check/authority.py check --cluster mainnet-beta --rpc <endpoint> --write              # after a deliberate change: record it
+python3 -I -m unittest discover -s authority-check                                                         # its tests; no network
+```
+
+The first form exits 1 on any exception: a live mint under another key, an immutable one,
+an account that is not what its address promises, a delegate of any kind — a Token
+Metadata delegate record still in force, or an `UpdateDelegate` plugin that lets somebody
+but the update authority sign — and a Core adapter (an Oracle, a lifecycle hook) that is
+consulted on updates. `--expect-unchanged` asks
+the question a release gate actually has — *has who-can-sign moved since the table was
+written* — and compares with the committed report instead: the authorities, every
+exception, the Core collection's root authority, plugins, adapters and URI, an asset's
+own adapters, and anything the key controls beyond the mint lists. Counts are deliberately not part of that comparison.
+Pigs are burned and swapped every week, which changes how many there are and not who
+holds the pen; the counts that moved are printed and nothing more. So the day the app's
+key becomes an update delegate (PIG-226), or the authorities move (PIG-216), the gate
+fails until the new state is recorded with `--write` and committed — which is the point.
+The two flags cannot be combined: a run that replaced the report it was comparing against
+would fail once and pass the next time.
+
+`--rpc` takes the bare endpoint, by the rules `indexer-config` applies: https, no query
+string, no credentials, and only its origin is ever printed. A provider that wants a key
+gets it from the environment — `--rpc https://mainnet.helius-rpc.com --api-key-env
+HELIUS_API_KEY --rps 10` — never from the command line, and only over https. Exit status 2 means the check
+could not be made (wrong chain, unreachable endpoint, a registry it will not guess its
+way around), which is never to be read as a pass. Standard library only and Python 3.9,
+because that is what macOS ships: the registry is read by a strict reader for the part of
+TOML these files are written in, which refuses anything else by line number, and which
+the tests hold to `tomllib` on a Python that has one.
+
+Program ids come from `config/programs.toml` and the expected authorities from the
+registry; the script holds no address of its own. It does repeat the two genesis hashes
+from `crates/config`, for the reason they are allowed there.
+
+### What the run taught us
+
+- **"Live" is the mint's supply, and the indexer does not have it.** 685 NFTs the API
+  serves as live, each with an owner, have a supply of zero: 260 Piggy SOL Gang, 381 Piggy
+  Girl Gang and 44 Pig Mud. All but one still have their metadata account, so the token
+  went in a plain SPL `burn` rather than through Token Metadata. For 431 of them the API
+  still names one old marketplace escrow as the owner, and every one of the 26 looked at
+  was pulled out of that escrow and burned on 2026-09-12; others went through
+  wallet-cleanup tools as recently as 2026-11-19 and 2026-11-20. The indexer has no
+  activity row for those transactions, still shows the owner from before the burn, and
+  the hourly reconciliation, which takes a burn from DAS's `burnt` flag and nothing
+  else, has not corrected it in eleven weeks. Of the 922 burns that left the metadata
+  account open it knows 238; of the 1 899 that closed it, all but one. Every mint the
+  indexer calls burned *is* burned, so the disagreement runs one way only. The live
+  counts above are therefore lower than `stats.supply`, and a mint list for a mainnet
+  update should be built from the mint account's supply, not from the API. Fixing the
+  indexer is its own piece of work (PIG-343).
+- **A burned mint's metadata can still be written.** All 922 leftover metadata accounts
+  are mutable and under the same key. An update run that includes them wastes a fee per
+  mint and breaks nothing.
+- **There is no `UpdateDelegate` plugin to add a delegate to.** The plan for the app's
+  key (PIG-226) says "add it as an additional delegate on the collection's UpdateDelegate
+  plugin". The plugin does not exist yet, so the first transaction creates it.
+- **Two comments in the mainnet registry describe an older chain.** Every live Piggy
+  Girl Gang URI already points at the Vercel Blob copy, not at shdw-drive (the update
+  authority rewrote them on 2026-08-29, in some 5 000 `UpdateMetadataAccountV2`
+  transactions); and Pig Mud's URIs name shdw-drive for 1 982 mints and fleek for only
+  13. Piggy SOL Gang is further along than its entry says as well: 7 825 of the 7 841
+  live URIs already are the r2.dev path the `metadata_uri_template` spells out, and the
+  other 16 still name shdw-drive. The templates still do their job, so the registry is
+  left alone here; the comments belong to the stories that remove the templates
+  (PIG-206, PIG-207, PIG-208).
+- **Nothing is in a certified collection, and the token standard is uneven.** The
+  `collection` field is unset on all 14 252 live mints. `token_standard` is unset on
+  every Piggy Girl Gang and on those 16 Piggy SOL Gang — accounts no instruction that
+  sets it has ever rewritten — and `NonFungible` everywhere else. Worth having both
+  shapes among the PIG-204 rehearsal fixtures.
+- **A free RPC tier can refuse the batch size.** One public provider caps
+  `getMultipleAccounts` at ten keys and answers 403 with the reason in the body, so the
+  check repeats what a refusing endpoint says instead of reporting a bare status.
+
+Not covered, on purpose: proving that the team *holds* the key. That is a signature, not
+a read, and it is recorded in the issue.
 
 ## Roadmap
 
