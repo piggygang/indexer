@@ -185,7 +185,7 @@ cargo run -p indexer-admin -- seed --expect-unchanged   # the seed is a no-op th
 | `HELIUS_WEBHOOK_API` | `admin webhook` | — | the management API host, `https://api-mainnet.helius-rpc.com` **on every cluster**: Helius manages webhooks per account and puts a webhook's cluster in its type (`raw` / `rawDevnet`, derived from `SOLANA_CLUSTER`), and `api-devnet` answers 404 for `/v0/webhooks`. So it is the one endpoint whose host is not checked against the cluster. No default (it had one until PIG-113). Helius's docs and their own SDK disagree on the host — this is the SDK's |
 | `WEBHOOK_POLL_MS` / `WEBHOOK_BATCH` / `WEBHOOK_LEASE_SECS` / `WEBHOOK_MAX_ATTEMPTS` / `WEBHOOK_GRACE_SECS` / `WEBHOOK_RETAIN_DAYS` | no | `1000` / `50` / `60` / `5` / `120` / `30` | drain pacing. `RETAIN_DAYS` must outlast a dual-run evaluation window — `coverage()` reads those rows |
 | `RECONCILE_TIP_INTERVAL_SECS` | no | `30` | ingester only: the tip probe — one `searchAssets` per collection filter, newest-acted-on first. This is the freshness knob; `0` disables it and leaves the hourly sweep as the only correction |
-| `RECONCILE_INTERVAL_SECS` | no | `3600` | ingester only: the periodic state sweep (ALG-624). A connect lowers it to `RECONNECT_FLOOR` (600 s) for one run rather than bypassing it. `0` disables the sweep **and** the deep pass outright — there is no longer a separate on-`Connected` reconcile for it to leave behind |
+| `RECONCILE_INTERVAL_SECS` | no | `3600` | ingester only: the periodic state sweep (ALG-624), and with it the read of every unburned mint's supply that finds the burns DAS does not flag (PIG-343). A connect lowers it to `RECONNECT_FLOOR` (600 s) for one run rather than bypassing it. `0` disables the sweep **and** the deep pass outright — there is no longer a separate on-`Connected` reconcile for it to leave behind |
 | `RECONCILE_DEEP_INTERVAL_SECS` | no | `604800` | ingester only: the weekly deep pass — supply, burned assets, attribute changes |
 | `RECONCILE_RPS` | no | `10` | ingester only: RPC ceiling for everything the schedule runs — the probe, the sweep and the deep pass share one limiter, because Helius meters DAS at 10 req/s on the Developer plan and two limiters set to 10 would ask for 20. The live writer is deliberately outside it |
 | `RARITY_INTERVAL_SECS` | no | `86400` | ingester only: backstop for the rarity drain (ALG-627). The dirty flag is the real trigger, so this only bounds how long a missed flag can sit; `0` disables the drain |
@@ -1371,6 +1371,30 @@ transaction is never read as an NFT move. No on-chain address appears in Rust:
 `jsonParsed` labels SPL instructions by name, and Metaplex Core is recognised
 structurally against the collection address the registry supplies.
 
+**Between the two balances, the instructions are followed.** A balance is the
+state before the transaction and the state after it. That describes a token
+which moves once, and says nothing about an account the token only passed
+through. On 2026-09-12 a wallet took pigs out of an old marketplace escrow and
+burned them, each in one transaction: open a token account, have the escrow
+program transfer the pig into it, `burn`, `closeAccount`. That account exists at
+neither end, so it has no balance on either side — the transfer had no receiver,
+the burn had no token, and a transaction that destroyed an NFT decoded to
+nothing (PIG-343). The decoder now keeps a ledger: it starts from the
+pre-balances, each `transfer` moves the token to its destination whatever the
+balances say about that account, and a later `transfer` or `burn` finds it
+there. An account opened inside the transaction is named by the instruction
+that opened it (`initializeAccount*`, or the ATA program's `create`). So that
+transaction reads as a transfer from the escrow to the wallet and a burn by the
+wallet, `seq` 0 and 1 — and so does a move-and-burn through an account that was
+there all along, empty, and a second hop in one transaction, neither of which
+was read before. A token enters the ledger only from a pre-balance of exactly
+one token with no decimals, so an instruction is never believed on its own.
+
+**And the amount is read.** The token program accepts a `transfer` or a `burn`
+of zero. An account holding an NFT, named by one, used to decode as a real
+transfer — or as a burn, which is the one thing recorded here that nothing ever
+takes back. `amount` (or `tokenAmount.amount`) has to be `1`.
+
 **Metaplex Core has no token balances, so its moves are read from the
 instruction.** A Core asset instruction opens with `(asset, collection)`, and the
 first data byte is Core's discriminator — a protocol constant, not an address.
@@ -1550,7 +1574,7 @@ would otherwise never reconcile at all.
 | | cadence | what it does |
 |---|---|---|
 | tip probe | `RECONCILE_TIP_INTERVAL_SECS`, default 30 | one `searchAssets` per collection filter, sorted `recent_action` desc — *what changed*, rather than *everything, so we can find what changed*. Disagreeing assets get `apply_state` plus the same recovery walk |
-| state sweep | `RECONCILE_INTERVAL_SECS`, default 3600 | `getAssetBatch` / `searchAssets` over every tracked asset → `apply_state` (`upsert_batch` for assets it is discovering); assets that disagree get their signatures walked and replayed as `source = 'reconcile'`; Core departures flip `membership_status`; flagged assets get their intervals rebuilt |
+| state sweep | `RECONCILE_INTERVAL_SECS`, default 3600 | `getAssetBatch` / `searchAssets` over every tracked asset → `apply_state` (`upsert_batch` for assets it is discovering); assets that disagree get their signatures walked and replayed as `source = 'reconcile'`; Core departures flip `membership_status`; flagged assets get their intervals rebuilt. Then the chain itself: the mint account of every Token Metadata asset not marked burned is read for its supply, and zero is a burn ([below](#burned-is-read-from-the-mint-pig-343)) |
 | deep pass | `RECONCILE_DEEP_INTERVAL_SECS`, default 604800 | the DAS backfill itself — supply, burned assets, attribute changes. It re-fetches only documents whose URI changed, so an unchanged collection issues zero HTTP |
 
 ### The tip probe: ask what changed
@@ -1592,6 +1616,104 @@ An asset the probe surfaces that has never been crawled has no useful recovery
 floor, so it gets a full history walk; that is bounded at 5 per run, because it
 is the expensive case and the rest keep their corrected owner until the next
 run.
+
+### Burned is read from the mint (PIG-343)
+
+DAS cannot be the authority on burns. It flags an NFT `burnt` when its
+*metadata* account is closed, which a Token Metadata burn does and a plain SPL
+`burn` does not — and a plain `burn` plus `closeAccount` is what wallet-cleanup
+tools send. DAS goes on returning such an NFT unflagged: with an empty owner,
+which the sweep rightly reads as "not known" and keeps the stored one, or with
+the owner it had before the burn, which the sweep simply agrees with. Either
+way there was never anything to correct. On 2026-11-28 the API served **685**
+burned pigs as live, each with an owner — 260 Piggy SOL Gang, 381 Piggy Girl
+Gang, 44 Pig Mud, some of them burned in 2022 — and `stats.supply` was too high
+by that many, with the holder lists to match. The authority check found it, by
+reading the mint accounts.
+
+So the sweep reads them too. For every Token Metadata asset not marked burned:
+`getMultipleAccounts`, 100 a call, at `finalized` — about 150 calls an hour, 15 s
+at `RECONCILE_RPS`. **A supply of zero is a burn, however it was made**, and each
+one is settled in two steps:
+
+1. **The event.** The asset's signatures are walked newest first and replayed
+   through the live decoder, as for any other candidate, so the burn becomes an
+   `activity` row (`source = 'reconcile'`) which closes the open interval, sets
+   `burned` and clears the owner — in order. The walk goes back to the asset's
+   newest recorded event *and through it*: that transaction is read again,
+   because a floor only ever meant "everything the decoder of the day could
+   read", and a move and a burn in one transaction is exactly what it could read
+   half of.
+2. **The fact, unconditionally.** The row is marked burned whether or not an
+   event could be written. The walk can fail; it can find no transaction a burn
+   is readable from; and a burn can have been stored long ago without being
+   *applied* — the writer flags an event whose sender contradicts the open
+   interval instead of applying it, and the rebuild re-derives intervals, not
+   `burned`, so that asset stayed live with a burn in its own timeline.
+
+The rules it keeps, and why:
+
+- **Only a mint account stating a supply of zero is a burn.** An address with no
+  account behind it, an account the node does not read as a token mint, a call
+  that fails — those are *unread*, counted (`supply_unread`), retried next
+  sweep, and never a burn. `burned` is monotone everywhere in this schema:
+  nothing un-burns an asset, so nothing short of the mint saying so may burn
+  one. On the wrong chain every mint is missing, which read as a burn would
+  empty the catalogue. The read is `jsonParsed`, so the node states what it
+  parsed (`spl-token`, `mint`) and no program id enters Rust.
+- **A failed read costs the sweep nothing else.** It leaves its mints unread
+  and the run finishes. Failing instead would discard the state pass already
+  written and — a run that does not finish stays due — repeat it ten seconds
+  later.
+- **Burns are settled outside the candidate cap.** The candidate list is capped
+  at 2 000 and what falls off its end is flagged for an ownership rebuild, which
+  is the wrong thing to do to an asset whose only fault is an unrecorded burn.
+  The day this was written the list stood at some 1 850, with 685 burns to add.
+- **An asset with no recorded history stops at its burn.** It has no floor, and
+  a third of the catalogue has never been crawled. Walking such an asset's
+  whole life here would store every sale it passed as a plain transfer — this
+  path prices nothing — under the very `(signature, seq)` the archival crawl
+  wants for the priced row. The burn is the last thing that happened to the
+  token and the walk is newest first, so it takes the burn and stops; the rest
+  is `backfill-activity`'s.
+- **An owner DAS names for a burned asset is not news.** DAS still attributes a
+  plain-burned NFT to its last holder, and neither writer will ever give a
+  burned asset an owner. The diff — the sweep's and the probe's — used to call
+  that a moved owner every time it looked: a write that changes nothing and a
+  walk that finds nothing, per asset, per run, for good.
+
+An asset marked burned with no burn in its timeline is logged by address and
+counted (`burns_unrecorded`). If it has recorded history, that history now
+contradicts it — an open interval on a burned asset is `integrity_owner_mismatch`
+— so the [drift backlog](#the-drift-backlog) retries its walk every sweep. If it
+has none, `backfill-activity --address <mint>` completes it, with prices.
+
+**Why not the cheaper trigger.** An empty DAS owner on an asset the database has
+an owner for looked like the "token account closed" signal, and reading only
+those mints would be a handful of calls instead of 150. It is not reliable: for
+some burned NFTs DAS returns the previous owner, not an empty one. This README
+has recorded an instance since ALG-626 without knowing it — `J7jnrbnM…` in the
+[acceptance table](#acceptance), where the endpoint and DAS agree on 23. All 23
+are burned.
+
+Measured against mainnet on 2026-11-30, over 83 of the 685 — at least one from
+each of the 54 wallets the indexer attributes them to: the decoder reads the
+burn in all 83. The burning transaction was the newest signature naming the
+mint for 38, the second newest for 44 (under a Token Metadata resize of the
+account in August 2025, which names the mint), and the third for one. The
+walk's ceiling is 100.
+
+One thing the burns turned up on the way. The RPC refuses a transaction newer
+than the client says it can read, and `getTransaction` said version 0. One of
+those 83 burns is a **version-1** transaction, and so is the burn of a pig DAS
+*had* flagged, on 2026-10-27: a month later the hourly sweep was still logging
+the node's refusal for it. A walk is newest first and stops on an error, so
+nothing older than a version-1 transaction was recoverable for its asset
+either. Under `jsonParsed` such a transaction reads like any other where the
+decoder looks, and both burns decode as burns, so `getTransaction` now asks for
+version 1. `getTransactionsForAddress` (the archival crawl) and the WebSocket
+subscription still ask for 0: neither could be tried against Helius from where
+this was written.
 
 ### Everything that reconciles is a spawned task
 
@@ -1659,7 +1781,8 @@ Every run records itself per collection under `backfill_state`
 *"Counters for logs/metrics (processed, corrections-per-run, ...)"*.
 
 ```sh
-psql "$DATABASE_URL" -c "SELECT c.slug, s.finished_at, s.progress->>'corrections' \
+psql "$DATABASE_URL" -c "SELECT c.slug, s.finished_at, s.progress->>'corrections' AS corrections, \
+       s.progress->>'burned_on_chain' AS burned_on_chain, s.progress->>'supply_unread' AS supply_unread \
   FROM backfill_state s JOIN collections c ON c.id = s.collection_id \
  WHERE s.kind = 'reconcile';"
 ```
@@ -1671,6 +1794,15 @@ one claim measured one way. On a healthy stream it is 0; a spike means the
 stream is losing events, and `overflowed` means more than 2 000 assets
 disagreed at once. That is ALG-628's alert predicate, alongside the existing
 `now() - ingest_state.updated_at > 2 min`.
+
+`burned_on_chain` sits next to it and is the other half of it: assets the run
+found served as live with a mint supply of zero — burns nothing had recorded.
+It is counted before the run settles them, so one dropped burn reads `1` for
+one sweep and `0` after. **It should stay at 0**, and it is the one miss
+`corrections` could never show, because DAS does not show it to the sweep.
+`supply_unread` says how far that zero can be trusted: mints the run could not
+read are not in it. `burns_unrecorded` counts the ones marked burned without a
+burn event; the log names them.
 
 Each run also snapshots the integrity views, so `integrity(owner=… allowlist=…
 symbol=… dirty=…)` in the log is the same number `SELECT count(*) FROM
@@ -1974,6 +2106,31 @@ SELECT progress->>'scanned', progress->>'stale', progress->>'duration_ms',
   FROM backfill_state WHERE kind = 'reconcile_tip' ORDER BY finished_at DESC;
 ```
 
+```sql
+-- Is Helius delivering at all? A healthy lane and a dead one look the same from
+-- inside: 200s when asked, no errors, a quiet inbox, a heartbeat that keeps
+-- moving. Only the arrivals differ. (Rows are pruned after WEBHOOK_RETAIN_DAYS,
+-- so "no rows" means none for that long.)
+SELECT max(received_at) AS last_delivery, count(*) AS retained FROM webhook_inbox;
+```
+
+Railway's HTTP log for the service answers the same question without the
+database — `POST /webhooks/helius` with a `200` is a delivery — and
+`indexer-admin webhook --dry-run` says what Helius has registered, for free.
+
+That check exists because the lane was found silent. On 2026-11-30, looking for
+two burns the indexer had no row for (PIG-343): the HTTP log, which reached back
+to 2026-11-04, held not one `POST /webhooks/helius` from Helius; the consumer
+that ran from 2026-11-16 to 2026-11-22 exited reporting `events=0`; and the
+lane's cursor had not moved past a slot from 2026-09-07. With the WebSocket
+retired, the tip probe and the sweep were the only things recording activity.
+They did record it — which is why nothing looked wrong — except for the one
+kind of change DAS never shows them: a plain burn. The 685 are of three kinds:
+burns older than the indexer, which the first backfill took from DAS as live;
+the move-and-burns of 2026-09-12, which would not have decoded had they been
+delivered; and plain burns since, which nothing delivered. The logs do not say
+why Helius stopped; `indexer-admin webhook --dry-run` is where to look first.
+
 Nothing alerts on any of this yet — ALG-628 owns that, and the predicates above
 are the ones it should use.
 
@@ -2178,6 +2335,10 @@ criterion asks for and then some:
 | `1BWutmTv…` | 433 | 433 | match, over 5 pages |
 
 and, run over the whole tracked set, **0 of 17 820 assets disagree**.
+
+(Agreeing with DAS turned out not to be agreeing with the chain. All 23 of
+`J7jnrbnM…`'s are NFTs whose token was burned — mint supply 0 — which DAS still
+attributes to that wallet. See [Burned is read from the mint](#burned-is-read-from-the-mint-pig-343).)
 
 Two traps are worth recording, because both produce a convincing false
 mismatch. First, **`searchAssets` by `ownerAddress` is not ground truth**: it
@@ -2596,8 +2757,9 @@ from `crates/config`, for the reason they are allowed there.
   account open it knows 238; of the 1 899 that closed it, all but one. Every mint the
   indexer calls burned *is* burned, so the disagreement runs one way only. The live
   counts above are therefore lower than `stats.supply`, and a mint list for a mainnet
-  update should be built from the mint account's supply, not from the API. Fixing the
-  indexer is its own piece of work (PIG-343).
+  update should be built from the mint account's supply, not from the API. This is the
+  indexer as it was on the day of the run; PIG-343 made the sweep read the supply itself
+  ([Burned is read from the mint](#burned-is-read-from-the-mint-pig-343)).
 - **A burned mint's metadata can still be written.** All 922 leftover metadata accounts
   are mutable and under the same key. An update run that includes them wastes a fee per
   mint and breaks nothing.
@@ -2641,3 +2803,4 @@ a read, and it is recorded in the issue.
 - PIG-134 — per-cluster registry (`config/<cluster>/`) + raffles program config — done; the devnet registry holds placeholders until the fixture addresses land
 - PIG-116 — the `devnet` Railway environment: its own Postgres, `api`, `ingester`, `admin`, `api.devnet.indexer.piggygang.net`, deploying `main` — done
 - PIG-139 — seed + backfill the devnet registry, register its webhook, verify live tracking
+- PIG-343 — burns read from the mint's supply in the hourly sweep, a move and a burn in one transaction decoded, version-1 transactions fetched — done

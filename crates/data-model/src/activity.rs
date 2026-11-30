@@ -676,6 +676,25 @@ pub async fn drifted_count<'e>(exec: impl PgExecutor<'e>) -> sqlx::Result<i64> {
     .await
 }
 
+/// Does this asset's timeline hold a burn?
+///
+/// Asked by the reconciliation sweep about an asset whose mint supply is
+/// zero, on either side of the walk that looks for the transaction: before,
+/// because a burn that is stored needs no walk at all, and after, because
+/// "burned on chain, and no burn event could be recorded" is something a run
+/// must say out loud rather than leave to be noticed.
+///
+/// Stored, not applied: an event the writer flagged `ownership_dirty` instead
+/// of applying is a row like any other, and it is the row this asks about.
+pub async fn burn_recorded<'e>(exec: impl PgExecutor<'e>, asset_id: i64) -> sqlx::Result<bool> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM activity WHERE asset_id = $1 AND kind = 'burn')",
+    )
+    .bind(asset_id)
+    .fetch_one(exec)
+    .await
+}
+
 /// Flags an asset for the ownership rebuild without recording an event —
 /// used when a commit-time conflict persists past a retry.
 pub async fn mark_dirty<'e>(exec: impl PgExecutor<'e>, asset_id: i64) -> sqlx::Result<()> {

@@ -188,13 +188,17 @@ pub async fn run(pool: &PgPool, das: &DasClient, pipeline: &Pipeline) -> anyhow:
             };
             report.tracked += 1;
 
-            // The same asymmetries the sweep's diff applies: DAS not knowing an
-            // owner is not the same as there being none, and burning is
-            // monotone.
+            // The same asymmetries the sweep's diff applies. DAS not knowing an
+            // owner is not the same as there being none. And burning is
+            // monotone, which cuts both ways: a burn DAS asserts that we have
+            // not recorded is news, and an owner DAS names for an asset we hold
+            // as burned is not. It does name one — DAS keeps the last owner of
+            // an NFT burned with a plain SPL `burn` — and the writer gives a
+            // burned asset no owner.
             let das_owner = (!asset.burnt)
                 .then(|| asset.owner().map(str::to_string))
                 .flatten();
-            let owner_moved = das_owner.is_some() && stored.owner != das_owner;
+            let owner_moved = !stored.burned && das_owner.is_some() && stored.owner != das_owner;
             let newly_burned = asset.burnt && !stored.burned;
 
             if owner_moved || newly_burned {
@@ -280,7 +284,17 @@ async fn apply(
             // will pick the timeline up.
             None => continue,
         };
-        match reconcile::recover_asset(pool, das, pipeline, stored, floor, budget).await {
+        match reconcile::recover_asset(
+            pool,
+            das,
+            pipeline,
+            stored,
+            floor,
+            budget,
+            reconcile::Stop::AtFloor,
+        )
+        .await
+        {
             Ok((seen, outcome)) => {
                 budget = budget.saturating_sub(seen);
                 report.signatures += seen;

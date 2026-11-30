@@ -21,6 +21,7 @@ pub mod webhooks;
 pub use asset::Asset;
 pub use backfill::{BackfillOptions, BackfillReport, BatchProgress, CollectionReport};
 pub use client::{
-    ArchivedTx, DasClient, DasError, Reachability, SearchFilter, SearchPage, SignatureInfo, TxPage,
+    ArchivedTx, DasClient, DasError, MintSupply, Reachability, SearchFilter, SearchPage,
+    SignatureInfo, TxPage, MAX_ACCOUNTS,
 };
 pub use cluster::ClusterError;

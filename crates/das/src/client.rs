@@ -19,6 +19,32 @@ use crate::asset::Asset;
 /// DAS caps `getAssetBatch` at 1 000 ids.
 pub const MAX_BATCH: usize = 1000;
 
+/// The RPC caps `getMultipleAccounts` at 100 accounts.
+pub const MAX_ACCOUNTS: usize = 100;
+
+/// The newest transaction version `getTransaction` is asked to return.
+///
+/// The RPC refuses a transaction newer than the client says it can read —
+/// with an error, not a null — and until PIG-343 this said 0. Version-1
+/// transactions were already on mainnet: on 2026-10-27 a wallet-cleanup tool
+/// burned a pig in one, and a month later the hourly sweep was still logging
+/// *"Transaction version (1) is not supported by the requesting client. Please
+/// try the request again with the following configuration parameter:
+/// "maxSupportedTransactionVersion": 1"* for it. The walk is newest first and
+/// stops on that error, so nothing older than a version-1 transaction can be
+/// recovered for its asset either, and the webhook drain retires such a
+/// delivery after its fifth refusal.
+///
+/// Under `jsonParsed` a version-1 transaction reads like any other where the
+/// decoder looks — account keys, instructions, inner instructions, balances —
+/// and that burn decodes as a burn; `decode.rs` pins the shape. It is a
+/// statement about that decoder, so it goes up by hand when the next version
+/// has been looked at, never to "whatever the node supports".
+///
+/// `getTransactionsForAddress` and the WebSocket subscription still say 0.
+/// Neither could be tried against Helius when this was raised.
+const MAX_TRANSACTION_VERSION: u8 = 1;
+
 #[derive(Debug, thiserror::Error)]
 pub enum DasError {
     #[error("http transport: {0}")]
@@ -35,6 +61,8 @@ pub enum DasError {
     },
     #[error("getAssetBatch accepts at most {MAX_BATCH} ids, got {0}")]
     BatchTooLarge(usize),
+    #[error("getMultipleAccounts accepts at most {MAX_ACCOUNTS} accounts, got {0}")]
+    TooManyAccounts(usize),
 }
 
 impl DasError {
@@ -63,6 +91,27 @@ pub struct BatchResult {
     /// Requested ids DAS does not know. Never silently dropped: the run
     /// reports them so nobody mistakes a short collection for a complete one.
     pub missing: Vec<String>,
+}
+
+/// What a mint account says about how many of its tokens exist.
+///
+/// Three answers and not a number, because only one of them is a statement
+/// about the token. A caller that marks an NFT burned on a supply of zero is
+/// writing something nothing takes back, so "there is no such account" and
+/// "that is not a mint" must never be able to read as zero.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MintSupply {
+    /// A token mint, and its supply in base units. For an NFT that is `1`
+    /// while it exists and `0` once it is burned — however it was burned.
+    Supply(u64),
+    /// No account at this address. A mint of the original token program
+    /// cannot be closed, so it outlives its last token: for one of those this
+    /// is the wrong chain or a wrong address, not a burn. (Token-2022 can
+    /// close an empty mint. None is tracked, and one that was would be
+    /// reported as unread, not guessed at.)
+    Missing,
+    /// An account the node does not read as a token mint.
+    NotAMint,
 }
 
 /// One transaction from [`DasClient::get_transactions_for_address`].
@@ -330,11 +379,51 @@ impl DasClient {
             {
                 "encoding": "jsonParsed",
                 "commitment": "confirmed",
-                "maxSupportedTransactionVersion": 0,
+                "maxSupportedTransactionVersion": MAX_TRANSACTION_VERSION,
             }
         ]);
         let value = self.rpc("getTransaction", params).await?;
         Ok((!value.is_null()).then_some(value))
+    }
+
+    /// The token supply of up to [`MAX_ACCOUNTS`] mints, in request order,
+    /// read from the mint accounts themselves.
+    ///
+    /// This is what "burned" means on chain, and DAS does not carry it: DAS
+    /// flags an NFT `burnt` when its *metadata* account is closed, which a
+    /// plain SPL `burn` never does. Such an NFT comes back from DAS unflagged,
+    /// with an empty owner or with the last one it had, and the indexer served
+    /// 685 of them as live (PIG-343). The mint account is the token's own
+    /// record, and its supply is zero from the transaction that burned it.
+    ///
+    /// `finalized`, not the `confirmed` the recovery walk reads transactions
+    /// at: the caller writes a burn on the strength of this, a burn is never
+    /// unwritten, and thirteen seconds do not matter to an hourly pass.
+    ///
+    /// `jsonParsed`, so the node says what it read — `type: "mint"` of
+    /// `program: "spl-token"` — and it picks that parser by the account's
+    /// owner. That is the check that the account belongs to a token program,
+    /// made without a program id in this file.
+    pub async fn get_mint_supplies(&self, mints: &[String]) -> Result<Vec<MintSupply>, DasError> {
+        if mints.len() > MAX_ACCOUNTS {
+            return Err(DasError::TooManyAccounts(mints.len()));
+        }
+        if mints.is_empty() {
+            return Ok(Vec::new());
+        }
+        let params = json!([mints, {"encoding": "jsonParsed", "commitment": "finalized"}]);
+        let result = self.rpc("getMultipleAccounts", params).await?;
+        let accounts = result
+            .get("value")
+            .and_then(Value::as_array)
+            .filter(|accounts| accounts.len() == mints.len())
+            .ok_or_else(|| DasError::Rpc {
+                method: "getMultipleAccounts".into(),
+                // Positions are the only thing tying an answer to its mint, so
+                // a list of another length answers for none of them.
+                message: format!("expected {} accounts in `value`", mints.len()),
+            })?;
+        Ok(accounts.iter().map(mint_supply).collect())
     }
 
     /// Full transaction history for an address, oldest first, in one call.
@@ -684,6 +773,32 @@ struct RpcError {
     message: String,
 }
 
+/// One `getMultipleAccounts` entry, read as a mint.
+///
+/// Strict in one direction only: anything that is not plainly a token mint
+/// with a readable supply is [`MintSupply::NotAMint`]. Nothing here can turn
+/// an answer this does not understand into a supply of zero.
+fn mint_supply(account: &Value) -> MintSupply {
+    if account.is_null() {
+        return MintSupply::Missing;
+    }
+    // `spl-token-2022` is the same account for this purpose; an account the
+    // node could not parse has `data` as a base64 pair and no `program`.
+    let is_token_program = matches!(
+        account.pointer("/data/program").and_then(Value::as_str),
+        Some("spl-token" | "spl-token-2022")
+    );
+    let is_mint = account.pointer("/data/parsed/type").and_then(Value::as_str) == Some("mint");
+    let supply = account
+        .pointer("/data/parsed/info/supply")
+        .and_then(Value::as_str)
+        .and_then(|supply| supply.parse::<u64>().ok());
+    match supply {
+        Some(supply) if is_token_program && is_mint => MintSupply::Supply(supply),
+        _ => MintSupply::NotAMint,
+    }
+}
+
 /// Transport faults and server-side congestion are worth another try;
 /// everything else is the server's considered answer. 404 in particular must
 /// be terminal — it is what a dead metadata host returns for every one of a
@@ -728,7 +843,10 @@ fn is_retryable(error: &DasError) -> bool {
         DasError::Status { status, .. } => {
             status.is_server_error() || *status == StatusCode::REQUEST_TIMEOUT
         }
-        DasError::Rpc { .. } | DasError::Decode { .. } | DasError::BatchTooLarge(_) => false,
+        DasError::Rpc { .. }
+        | DasError::Decode { .. }
+        | DasError::BatchTooLarge(_)
+        | DasError::TooManyAccounts(_) => false,
     }
 }
 
@@ -1229,6 +1347,140 @@ mod tests {
             "a Referer was sent to the redirect target:\n{request}"
         );
         assert!(!request.contains("s3cr3t-key"), "leaked:\n{request}");
+    }
+
+    /// A mint account as the RPC returns it under `jsonParsed`.
+    fn parsed_mint(program: &str, kind: &str, supply: Value) -> Value {
+        json!({
+            "data": {
+                "parsed": {"info": {"decimals": 0, "isInitialized": true, "supply": supply},
+                           "type": kind},
+                "program": program,
+                "space": 82,
+            },
+            "executable": false,
+            "lamports": 1_461_600,
+        })
+    }
+
+    /// Marking an NFT burned is written once and never taken back, so the one
+    /// reading that may cause it is a token mint stating a supply of zero.
+    /// Everything this does not recognise has to come out as "not a mint",
+    /// and nothing may default its way to zero.
+    #[test]
+    fn only_a_token_mint_with_a_readable_supply_has_one() {
+        let supply = |account: Value| mint_supply(&account);
+        assert_eq!(
+            supply(parsed_mint("spl-token", "mint", json!("1"))),
+            MintSupply::Supply(1)
+        );
+        assert_eq!(
+            supply(parsed_mint("spl-token", "mint", json!("0"))),
+            MintSupply::Supply(0)
+        );
+        assert_eq!(
+            supply(parsed_mint("spl-token-2022", "mint", json!("0"))),
+            MintSupply::Supply(0)
+        );
+        // No account at all: the wrong chain, or a wrong address.
+        assert_eq!(supply(Value::Null), MintSupply::Missing);
+        // A token *account* of the same program, whose balance is not a supply.
+        assert_eq!(
+            supply(parsed_mint("spl-token", "account", json!("0"))),
+            MintSupply::NotAMint
+        );
+        // Another program's account that happens to parse with a `supply`.
+        assert_eq!(
+            supply(parsed_mint("stake", "mint", json!("0"))),
+            MintSupply::NotAMint
+        );
+        // An account the node could not parse comes back as raw bytes.
+        assert_eq!(
+            supply(json!({"data": ["AAAA", "base64"], "lamports": 1})),
+            MintSupply::NotAMint
+        );
+        // A supply that is missing, not a string, or not a number.
+        for unreadable in [json!(null), json!(0), json!(""), json!("-1"), json!("zero")] {
+            assert_eq!(
+                supply(parsed_mint("spl-token", "mint", unreadable.clone())),
+                MintSupply::NotAMint,
+                "{unreadable}"
+            );
+        }
+        assert_eq!(supply(json!({})), MintSupply::NotAMint);
+    }
+
+    /// The read is `finalized` and `jsonParsed`, and an answer is matched to
+    /// its mint by position — so an answer of another length matches nothing.
+    #[tokio::test]
+    async fn mint_supplies_come_back_in_request_order_from_finalized_state() {
+        let mints = vec!["SYNmintA".to_string(), "SYNmintB".to_string()];
+        let endpoint = test_support::answering_with("200 OK", |request| {
+            let asked_as_intended = request.contains(r#""method":"getMultipleAccounts""#)
+                && request.contains(r#"["SYNmintA","SYNmintB"]"#)
+                && request.contains(r#""commitment":"finalized""#)
+                && request.contains(r#""encoding":"jsonParsed""#);
+            if !asked_as_intended {
+                return json!({"jsonrpc": "2.0", "id": "indexer",
+                              "error": {"code": -32602, "message": "not the request this test expects"}})
+                .to_string();
+            }
+            json!({"jsonrpc": "2.0", "id": "indexer", "result": {
+                "context": {"slot": 475_000_000u64},
+                "value": [parsed_mint("spl-token", "mint", json!("0")), null],
+            }})
+            .to_string()
+        })
+        .await;
+        let client = DasClient::with_endpoint(&endpoint, "").unwrap();
+        assert_eq!(
+            client.get_mint_supplies(&mints).await.unwrap(),
+            vec![MintSupply::Supply(0), MintSupply::Missing]
+        );
+
+        let short = test_support::answering_with("200 OK", |_request| {
+            json!({"jsonrpc": "2.0", "id": "indexer", "result": {
+                "context": {"slot": 1}, "value": [null],
+            }})
+            .to_string()
+        })
+        .await;
+        let client = DasClient::with_endpoint(&short, "").unwrap();
+        let error = client.get_mint_supplies(&mints).await.unwrap_err();
+        assert!(matches!(error, DasError::Rpc { .. }), "{error:?}");
+    }
+
+    /// A transaction newer than the client claims to read is refused with an
+    /// error, and the claim was 0 while version-1 transactions were burning
+    /// pigs on mainnet.
+    #[tokio::test]
+    async fn a_transaction_is_asked_for_up_to_the_version_the_decoder_reads() {
+        let endpoint = test_support::answering_with("200 OK", |request| {
+            if !request.contains(r#""maxSupportedTransactionVersion":1"#) {
+                // What the node says to a client that asked for less.
+                return json!({"jsonrpc": "2.0", "id": "indexer", "error": {
+                    "code": -32015,
+                    "message": "Transaction version (1) is not supported by the requesting client.",
+                }})
+                .to_string();
+            }
+            json!({"jsonrpc": "2.0", "id": "indexer", "result": {"slot": 5, "version": 1}})
+                .to_string()
+        })
+        .await;
+        let client = DasClient::with_endpoint(&endpoint, "").unwrap();
+        let transaction = client.get_transaction("SYNsig").await.unwrap();
+        assert_eq!(transaction, Some(json!({"slot": 5, "version": 1})));
+    }
+
+    #[tokio::test]
+    async fn too_many_mints_are_rejected_before_the_network() {
+        let client = DasClient::with_endpoint("https://example.invalid", "k").unwrap();
+        let mints = vec![String::new(); MAX_ACCOUNTS + 1];
+        let error = client.get_mint_supplies(&mints).await.unwrap_err();
+        assert!(matches!(error, DasError::TooManyAccounts(n) if n == MAX_ACCOUNTS + 1));
+        assert!(!is_retryable(&error));
+        assert_eq!(client.get_mint_supplies(&[]).await.unwrap(), Vec::new());
     }
 
     #[tokio::test]

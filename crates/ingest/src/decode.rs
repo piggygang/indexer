@@ -19,6 +19,14 @@
 //!   [`DecodeContext::token_account_owners`] fills that in for the archival
 //!   crawl, from the same transactions via
 //!   [`harvest_token_account_owners`].
+//! - **Between the two balances, the instructions are followed.** A balance is
+//!   the state before the transaction and after it, which says nothing about
+//!   an account the token only passed through. A token moved into an account
+//!   and burned from it in the same transaction is in neither list — and when
+//!   that account was also opened and closed there, the account itself is in
+//!   neither. `Ledger` therefore starts from the pre-balances and carries
+//!   each NFT along as the instructions move it, so the second step is read
+//!   from where the first one left the token.
 //! - **No on-chain address appears in this file.** `jsonParsed` labels SPL
 //!   instructions by *name*, so matching is on strings. Metaplex Core is not
 //!   parsed by the RPC, so it is recognised structurally against the
@@ -203,6 +211,7 @@ pub fn decode_json(payload: &Value, ctx: &DecodeContext) -> Decoded {
     let mut seen_programs = BTreeSet::new();
     let mut seq_by_address: BTreeMap<String, i16> = BTreeMap::new();
     let mut core_seen = BTreeSet::new();
+    let mut ledger = Ledger::new(&pre, &post, ctx);
 
     for instruction in flatten_instructions(message, meta) {
         if let Some(program_id) = instruction.get("programId").and_then(Value::as_str) {
@@ -265,10 +274,13 @@ pub fn decode_json(payload: &Value, ctx: &DecodeContext) -> Decoded {
         };
 
         let event = match name {
-            "transfer" | "transferChecked" => token_transfer(info, &pre, &post),
-            "burn" | "burnChecked" => token_burn(info, &pre),
+            "transfer" | "transferChecked" => ledger.transfer(info),
+            "burn" | "burnChecked" => ledger.burn(info),
             "mintTo" | "mintToChecked" => token_mint(info, &post),
-            _ => None,
+            _ => {
+                ledger.open(name, info);
+                None
+            }
         };
 
         if let Some((address, kind, from_owner, to_owner)) = event {
@@ -290,51 +302,185 @@ pub fn decode_json(payload: &Value, ctx: &DecodeContext) -> Decoded {
 
 type Classified = (String, DecodedKind, Option<String>, Option<String>);
 
-fn token_transfer(
-    info: &Value,
-    pre: &BTreeMap<String, Balance>,
-    post: &BTreeMap<String, Balance>,
-) -> Option<Classified> {
-    let source = info.get("source").and_then(Value::as_str)?;
-    let destination = info.get("destination").and_then(Value::as_str)?;
-    // The source's *pre* state names the mint and the sender; the
-    // destination's *post* state names the receiver.
-    let sent = pre.get(source)?;
-    if !sent.is_nft_unit() {
-        return None;
-    }
-    let received = post.get(destination);
-    let to_owner = received.and_then(|b| b.owner.clone());
-    let from_owner = sent.owner.clone();
-
-    // Moving between two token accounts of the same wallet is an ATA
-    // migration, not a change of ownership.
-    if from_owner.is_some() && from_owner == to_owner {
-        return None;
-    }
-    // `activity_transfer_shape` requires a receiver; without one this is not
-    // something we may record as a transfer.
-    to_owner.as_ref()?;
-
-    Some((
-        sent.mint.clone(),
-        DecodedKind::Transfer,
-        from_owner,
-        to_owner,
-    ))
+/// One NFT, in the token account that holds it at this point of the
+/// transaction.
+#[derive(Debug, Clone)]
+struct Unit {
+    mint: String,
+    /// The wallet the holding account belongs to, when anything names it.
+    owner: Option<String>,
 }
 
-fn token_burn(info: &Value, pre: &BTreeMap<String, Balance>) -> Option<Classified> {
-    let account = info.get("account").and_then(Value::as_str)?;
-    let held = pre.get(account)?;
-    if !held.is_nft_unit() {
-        return None;
+/// Where each NFT is while the instructions are walked.
+///
+/// Token balances are two snapshots: every token account as the transaction
+/// found it, and as it left it. A token that moves once is fully described by
+/// them — the source's *pre* entry names the mint and the sender, the
+/// destination's *post* entry names the receiver — and that is all this
+/// decoder read for its first three months.
+///
+/// It is not enough for a token that moves twice. On 2026-09-12 one wallet
+/// took pigs out of an old marketplace escrow and burned them, each in a
+/// single transaction: open a token account, have the escrow program transfer
+/// the pig into it, `burn`, `closeAccount`. That account has no balance before
+/// the transaction and none after — it did not exist at either end — so the
+/// transfer had no receiver, the burn had no token, and the decoder returned
+/// nothing for a transaction that destroyed an NFT. Eleven weeks later the
+/// indexer still showed 431 burned pigs as held by that escrow (PIG-343). The
+/// same holds one step short of that shape: an account that was there all
+/// along, empty, shows `"0"` on both sides of a move-and-burn.
+///
+/// So the instructions are followed. The ledger starts with every account the
+/// pre-balances show holding one NFT, and each transfer moves that entry to
+/// its destination, whatever the balances say about the destination. A later
+/// transfer or burn then finds the token where the earlier instruction put it.
+///
+/// What it does not do is believe an instruction on its own. A unit enters the
+/// ledger only from a pre-balance of exactly one token of a mint with no
+/// decimals, and can only be moved from where the ledger already has it; a
+/// `burn` of `"1"` from an account the ledger knows nothing about is one base
+/// unit of somebody's fungible token, and stays unread.
+struct Ledger<'a> {
+    pre: &'a BTreeMap<String, Balance>,
+    post: &'a BTreeMap<String, Balance>,
+    ctx: &'a DecodeContext,
+    /// Token account → wallet, for the accounts this transaction opened. The
+    /// one source of an owner for an account closed again before the end.
+    opened: BTreeMap<String, String>,
+    /// Token account → the NFT it holds right now.
+    units: BTreeMap<String, Unit>,
+}
+
+impl<'a> Ledger<'a> {
+    fn new(
+        pre: &'a BTreeMap<String, Balance>,
+        post: &'a BTreeMap<String, Balance>,
+        ctx: &'a DecodeContext,
+    ) -> Self {
+        let units = pre
+            .iter()
+            .filter(|(_, balance)| balance.is_nft_unit())
+            .map(|(account, balance)| {
+                (
+                    account.clone(),
+                    Unit {
+                        mint: balance.mint.clone(),
+                        owner: balance.owner.clone(),
+                    },
+                )
+            })
+            .collect();
+        Self {
+            pre,
+            post,
+            ctx,
+            opened: BTreeMap::new(),
+            units,
+        }
     }
+
+    /// Notes a token account this instruction opens, and whose it is.
+    fn open(&mut self, name: &str, info: &Value) {
+        if let Some((account, owner)) = opened_account(name, info) {
+            self.opened.insert(account.to_string(), owner.to_string());
+        }
+    }
+
+    /// The wallet a token account belongs to.
+    ///
+    /// The post-balance when there is one, as before. An account closed by the
+    /// end of the transaction has none: it is then named by its pre-balance if
+    /// it existed at the start, and by the instruction that opened it if it
+    /// did not.
+    fn owner_of(&self, account: &str) -> Option<String> {
+        self.post
+            .get(account)
+            .and_then(|balance| balance.owner.clone())
+            .or_else(|| {
+                self.pre
+                    .get(account)
+                    .and_then(|balance| balance.owner.clone())
+            })
+            .or_else(|| self.opened.get(account).cloned())
+            .or_else(|| self.ctx.token_account_owners.get(account).cloned())
+    }
+
+    fn transfer(&mut self, info: &Value) -> Option<Classified> {
+        let source = info.get("source").and_then(Value::as_str)?;
+        let destination = info.get("destination").and_then(Value::as_str)?;
+        if !moves_one(info) {
+            return None;
+        }
+        // The source names the mint and the sender, the destination the
+        // receiver. The token is where this instruction leaves it from here
+        // on, whether or not the move is one we report.
+        let sent = self.units.remove(source)?;
+        let to_owner = self.owner_of(destination);
+        self.units.insert(
+            destination.to_string(),
+            Unit {
+                mint: sent.mint.clone(),
+                owner: to_owner.clone(),
+            },
+        );
+
+        // Moving between two token accounts of the same wallet is an ATA
+        // migration, not a change of ownership.
+        if sent.owner.is_some() && sent.owner == to_owner {
+            return None;
+        }
+        // `activity_transfer_shape` requires a receiver; without one this is
+        // not something we may record as a transfer.
+        to_owner.as_ref()?;
+
+        Some((sent.mint, DecodedKind::Transfer, sent.owner, to_owner))
+    }
+
+    fn burn(&mut self, info: &Value) -> Option<Classified> {
+        let account = info.get("account").and_then(Value::as_str)?;
+        if !moves_one(info) {
+            return None;
+        }
+        let held = self.units.remove(account)?;
+        Some((held.mint, DecodedKind::Burn, held.owner, None))
+    }
+}
+
+/// Does this instruction move exactly one token?
+///
+/// `transfer` and `burn` state it as `amount`, the checked forms as
+/// `tokenAmount.amount`. An account holding one NFT can be the subject of an
+/// instruction that moves none of it — the token program accepts an amount of
+/// zero — and reading that as a transfer would hand the asset to the
+/// destination's owner, and as a burn would mark a live NFT burned, which
+/// nothing ever takes back. Absent altogether, the balances decide alone, as
+/// they did before this was read.
+fn moves_one(info: &Value) -> bool {
+    match info
+        .get("amount")
+        .or_else(|| info.pointer("/tokenAmount/amount"))
+    {
+        None => true,
+        Some(Value::String(amount)) => amount == "1",
+        Some(Value::Number(amount)) => amount.as_u64() == Some(1),
+        Some(_) => false,
+    }
+}
+
+/// The token account an instruction opens and the wallet it is opened for.
+///
+/// The Associated Token Account program's `create`/`createIdempotent` names
+/// the `wallet`; `initializeAccount*` names the `owner` outright. Matching is
+/// on parsed instruction names, so no on-chain address enters this file.
+fn opened_account<'a>(name: &str, info: &'a Value) -> Option<(&'a str, &'a str)> {
+    let wallet = match name {
+        "create" | "createIdempotent" => "wallet",
+        "initializeAccount" | "initializeAccount2" | "initializeAccount3" => "owner",
+        _ => return None,
+    };
     Some((
-        held.mint.clone(),
-        DecodedKind::Burn,
-        held.owner.clone(),
-        None,
+        info.get("account").and_then(Value::as_str)?,
+        info.get(wallet).and_then(Value::as_str)?,
     ))
 }
 
@@ -550,15 +696,7 @@ pub fn harvest_token_account_owners(payload: &Value) -> Vec<(String, String)> {
         ) else {
             continue;
         };
-        let wallet = match name {
-            "create" | "createIdempotent" => "wallet",
-            "initializeAccount" | "initializeAccount2" | "initializeAccount3" => "owner",
-            _ => continue,
-        };
-        if let (Some(account), Some(owner)) = (
-            info.get("account").and_then(Value::as_str),
-            info.get(wallet).and_then(Value::as_str),
-        ) {
+        if let Some((account, owner)) = opened_account(name, info) {
             out.push((account.to_string(), owner.to_string()));
         }
     }
@@ -984,6 +1122,311 @@ mod tests {
         assert_eq!(out.events[0].kind, DecodedKind::Mint);
         assert_eq!(out.events[0].from_owner, None);
         assert_eq!(out.events[0].to_owner.as_deref(), Some(pk(50).as_str()));
+    }
+
+    /// The transaction PIG-343 was opened for, instruction for instruction,
+    /// with synthetic keys: slot 446457998 on 2026-09-12, one of the pigs a
+    /// wallet took out of an old marketplace escrow and burned.
+    ///
+    /// `burner` makes an offer, opens a token account of its own, has the
+    /// escrow program transfer the pig into it (a CPI signed by the escrow
+    /// authority, hence the multisig form), burns it and closes the account.
+    /// The only token balance in the whole transaction is the escrow's, before.
+    fn move_and_burn() -> (Value, [String; 3]) {
+        let (mint, burner, escrow_authority) = (pk(1), pk(20), pk(24));
+        let (offer, fresh, escrow_account) = (pk(21), pk(22), pk(23));
+        let (system, rent, escrow_program) = (pk(93), pk(94), pk(92));
+        let keys = vec![
+            burner.clone(),
+            offer.clone(),
+            fresh.clone(),
+            mint.clone(),
+            escrow_account.clone(),
+            system.clone(),
+            rent.clone(),
+            pk(90),
+            escrow_authority.clone(),
+            escrow_program.clone(),
+        ];
+        let create_account = |account: &str, owner: &str, lamports: u64, space: u64| {
+            json!({
+                "program": "system", "programId": system,
+                "parsed": {"type": "createAccount", "info": {
+                    "source": burner, "newAccount": account, "owner": owner,
+                    "lamports": lamports, "space": space,
+                }},
+            })
+        };
+        let mut p = payload(
+            &keys,
+            vec![
+                create_account(&offer, &escrow_program, 100_000_000, 114),
+                // "Offer": unparsed, and no token moves.
+                json!({
+                    "programId": escrow_program,
+                    "accounts": [burner, escrow_account, offer, rent],
+                    "data": "SYNoffer",
+                }),
+                create_account(&fresh, &pk(90), 2_039_280, 165),
+                spl(
+                    "initializeAccount",
+                    json!({"account": fresh, "mint": mint, "owner": burner, "rentSysvar": rent}),
+                ),
+                // "Unlist": the transfer out of the escrow is its CPI.
+                json!({
+                    "programId": escrow_program,
+                    "accounts": [burner, fresh, escrow_account, offer, escrow_authority, pk(90), mint],
+                    "data": "SYNunlist",
+                }),
+                spl(
+                    "burn",
+                    json!({"account": fresh, "amount": "1", "authority": burner, "mint": mint}),
+                ),
+                spl(
+                    "closeAccount",
+                    json!({"account": fresh, "destination": burner, "owner": burner}),
+                ),
+            ],
+            vec![balance(4, &mint, &escrow_authority, "1", 0)],
+            vec![],
+        );
+        p["transaction"]["meta"]["innerInstructions"] = json!([{
+            "index": 4,
+            "instructions": [
+                spl("transfer", json!({
+                    "source": escrow_account, "destination": fresh, "amount": "1",
+                    "multisigAuthority": escrow_authority, "signers": [escrow_authority],
+                })),
+                spl("closeAccount", json!({
+                    "account": escrow_account, "destination": burner,
+                    "multisigOwner": escrow_authority, "signers": [escrow_authority],
+                })),
+            ],
+        }]);
+        (p, [mint, escrow_authority, burner])
+    }
+
+    /// A token moved into an account and burned from it in one transaction.
+    /// The account is opened and closed there too, so it has no balance on
+    /// either side: read from the balances alone, the transfer has no receiver
+    /// and the burn has no token, and this decoded to nothing while the pig
+    /// stayed on the books with the escrow as its owner.
+    #[test]
+    fn a_move_and_a_burn_in_one_transaction_are_both_read() {
+        let (p, [mint, escrow_authority, burner]) = move_and_burn();
+        let out = decode(&p);
+        assert_eq!(
+            out.events,
+            vec![
+                TokenEvent {
+                    address: mint.clone(),
+                    kind: DecodedKind::Transfer,
+                    from_owner: Some(escrow_authority),
+                    // Named by `initializeAccount`: nothing else in the
+                    // transaction says whose the new account is.
+                    to_owner: Some(burner.clone()),
+                    seq: 0,
+                    instruction: "transfer".into(),
+                },
+                TokenEvent {
+                    address: mint,
+                    kind: DecodedKind::Burn,
+                    from_owner: Some(burner),
+                    to_owner: None,
+                    seq: 1,
+                    instruction: "burn".into(),
+                },
+            ]
+        );
+        assert_eq!(out.programs, vec![pk(93), pk(92), pk(90)]);
+    }
+
+    /// The same two steps through an account that was there all along and
+    /// stays: its balance is `"0"` on both sides. The move was always read,
+    /// from the post-balance's owner; the burn was not, because the account
+    /// held nothing *before*.
+    #[test]
+    fn a_token_is_burned_from_where_the_transaction_put_it() {
+        let (mint, src, dst) = (pk(1), pk(2), pk(3));
+        let (seller, burner) = (pk(50), pk(51));
+        let keys = vec![burner.clone(), src.clone(), dst.clone()];
+        let p = payload(
+            &keys,
+            vec![
+                spl(
+                    "transfer",
+                    json!({"source": src, "destination": dst, "amount": "1"}),
+                ),
+                spl(
+                    "burnChecked",
+                    json!({"account": dst, "mint": mint, "authority": burner,
+                           "tokenAmount": {"amount": "1", "decimals": 0}}),
+                ),
+            ],
+            vec![
+                balance(1, &mint, &seller, "1", 0),
+                balance(2, &mint, &burner, "0", 0),
+            ],
+            vec![balance(2, &mint, &burner, "0", 0)],
+        );
+        let kinds: Vec<_> = decode(&p)
+            .events
+            .into_iter()
+            .map(|e| (e.kind, e.from_owner, e.to_owner, e.seq))
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                (DecodedKind::Transfer, Some(seller), Some(burner.clone()), 0),
+                (DecodedKind::Burn, Some(burner), None, 1),
+            ]
+        );
+    }
+
+    /// Two hops in one transaction. The second leaves an account that held
+    /// nothing before, so it used to go unread and the timeline stopped at the
+    /// wallet in the middle.
+    #[test]
+    fn a_second_hop_is_read_from_where_the_first_one_ended() {
+        let (mint, a, b, c) = (pk(1), pk(2), pk(3), pk(4));
+        let keys = vec![pk(50), a.clone(), b.clone(), c.clone()];
+        let p = payload(
+            &keys,
+            vec![
+                spl(
+                    "transferChecked",
+                    json!({"source": a, "destination": b, "mint": mint,
+                           "tokenAmount": {"amount": "1", "decimals": 0}}),
+                ),
+                spl(
+                    "transferChecked",
+                    json!({"source": b, "destination": c, "mint": mint,
+                           "tokenAmount": {"amount": "1", "decimals": 0}}),
+                ),
+            ],
+            vec![
+                balance(1, &mint, &pk(50), "1", 0),
+                balance(2, &mint, &pk(51), "0", 0),
+            ],
+            vec![
+                balance(1, &mint, &pk(50), "0", 0),
+                balance(2, &mint, &pk(51), "0", 0),
+                balance(3, &mint, &pk(52), "1", 0),
+            ],
+        );
+        let hops: Vec<_> = decode(&p)
+            .events
+            .into_iter()
+            .map(|e| (e.from_owner, e.to_owner, e.seq))
+            .collect();
+        assert_eq!(
+            hops,
+            vec![
+                (Some(pk(50)), Some(pk(51)), 0),
+                (Some(pk(51)), Some(pk(52)), 1),
+            ]
+        );
+    }
+
+    /// A wallet moving its own token into a fresh account of its own is not a
+    /// transfer — but the token is in that account now, and the burn that
+    /// follows has to find it there.
+    #[test]
+    fn a_token_is_followed_through_a_move_that_is_not_reported() {
+        let (mint, old, fresh, owner) = (pk(1), pk(2), pk(3), pk(50));
+        let keys = vec![owner.clone(), old.clone(), fresh.clone()];
+        let p = payload(
+            &keys,
+            vec![
+                json!({
+                    "program": "spl-associated-token-account", "programId": pk(91),
+                    "parsed": {"type": "create",
+                               "info": {"account": fresh, "mint": mint, "wallet": owner}},
+                }),
+                spl(
+                    "transfer",
+                    json!({"source": old, "destination": fresh, "amount": "1"}),
+                ),
+                spl(
+                    "burn",
+                    json!({"account": fresh, "amount": "1", "mint": mint}),
+                ),
+            ],
+            vec![balance(1, &mint, &owner, "1", 0)],
+            vec![],
+        );
+        let out = decode(&p);
+        assert_eq!(out.events.len(), 1, "{:?}", out.events);
+        assert_eq!(out.events[0].kind, DecodedKind::Burn);
+        assert_eq!(out.events[0].from_owner.as_deref(), Some(owner.as_str()));
+        assert_eq!(out.events[0].seq, 0);
+    }
+
+    /// The token program accepts an amount of zero. An account holding an NFT
+    /// can therefore be named by a `burn` or a `transfer` that moves nothing,
+    /// and a burn is the one thing recorded here that is never taken back.
+    #[test]
+    fn an_instruction_that_moves_nothing_is_not_an_event() {
+        let (mint, src, dst) = (pk(1), pk(2), pk(3));
+        let keys = vec![pk(50), src.clone(), dst.clone()];
+        for (name, info) in [
+            ("burn", json!({"account": src, "amount": "0", "mint": mint})),
+            (
+                "burnChecked",
+                json!({"account": src, "mint": mint,
+                       "tokenAmount": {"amount": "0", "decimals": 0}}),
+            ),
+            (
+                "transfer",
+                json!({"source": src, "destination": dst, "amount": "0"}),
+            ),
+            (
+                "transferChecked",
+                json!({"source": src, "destination": dst, "mint": mint,
+                       "tokenAmount": {"amount": "0", "decimals": 0}}),
+            ),
+        ] {
+            let p = payload(
+                &keys,
+                vec![spl(name, info)],
+                vec![balance(1, &mint, &pk(50), "1", 0)],
+                vec![
+                    balance(1, &mint, &pk(50), "1", 0),
+                    balance(2, &mint, &pk(51), "0", 0),
+                ],
+            );
+            assert!(decode(&p).events.is_empty(), "{name} of nothing was read");
+        }
+    }
+
+    /// One base unit of a fungible token, burned from an account opened and
+    /// closed in the same transaction, looks like the move-and-burn above in
+    /// every respect but one: no pre-balance ever showed it to be an NFT. The
+    /// ledger only carries what it has seen as exactly one indivisible token.
+    #[test]
+    fn a_fungible_leg_through_a_fresh_account_is_not_an_nft() {
+        let (mint, src, fresh, owner) = (pk(1), pk(2), pk(3), pk(50));
+        let keys = vec![owner.clone(), src.clone(), fresh.clone()];
+        let p = payload(
+            &keys,
+            vec![
+                spl(
+                    "initializeAccount3",
+                    json!({"account": fresh, "mint": mint, "owner": pk(51)}),
+                ),
+                spl(
+                    "transfer",
+                    json!({"source": src, "destination": fresh, "amount": "1"}),
+                ),
+                spl(
+                    "burn",
+                    json!({"account": fresh, "amount": "1", "mint": mint}),
+                ),
+            ],
+            vec![balance(1, &mint, &owner, "1500000000", 9)],
+            vec![balance(1, &mint, &owner, "1499999999", 9)],
+        );
+        assert!(decode(&p).events.is_empty());
     }
 
     /// One signature, two assets — the swap shape. Each asset's own counter
@@ -1427,6 +1870,76 @@ mod tests {
         });
         assert_eq!(decode(&ws).events, decode(&rpc).events);
         assert!(!decode(&rpc).events.is_empty());
+    }
+
+    /// A version-1 transaction, as `getTransaction` returns it under
+    /// `jsonParsed` — built from the one that burned a pig on 2026-10-27
+    /// (slot 462136568), with synthetic keys. The message gains a
+    /// `transactionConfig` and loses nothing this decoder reads, so the burn a
+    /// cleanup program makes by CPI comes out like any other.
+    #[test]
+    fn a_version_1_transaction_decodes_like_any_other() {
+        let (mint, account, owner, program) = (pk(1), pk(2), pk(50), pk(92));
+        let rpc = json!({
+            "slot": 100,
+            "blockTime": 1_700_000_000,
+            "version": 1,
+            "transaction": {
+                "signatures": ["SYNsig"],
+                "message": {
+                    "accountKeys": [
+                        {"pubkey": owner, "signer": true, "source": "transaction", "writable": true},
+                        {"pubkey": account, "signer": false, "source": "transaction", "writable": true},
+                        {"pubkey": mint, "signer": false, "source": "transaction", "writable": true},
+                    ],
+                    "instructions": [{
+                        "programId": program, "accounts": [owner, account, mint],
+                        "data": "SYNburn", "stackHeight": 1,
+                    }],
+                    "recentBlockhash": "SYNhash",
+                    "transactionConfig": {
+                        "computeUnitLimit": 43_299, "heapSize": null,
+                        "loadedAccountsDataSizeLimit": 1_277_952, "priorityFee": 4_330,
+                    },
+                },
+            },
+            "meta": {
+                "err": null,
+                "fee": 9_330,
+                "costUnits": 3_000,
+                "preBalances": [10_000_000u64, 2_039_280, 1_461_600],
+                "postBalances": [12_029_950u64, 0, 1_461_600],
+                "preTokenBalances": [balance(1, &mint, &owner, "1", 0)],
+                "postTokenBalances": [],
+                "innerInstructions": [{
+                    "index": 0,
+                    "instructions": [
+                        spl("burn", json!({
+                            "account": account, "mint": mint, "amount": "1",
+                            "multisigAuthority": owner, "signers": [owner],
+                        })),
+                        spl("closeAccount", json!({
+                            "account": account, "destination": owner, "owner": owner,
+                        })),
+                    ],
+                }],
+            },
+        });
+        let out = decode(&rpc);
+        assert_eq!(
+            out.events,
+            vec![TokenEvent {
+                address: mint,
+                kind: DecodedKind::Burn,
+                from_owner: Some(owner.clone()),
+                to_owner: None,
+                seq: 0,
+                instruction: "burn".into(),
+            }]
+        );
+        assert_eq!(out.fee_payer.as_deref(), Some(owner.as_str()));
+        assert_eq!(out.programs, vec![program, pk(90)]);
+        assert_eq!(out.fee, 9_330);
     }
 
     #[test]
