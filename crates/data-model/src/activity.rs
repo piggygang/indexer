@@ -315,6 +315,87 @@ pub async fn record(
     Ok(applied)
 }
 
+/// A stored event, reduced to what identifies it inside its transaction.
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct StoredEvent {
+    pub asset_id: i64,
+    pub signature: String,
+    pub seq: i16,
+    pub kind: EventKind,
+    pub to_owner: Option<String>,
+}
+
+/// What is stored for these assets under one signature — the live and
+/// reconcile paths' half of [`contradicts`], asked once per transaction.
+pub async fn stored_for_signature<'e>(
+    exec: impl PgExecutor<'e>,
+    asset_ids: &[i64],
+    signature: &str,
+) -> sqlx::Result<Vec<StoredEvent>> {
+    sqlx::query_as(
+        "SELECT asset_id, signature, seq, kind, to_owner FROM activity \
+          WHERE asset_id = ANY($1::bigint[]) AND signature = $2 \
+          ORDER BY asset_id, seq",
+    )
+    .bind(asset_ids)
+    .bind(signature)
+    .fetch_all(exec)
+    .await
+}
+
+/// Everything stored for one asset — the archival crawl's half, which decodes
+/// an asset's whole history at once.
+pub async fn stored_for_asset<'e>(
+    exec: impl PgExecutor<'e>,
+    asset_id: i64,
+) -> sqlx::Result<Vec<StoredEvent>> {
+    sqlx::query_as(
+        "SELECT asset_id, signature, seq, kind, to_owner FROM activity \
+          WHERE asset_id = $1 ORDER BY signature, seq",
+    )
+    .bind(asset_id)
+    .fetch_all(exec)
+    .await
+}
+
+/// Would writing a fresh decoding of one transaction, for one asset,
+/// contradict what is already stored for them?
+///
+/// `seq` is an ordinal: the n-th event the decoder read for this asset in this
+/// transaction. It names an event only for as long as the decoder reads the
+/// same events — and a decoder that learns to read an *earlier* instruction
+/// renumbers every event after it. Written through [`record`]'s `ON CONFLICT
+/// DO NOTHING`, such a re-decoding goes wrong twice over, silently: the event
+/// that now holds an occupied number is taken for a redelivery and dropped,
+/// and the events that moved up are stored beside their own older copies. A
+/// token that leaves an account, returns to it and is burned used to read as
+/// `[burn]` and reads as `[transfer, transfer, burn]` since PIG-343; replayed
+/// over the stored row, that is a transfer lost and a second burn under one
+/// signature.
+///
+/// So a decoding may be written over stored rows only when it *contains* them:
+/// every stored row has to be the same event — the same kind, counting a
+/// `sale` as the `transfer` it is, and the same receiver — at the same `seq`.
+/// Then the new reading only adds to the old one, at numbers that are free.
+/// Anything else is a reclassification, which the schema has always spelled
+/// out as "DELETE the rows + re-insert, then rebuild": the archival crawl's
+/// `--reclassify`, which can also price what it re-inserts. The callers write
+/// nothing and say so.
+///
+/// The sender is deliberately not compared. The crawl knows senders the live
+/// decoder cannot (pre-2022 balances name no owner), and Core names none.
+pub fn contradicts(stored: &[&StoredEvent], decoded: &[(i16, EventKind, Option<&str>)]) -> bool {
+    let same_kind = |stored: EventKind, decoded: EventKind| {
+        let moves = |kind| matches!(kind, EventKind::Transfer | EventKind::Sale);
+        stored == decoded || (moves(stored) && moves(decoded))
+    };
+    stored.iter().any(|row| {
+        !decoded.iter().any(|(seq, kind, to_owner)| {
+            *seq == row.seq && same_kind(row.kind, *kind) && row.to_owner.as_deref() == *to_owner
+        })
+    })
+}
+
 /// Stores a signature we could not classify — the migration's rule that "a
 /// signature whose block_time cannot be resolved stays unclassified". The row
 /// has `classified_at IS NULL`, which is exactly how `asset_signatures`
@@ -863,4 +944,77 @@ pub fn is_retryable_conflict(error: &sqlx::Error) -> bool {
         .as_database_error()
         .and_then(|e| e.code())
         .is_some_and(|code| code == "23P01" || code == "23505")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stored(seq: i16, kind: EventKind, to_owner: Option<&str>) -> StoredEvent {
+        StoredEvent {
+            asset_id: 1,
+            signature: "SYNsig".into(),
+            seq,
+            kind,
+            to_owner: to_owner.map(str::to_string),
+        }
+    }
+
+    fn check(stored: &[StoredEvent], decoded: &[(i16, EventKind, Option<&str>)]) -> bool {
+        contradicts(&stored.iter().collect::<Vec<_>>(), decoded)
+    }
+
+    /// The same reading again, and a reading that only adds to the stored one
+    /// at numbers that are free, are both safe to write over it.
+    #[test]
+    fn a_decoding_that_contains_what_is_stored_does_not_contradict_it() {
+        use EventKind::{Burn, Sale, Transfer};
+        let on_record = [stored(0, Transfer, Some("B"))];
+        // A redelivery.
+        assert!(!check(&on_record, &[(0, Transfer, Some("B"))]));
+        // The burn an older decoder left behind in the same transaction.
+        assert!(!check(
+            &on_record,
+            &[(0, Transfer, Some("B")), (1, Burn, None)]
+        ));
+        // The crawl priced it; the live decoder still calls it a transfer.
+        assert!(!check(
+            &[stored(0, Sale, Some("B"))],
+            &[(0, Transfer, Some("B"))]
+        ));
+        // Nothing stored contradicts nothing.
+        assert!(!check(&[], &[(0, Burn, None)]));
+    }
+
+    /// A token leaves an account, comes back and is burned. The decoder used
+    /// to read the burn alone; it now reads both moves first, so every number
+    /// shifts — and written blindly that is a transfer dropped as a
+    /// "redelivery" of the burn, and a second burn inserted beside the first.
+    #[test]
+    fn a_decoding_that_renumbers_what_is_stored_contradicts_it() {
+        use EventKind::{Burn, Mint, Transfer};
+        let round_trip = [
+            (0, Transfer, Some("B")),
+            (1, Transfer, Some("A")),
+            (2, Burn, None),
+        ];
+        // The destination had no balance entry: only the burn was read.
+        assert!(check(&[stored(0, Burn, None)], &round_trip));
+        // It had an empty one: the first move and the burn were read.
+        assert!(check(
+            &[stored(0, Transfer, Some("B")), stored(1, Burn, None)],
+            &round_trip
+        ));
+        // The same kind at the same number, to somebody else.
+        assert!(check(
+            &[stored(0, Transfer, Some("C"))],
+            &[(0, Transfer, Some("B"))]
+        ));
+        // A stored row the new reading has no event for at all.
+        assert!(check(
+            &[stored(0, Transfer, Some("B")), stored(1, Burn, None)],
+            &[(0, Transfer, Some("B"))]
+        ));
+        assert!(check(&[stored(0, Mint, Some("A"))], &[]));
+    }
 }

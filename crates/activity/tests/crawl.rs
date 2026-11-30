@@ -385,3 +385,135 @@ async fn a_sale_invisible_on_the_mint_is_found_on_the_token_account(pool: PgPool
             .unwrap();
     assert_eq!(owner.as_deref(), Some(b.as_str()));
 }
+
+#[sqlx::test(migrations = "../data-model/migrations")]
+#[ignore = "needs DATABASE_URL"]
+async fn a_recrawl_does_not_write_a_new_reading_over_an_older_one(pool: PgPool) {
+    use indexer_data_model::activity::{self, LiveEvent};
+    use indexer_data_model::types::EventKind;
+
+    // A crawl over an asset that already has rows decodes every transaction
+    // behind them again — and since PIG-343 not always the way they were
+    // decoded when they were stored. Here a token leaves its account, comes
+    // back and is burned in one transaction. The old decoder read the burn
+    // alone and stored it as this asset's event 0; the new one reads both
+    // moves first, so the burn is event 2. Through `ON CONFLICT DO NOTHING`
+    // that is the first move dropped as a "redelivery" of the stored burn,
+    // and a second burn inserted beside it.
+    let (mint, account, passing) = (pk(1), pk(2), pk(3));
+    let (holder, other) = (pk(10), pk(11));
+    let collection_id = seed(&pool, &mint, &holder).await;
+    let asset_id: i64 = sqlx::query_scalar("SELECT id FROM assets WHERE address = $1")
+        .bind(&mint)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    activity::record(
+        &mut tx,
+        &LiveEvent {
+            asset_id,
+            collection_id,
+            signature: &sig(5),
+            seq: 0,
+            slot: 300,
+            block_time: sqlx::types::chrono::DateTime::from_timestamp(1_700_000_300, 0).unwrap(),
+            kind: EventKind::Burn,
+            from_owner: Some(&holder),
+            to_owner: None,
+            price_lamports: None,
+            marketplace: None,
+            details: None,
+            source: "webhook",
+        },
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+
+    let round_trip_and_burn = Tx {
+        signature: sig(5),
+        slot: 300,
+        keys: vec![holder.clone(), account.clone(), passing.clone()],
+        instructions: vec![
+            spl(
+                "initializeAccount3",
+                json!({"account": passing, "mint": mint, "owner": other}),
+            ),
+            spl(
+                "transfer",
+                json!({"source": account, "destination": passing, "amount": "1"}),
+            ),
+            spl(
+                "transfer",
+                json!({"source": passing, "destination": account, "amount": "1"}),
+            ),
+            spl(
+                "burn",
+                json!({"account": account, "mint": mint, "authority": holder, "amount": "1"}),
+            ),
+        ],
+        pre: vec![balance(1, &mint, Some(&holder), "1")],
+        post: vec![],
+        lamports: vec![(1_000_000_000, 999_995_000), (2_039_280, 2_039_280), (0, 0)],
+    };
+    let mut fake = FakeHelius::bind().await;
+    fake.serve(BTreeMap::from([(
+        mint.clone(),
+        vec![round_trip_and_burn.value()],
+    )]));
+    let das = DasClient::with_endpoint(&fake.base, "").unwrap();
+    let venues = Venues::default();
+    let stored = || async {
+        sqlx::query_as::<_, (String, i16)>(
+            "SELECT kind, seq FROM activity WHERE asset_id = $1 ORDER BY seq",
+        )
+        .bind(asset_id)
+        .fetch_all(&pool)
+        .await
+        .unwrap()
+    };
+
+    // A plain re-crawl: nothing of the new reading is written, and it says so.
+    let report = run(&pool, &das, &venues).await;
+    let totals = report.totals();
+    assert_eq!(totals.contradicted, 3, "{totals:?}");
+    assert_eq!(totals.events, 0);
+    assert_eq!(
+        stored().await,
+        vec![("burn".into(), 0)],
+        "the stored reading stands whole: no second burn, no stray transfer"
+    );
+    assert!(
+        report.collections[0]
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("--reclassify")),
+        "{:?}",
+        report.collections[0].warnings
+    );
+
+    // The remedy it names replaces the asset's rows as one set.
+    let report = indexer_activity::run(
+        &pool,
+        &das,
+        &venues,
+        &Options {
+            reclassify: true,
+            ..Options::default()
+        },
+        |_| {},
+    )
+    .await
+    .unwrap();
+    let totals = report.totals();
+    assert_eq!((totals.contradicted, totals.events), (0, 3), "{totals:?}");
+    assert_eq!(
+        stored().await,
+        vec![
+            ("transfer".into(), 0),
+            ("transfer".into(), 1),
+            ("burn".into(), 2)
+        ]
+    );
+}

@@ -11,7 +11,7 @@
 //! No API key and no network. Every address is a synthetic base58 key
 //! (CLAUDE.md).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -51,6 +51,13 @@ struct Script {
     mints: BTreeMap<String, Value>,
     /// Answer every `getMultipleAccounts` with a JSON-RPC error.
     mints_unreadable: bool,
+    /// Methods answered with HTTP 429: the endpoint is there, and it is not
+    /// answering. (A 429 is the one such status the client does not retry, so
+    /// a test of "no answer" does not have to sit through its backoff.)
+    throttled: BTreeSet<String>,
+    /// Signatures `getTransaction` refuses with a JSON-RPC error — an answer,
+    /// and the same one every time.
+    refused: BTreeSet<String>,
 }
 
 /// A mint account as `getMultipleAccounts` returns it under `jsonParsed`.
@@ -201,6 +208,18 @@ async fn handle(
     let body: Value = serde_json::from_slice(&buffer[start..]).unwrap_or(Value::Null);
     calls.fetch_add(1, Ordering::Relaxed);
 
+    if script
+        .throttled
+        .contains(body["method"].as_str().unwrap_or_default())
+    {
+        stream
+            .write_all(
+                b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await?;
+        return stream.flush().await;
+    }
+
     let mut error: Option<&str> = None;
     let result = match body["method"].as_str() {
         Some("getSlot") => json!(script.slot),
@@ -253,6 +272,9 @@ async fn handle(
         Some("getTransaction") => {
             let signature = body["params"][0].as_str().unwrap_or_default();
             fetched.lock().unwrap().push(signature.to_string());
+            if script.refused.contains(signature) {
+                error = Some("Transaction version (9) is not supported by the requesting client.");
+            }
             script
                 .transactions
                 .get(signature)
@@ -1242,74 +1264,16 @@ async fn a_move_and_burn_is_recovered_as_a_transfer_and_a_burn(pool: PgPool) {
 #[sqlx::test(migrations = "../../crates/data-model/migrations")]
 #[ignore = "needs DATABASE_URL"]
 async fn a_burn_left_behind_in_a_transaction_already_on_record_is_read_again(pool: PgPool) {
-    use indexer_data_model::activity::LiveEvent;
-    use indexer_data_model::types::EventKind;
-
     // One transaction moved the token into an account that was already there,
     // empty, and burned it from that account. The decoder used to read the
     // move — the receiver has a post-balance — and not the burn, so the newest
     // event on record *is* that transaction, and a walk that stops at the
     // newest recorded slot would never open it again.
     let (mint, seller, burner) = (pk(1), pk(10), pk(11));
-    let (src, dst) = (pk(60), pk(61));
     let collection_id = allowlist_collection(&pool, std::slice::from_ref(&mint)).await;
     insert_asset(&pool, collection_id, &mint, &burner, 500).await;
-    let asset_id: i64 = sqlx::query_scalar("SELECT id FROM assets WHERE address = $1")
-        .bind(&mint)
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-    let mut tx = pool.begin().await.unwrap();
-    activity::record(
-        &mut tx,
-        &LiveEvent {
-            asset_id,
-            collection_id,
-            signature: &sig(1),
-            seq: 0,
-            slot: 500,
-            block_time: chrono::Utc.timestamp_opt(1_700_000_500, 0).unwrap(),
-            kind: EventKind::Transfer,
-            from_owner: Some(&seller),
-            to_owner: Some(&burner),
-            price_lamports: None,
-            marketplace: None,
-            details: None,
-            source: "webhook",
-        },
-    )
-    .await
-    .unwrap();
-    tx.commit().await.unwrap();
-
-    let balance = |index: u64, owner: &str, amount: &str| {
-        json!({
-            "accountIndex": index, "mint": mint, "owner": owner,
-            "uiTokenAmount": {"amount": amount, "decimals": 0},
-        })
-    };
-    let spl = |name: &str, info: Value| {
-        json!({"program": "spl-token", "programId": pk(90),
-               "parsed": {"type": name, "info": info}})
-    };
-    let transfer_then_burn = json!({
-        "slot": 500,
-        "transaction": {"message": {
-            "accountKeys": [{"pubkey": burner}, {"pubkey": src}, {"pubkey": dst}],
-            "instructions": [
-                spl("transfer", json!({"source": src, "destination": dst, "amount": "1"})),
-                spl("burn", json!({"account": dst, "mint": mint,
-                                   "authority": burner, "amount": "1"})),
-            ],
-        }},
-        "meta": {
-            "err": null,
-            "fee": 5_000,
-            "preTokenBalances": [balance(1, &seller, "1"), balance(2, &burner, "0")],
-            "postTokenBalances": [balance(1, &seller, "0"), balance(2, &burner, "0")],
-            "innerInstructions": [],
-        },
-    });
+    let transfer_then_burn =
+        half_recorded_transfer_and_burn(&pool, collection_id, &mint, &seller, &burner).await;
 
     let mut fake = FakeHelius::bind().await;
     fake.serve(Script {
@@ -1354,7 +1318,13 @@ async fn a_burn_left_behind_in_a_transaction_already_on_record_is_read_again(poo
 async fn a_burn_that_cannot_be_recorded_still_marks_the_asset_burned(pool: PgPool) {
     // The supply is zero whether or not the transaction can be found. The
     // asset is burned either way, and the run says which it could not explain.
-    let (mint, holder) = (pk(1), pk(10));
+    //
+    // And it writes nothing else on the way. The burn is a signature the node
+    // no longer has the transaction for; below it is a sale. A walk that only
+    // stopped once a burn was *recorded* would never stop here, and would
+    // store that sale — unpriced, as a transfer — which is the one thing a
+    // walk over an asset with no recorded history is not to do.
+    let (mint, holder, seller) = (pk(1), pk(10), pk(11));
     let collection_id = allowlist_collection(&pool, std::slice::from_ref(&mint)).await;
     insert_asset(&pool, collection_id, &mint, &holder, 100).await;
 
@@ -1362,8 +1332,11 @@ async fn a_burn_that_cannot_be_recorded_still_marks_the_asset_burned(pool: PgPoo
     fake.serve(Script {
         slot: 1_000,
         assets: BTreeMap::from([(mint.clone(), das_asset(&mint, &holder, false))]),
-        // A signature the node no longer has the transaction for.
-        signatures: BTreeMap::from([(mint.clone(), vec![signature_at(&sig(1), 500)])]),
+        signatures: BTreeMap::from([(
+            mint.clone(),
+            vec![signature_at(&sig(2), 500), signature_at(&sig(1), 300)],
+        )]),
+        transactions: BTreeMap::from([(sig(1), transfer_tx(&mint, &seller, &holder, 300))]),
         mints: BTreeMap::from([(mint.clone(), mint_account("0"))]),
         ..Script::default()
     });
@@ -1377,9 +1350,20 @@ async fn a_burn_that_cannot_be_recorded_still_marks_the_asset_burned(pool: PgPoo
     assert_eq!(report.burned_on_chain(), 1);
     assert_eq!(report.recorded(), 0);
     assert_eq!(report.collections[0].burns_unrecorded, 1);
+    assert_eq!(report.collections[0].burns_deferred, 0);
     assert_eq!(report.collections[0].state.updated, 1);
     assert_eq!(asset_state(&pool, &mint).await, (true, None, None));
     assert_eq!(progress(&pool, collection_id).await["burns_unrecorded"], 1);
+    assert_eq!(
+        fake.fetched(),
+        vec![sig(2), sig(1)],
+        "the walk looks further down for the burn"
+    );
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM activity")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(rows, 0, "and writes none of what it passes");
 
     // Burned now, so the mint is not asked again and nothing is walked again.
     let calls = fake.calls();
@@ -1604,4 +1588,334 @@ async fn the_probe_does_not_chase_the_last_owner_of_a_burned_asset(pool: PgPool)
     assert_eq!(report.stale, 0, "{report:?}");
     assert!(report.is_noop());
     assert_eq!(fake.calls(), 1, "one searchAssets and nothing after it");
+}
+
+// ---------------------------------------------------------------------------
+// Review round on PIG-343: what a walk may leave behind, and what a second
+// reading of a transaction may write
+// ---------------------------------------------------------------------------
+
+/// A token moved into an account that was already there, empty, and burned
+/// from it, in one transaction — and the transfer of it already on record,
+/// which is all the decoder used to read of that transaction. Returns the
+/// `getTransaction` payload.
+async fn half_recorded_transfer_and_burn(
+    pool: &PgPool,
+    collection_id: i32,
+    mint: &str,
+    seller: &str,
+    burner: &str,
+) -> Value {
+    use indexer_data_model::activity::LiveEvent;
+    use indexer_data_model::types::EventKind;
+
+    let (src, dst) = (pk(60), pk(61));
+    let asset_id: i64 = sqlx::query_scalar("SELECT id FROM assets WHERE address = $1")
+        .bind(mint)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    activity::record(
+        &mut tx,
+        &LiveEvent {
+            asset_id,
+            collection_id,
+            signature: &sig(1),
+            seq: 0,
+            slot: 500,
+            block_time: chrono::Utc.timestamp_opt(1_700_000_500, 0).unwrap(),
+            kind: EventKind::Transfer,
+            from_owner: Some(seller),
+            to_owner: Some(burner),
+            price_lamports: None,
+            marketplace: None,
+            details: None,
+            source: "webhook",
+        },
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+
+    let balance = |index: u64, owner: &str, amount: &str| {
+        json!({
+            "accountIndex": index, "mint": mint, "owner": owner,
+            "uiTokenAmount": {"amount": amount, "decimals": 0},
+        })
+    };
+    let spl = |name: &str, info: Value| {
+        json!({"program": "spl-token", "programId": pk(90),
+               "parsed": {"type": name, "info": info}})
+    };
+    json!({
+        "slot": 500,
+        "transaction": {"message": {
+            "accountKeys": [{"pubkey": burner}, {"pubkey": src}, {"pubkey": dst}],
+            "instructions": [
+                spl("transfer", json!({"source": src, "destination": dst, "amount": "1"})),
+                spl("burn", json!({"account": dst, "mint": mint,
+                                   "authority": burner, "amount": "1"})),
+            ],
+        }},
+        "meta": {
+            "err": null,
+            "fee": 5_000,
+            "preTokenBalances": [balance(1, seller, "1"), balance(2, burner, "0")],
+            "postTokenBalances": [balance(1, seller, "0"), balance(2, burner, "0")],
+            "innerInstructions": [],
+        },
+    })
+}
+
+#[sqlx::test(migrations = "../../crates/data-model/migrations")]
+#[ignore = "needs DATABASE_URL"]
+async fn an_unanswered_walk_leaves_the_burn_for_the_next_sweep(pool: PgPool) {
+    // The hardest burn to get back: it shares its transaction with the newest
+    // event on record. Only this tier reads that transaction again — the
+    // generic walk stops *at* the newest recorded slot — and this tier only
+    // looks at assets not yet marked burned. So when the endpoint does not
+    // answer for the walk, marking the asset burned anyway would put its burn
+    // out of every later sweep's reach.
+    let (mint, seller, burner) = (pk(1), pk(10), pk(11));
+    let collection_id = allowlist_collection(&pool, std::slice::from_ref(&mint)).await;
+    insert_asset(&pool, collection_id, &mint, &burner, 500).await;
+    let transfer_then_burn =
+        half_recorded_transfer_and_burn(&pool, collection_id, &mint, &seller, &burner).await;
+    let script = || Script {
+        slot: 1_000,
+        assets: BTreeMap::from([(mint.clone(), das_asset(&mint, &burner, false))]),
+        signatures: BTreeMap::from([(mint.clone(), vec![signature_at(&sig(1), 500)])]),
+        transactions: BTreeMap::from([(sig(1), transfer_then_burn.clone())]),
+        mints: BTreeMap::from([(mint.clone(), mint_account("0"))]),
+        ..Script::default()
+    };
+
+    // An endpoint that is throttling: the supply read gets through, the
+    // transaction does not.
+    let mut throttling = FakeHelius::bind().await;
+    throttling.serve(Script {
+        throttled: BTreeSet::from(["getTransaction".to_string()]),
+        ..script()
+    });
+    let das = throttling.client();
+    let report = reconcile::run(&pool, &das, &pipeline(&pool, &das), Some(1_000))
+        .await
+        .unwrap();
+    report.log("test");
+    assert_eq!(report.burned_on_chain(), 1, "the mint was read");
+    assert_eq!(report.collections[0].burns_deferred, 1);
+    assert_eq!(report.collections[0].burns_unrecorded, 0);
+    assert_eq!(
+        asset_state(&pool, &mint).await,
+        (false, Some(burner.clone()), Some(500)),
+        "nothing was settled, so nothing is closed off"
+    );
+    assert_eq!(progress(&pool, collection_id).await["burns_deferred"], 1);
+
+    // The next sweep, against an endpoint that answers.
+    let mut answering = FakeHelius::bind().await;
+    answering.serve(script());
+    let das = answering.client();
+    let report = reconcile::run(&pool, &das, &pipeline(&pool, &das), Some(1_000))
+        .await
+        .unwrap();
+    assert_eq!(report.burned_on_chain(), 1, "still there to be found");
+    assert_eq!(report.recorded(), 1);
+    assert_eq!(report.collections[0].burns_deferred, 0);
+    let events: Vec<(String, i16)> =
+        sqlx::query_as("SELECT kind, seq FROM activity WHERE signature = $1 ORDER BY seq")
+            .bind(sig(1))
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(events, vec![("transfer".into(), 0), ("burn".into(), 1)]);
+    assert_eq!(asset_state(&pool, &mint).await, (true, None, None));
+    assert!(report.integrity.is_healthy(), "{:?}", report.integrity);
+}
+
+#[sqlx::test(migrations = "../../crates/data-model/migrations")]
+#[ignore = "needs DATABASE_URL"]
+async fn a_transaction_the_node_refuses_does_not_hold_the_burn_back(pool: PgPool) {
+    // The other kind of failed walk. A refusal is an answer, and the same one
+    // every hour — a transaction version this client does not ask for was
+    // exactly that, for a month. Waiting on it would leave a burned asset
+    // served as live for as long as nobody read the log.
+    let (mint, holder) = (pk(1), pk(10));
+    let collection_id = allowlist_collection(&pool, std::slice::from_ref(&mint)).await;
+    insert_asset(&pool, collection_id, &mint, &holder, 100).await;
+
+    let mut fake = FakeHelius::bind().await;
+    fake.serve(Script {
+        slot: 1_000,
+        assets: BTreeMap::from([(mint.clone(), das_asset(&mint, &holder, false))]),
+        signatures: BTreeMap::from([(mint.clone(), vec![signature_at(&sig(1), 500)])]),
+        transactions: BTreeMap::from([(sig(1), burn_tx(&mint, &holder, 500))]),
+        mints: BTreeMap::from([(mint.clone(), mint_account("0"))]),
+        refused: BTreeSet::from([sig(1)]),
+        ..Script::default()
+    });
+    let das = fake.client();
+    let pipeline = pipeline(&pool, &das);
+
+    let report = reconcile::run(&pool, &das, &pipeline, Some(1_000))
+        .await
+        .unwrap();
+    report.log("test");
+    assert_eq!(report.burned_on_chain(), 1);
+    assert_eq!(report.collections[0].burns_deferred, 0);
+    assert_eq!(report.collections[0].burns_unrecorded, 1);
+    assert_eq!(asset_state(&pool, &mint).await, (true, None, None));
+}
+
+#[sqlx::test(migrations = "../../crates/data-model/migrations")]
+#[ignore = "needs DATABASE_URL"]
+async fn a_transaction_stored_under_an_older_reading_is_not_half_rewritten(pool: PgPool) {
+    use indexer_data_model::activity::LiveEvent;
+    use indexer_data_model::types::EventKind;
+
+    // A token leaves its account, comes back and is burned, in one
+    // transaction. The decoder used to read the burn alone — the account it
+    // passed through has no balance on either side — and stored it as this
+    // asset's event number 0. It now reads both moves first, so the burn is
+    // number 2. Replayed through `ON CONFLICT DO NOTHING`, the first move
+    // would be dropped as a redelivery of the stored burn and a second burn
+    // inserted beside it.
+    let (mint, holder, other) = (pk(1), pk(10), pk(11));
+    let (account, passing) = (pk(60), pk(61));
+    let collection_id = allowlist_collection(&pool, std::slice::from_ref(&mint)).await;
+    insert_asset(&pool, collection_id, &mint, &holder, 100).await;
+    let asset_id: i64 = sqlx::query_scalar("SELECT id FROM assets WHERE address = $1")
+        .bind(&mint)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    activity::record(
+        &mut tx,
+        &LiveEvent {
+            asset_id,
+            collection_id,
+            signature: &sig(1),
+            seq: 0,
+            slot: 500,
+            block_time: chrono::Utc.timestamp_opt(1_700_000_500, 0).unwrap(),
+            kind: EventKind::Burn,
+            from_owner: Some(&holder),
+            to_owner: None,
+            price_lamports: None,
+            marketplace: None,
+            details: None,
+            source: "webhook",
+        },
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+
+    let spl = |name: &str, info: Value| {
+        json!({"program": "spl-token", "programId": pk(90),
+               "parsed": {"type": name, "info": info}})
+    };
+    let round_trip_and_burn = json!({
+        "slot": 500,
+        "blockTime": 1_700_000_500,
+        "transaction": {"message": {
+            "accountKeys": [{"pubkey": holder}, {"pubkey": account}, {"pubkey": passing}],
+            "instructions": [
+                spl("initializeAccount3",
+                    json!({"account": passing, "mint": mint, "owner": other})),
+                spl("transfer",
+                    json!({"source": account, "destination": passing, "amount": "1"})),
+                spl("transfer",
+                    json!({"source": passing, "destination": account, "amount": "1"})),
+                spl("burn", json!({"account": account, "mint": mint,
+                                   "authority": holder, "amount": "1"})),
+            ],
+        }},
+        "meta": {
+            "err": null,
+            "fee": 5_000,
+            "preTokenBalances": [{
+                "accountIndex": 1, "mint": mint, "owner": holder,
+                "uiTokenAmount": {"amount": "1", "decimals": 0},
+            }],
+            "postTokenBalances": [],
+            "innerInstructions": [],
+        },
+    });
+
+    let fake = FakeHelius::bind().await;
+    let das = fake.client();
+    let pipeline = pipeline(&pool, &das);
+    let outcome = pipeline
+        .replay(&sig(1), 500, &round_trip_and_burn)
+        .await
+        .unwrap();
+    assert_eq!(outcome.contradicted, 3, "{outcome:?}");
+    assert_eq!((outcome.recorded, outcome.redelivered), (0, 0));
+    assert!(outcome.is_noop(), "nothing written is nothing corrected");
+
+    let rows: Vec<(String, i16)> =
+        sqlx::query_as("SELECT kind, seq FROM activity WHERE asset_id = $1 ORDER BY seq")
+            .bind(asset_id)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        rows,
+        vec![("burn".into(), 0)],
+        "the stored reading stands whole: no second burn, no stray transfer"
+    );
+}
+
+#[sqlx::test(migrations = "../../crates/data-model/migrations")]
+#[ignore = "needs DATABASE_URL"]
+async fn a_burned_asset_das_still_names_an_owner_for_does_not_end_the_probe(pool: PgPool) {
+    // Neither news nor agreement. Counted as agreement, it would be the
+    // twentieth in a row here and end the walk one asset short of a real
+    // change; counted as news, it was a wasted walk on every pass.
+    use indexer_ingester::probe::AGREE_STREAK;
+
+    // The fake serves assets in address order, so roles go by sorted position.
+    let mut mints: Vec<String> = (1..=AGREE_STREAK as u8 + 1).map(pk).collect();
+    mints.sort();
+    let (agreeing, rest) = mints.split_at(AGREE_STREAK - 1);
+    let (burned, moved) = (&rest[0], &rest[1]);
+    let (holder, stale, current) = (pk(100), pk(101), pk(102));
+    let collection_id = allowlist_collection(&pool, &mints).await;
+
+    let mut assets = BTreeMap::new();
+    for mint in agreeing {
+        insert_asset(&pool, collection_id, mint, &holder, 100).await;
+        assets.insert(mint.clone(), das_asset(mint, &holder, false));
+    }
+    sqlx::query(
+        "INSERT INTO assets (address, collection_id, name, symbol, burned) \
+         VALUES ($1, $2, 'Syn #1', 'SYN', true)",
+    )
+    .bind(burned)
+    .bind(collection_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assets.insert(burned.clone(), das_asset(burned, &holder, false));
+    insert_asset(&pool, collection_id, moved, &stale, 100).await;
+    assets.insert(moved.clone(), das_asset(moved, &current, false));
+
+    let mut fake = FakeHelius::bind().await;
+    fake.serve(Script {
+        slot: 1_000,
+        assets,
+        ..Script::default()
+    });
+    let das = fake.client();
+    let pipeline = pipeline(&pool, &das);
+
+    let report = indexer_ingester::probe::run(&pool, &das, &pipeline)
+        .await
+        .unwrap();
+    assert_eq!(report.scanned, AGREE_STREAK + 1, "{report:?}");
+    assert_eq!(report.stale, 1, "the moved owner behind it is still found");
+    assert_eq!(report.updated, 1);
 }

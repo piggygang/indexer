@@ -188,17 +188,23 @@ pub async fn run(pool: &PgPool, das: &DasClient, pipeline: &Pipeline) -> anyhow:
             };
             report.tracked += 1;
 
-            // The same asymmetries the sweep's diff applies. DAS not knowing an
-            // owner is not the same as there being none. And burning is
-            // monotone, which cuts both ways: a burn DAS asserts that we have
-            // not recorded is news, and an owner DAS names for an asset we hold
-            // as burned is not. It does name one — DAS keeps the last owner of
-            // an NFT burned with a plain SPL `burn` — and the writer gives a
-            // burned asset no owner.
+            // The same asymmetries the sweep's diff applies: DAS not knowing an
+            // owner is not the same as there being none, and burning is
+            // monotone.
             let das_owner = (!asset.burnt)
                 .then(|| asset.owner().map(str::to_string))
                 .flatten();
-            let owner_moved = !stored.burned && das_owner.is_some() && stored.owner != das_owner;
+            // Monotone cuts the other way too. DAS keeps the last owner of an
+            // NFT burned with a plain SPL `burn`, and the writer gives a burned
+            // asset no owner — so that name is not a change, and chasing it was
+            // a write that changes nothing and a walk that finds nothing on
+            // every pass. It is not agreement either: an asset DAS and the
+            // database describe differently says nothing about having read
+            // far enough, so it neither resets the streak nor counts towards it.
+            if stored.burned && das_owner.is_some() {
+                continue;
+            }
+            let owner_moved = das_owner.is_some() && stored.owner != das_owner;
             let newly_burned = asset.burnt && !stored.burned;
 
             if owner_moved || newly_burned {

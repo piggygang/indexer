@@ -32,7 +32,9 @@
 //!    `getMultipleAccounts`, 100 a call, about 150 calls. A supply of zero is
 //!    a burn. The transaction that did it is then replayed by the walk tier 2
 //!    uses, so the burn becomes an activity row, and the asset is marked
-//!    burned whether or not that row could be written.
+//!    burned whether or not that row could be written — unless the endpoint
+//!    did not answer for the walk at all, in which case the next sweep starts
+//!    over rather than this one closing the question half-asked.
 //!
 //! What this cannot recover, stated rather than papered over: an ownership
 //! round-trip inside one gap (the state diff sees no change), and a
@@ -44,7 +46,7 @@ use std::time::{Duration, Instant};
 use anyhow::Context;
 use futures_util::StreamExt;
 use indexer_das::backfill::merge;
-use indexer_das::{DasClient, MintSupply, MAX_ACCOUNTS};
+use indexer_das::{DasClient, DasError, MintSupply, MAX_ACCOUNTS};
 use indexer_data_model::activity::{self, AssetRef};
 use indexer_data_model::assets::{self, AssetInput, BatchCounts};
 use indexer_data_model::integrity::{self, Integrity};
@@ -111,12 +113,18 @@ pub struct CollectionReport {
     /// a pass: while this is not zero, `burned_on_chain` speaks for fewer
     /// assets than the collection has.
     pub supply_unread: u64,
-    /// Assets served as live whose mint supply is zero: burns nothing had
-    /// recorded when the run started. On a live lane that delivers, zero.
+    /// Assets not marked burned whose mint supply is zero when the run reads
+    /// it: a mismatch of *state*, and nothing more specific than that. The
+    /// burn's event may be missing, or stored and never applied — which of the
+    /// two is what the next fields say. On a live lane that delivers, zero.
     pub burned_on_chain: u64,
     /// Of those, the ones marked burned with no burn event in their timeline:
-    /// the walk failed, or found no transaction it could read a burn from.
+    /// the walk found no transaction it could read a burn from, or failed on
+    /// an answer that asking again will not change. A missing *event*.
     pub burns_unrecorded: u64,
+    /// Of those, the ones left as they are for the next sweep: the endpoint
+    /// did not answer for their history, so neither half was settled.
+    pub burns_deferred: u64,
     /// Signatures the targeted recovery walked.
     pub signatures: u64,
     /// What the state sweep actually wrote.
@@ -166,6 +174,7 @@ impl CollectionReport {
             // stream. `supply_unread` says how far that 0 can be trusted.
             "burned_on_chain": self.burned_on_chain,
             "burns_unrecorded": self.burns_unrecorded,
+            "burns_deferred": self.burns_deferred,
             "supply_read": self.supply_read,
             "supply_unread": self.supply_unread,
             "signatures": self.signatures,
@@ -180,6 +189,9 @@ impl CollectionReport {
             "dirty": self.activity.dirty,
             "parked": self.activity.parked,
             "hydrated": self.activity.hydrated,
+            // Events a walk decoded and did not write, because the rows stored
+            // for their signature are another reading of it.
+            "contradicted": self.activity.contradicted,
             "membership_removed": self.membership_removed,
             "rebuilt": self.rebuilt,
             "overflowed": overflowed,
@@ -238,8 +250,9 @@ impl Report {
         self.collections.iter().map(|c| c.signatures).sum()
     }
 
-    /// Burns the chain showed and the database did not, across every
-    /// collection. Zero on a stream that delivers.
+    /// Assets not marked burned whose mint supply is zero, across every
+    /// collection. Zero on a stream that delivers. See
+    /// [`CollectionReport::burned_on_chain`] for what it does not say.
     pub fn burned_on_chain(&self) -> u64 {
         self.collections.iter().map(|c| c.burned_on_chain).sum()
     }
@@ -316,12 +329,17 @@ impl Report {
             );
         }
         for collection in self.collections.iter().filter(|c| c.burned_on_chain > 0) {
+            // A statement about state. Whether the *event* was missing is the
+            // second number: a burn can be on record and never have been
+            // applied, and that sends an operator somewhere else entirely.
             log::warn!(
-                "{label}: {} asset(s) of {} were served as live with a mint supply of 0 — \
-                 burns nothing had recorded; {} now marked burned without a burn event",
+                "{label}: {} asset(s) of {} were not marked burned although their mint supply \
+                 is 0 — {} of them now burned with no burn event on record, {} left for the \
+                 next sweep",
                 collection.burned_on_chain,
                 collection.slug,
                 collection.burns_unrecorded,
+                collection.burns_deferred,
             );
         }
         if self.supply_unread() > 0 {
@@ -558,6 +576,11 @@ pub async fn run(
     let settling = Instant::now();
     let mut settled: BTreeSet<i64> = BTreeSet::new();
     for asset in &burned_on_chain {
+        // Settled or not, this run is done with it: one left for the next
+        // sweep is left for *this* tier of the next sweep, which re-reads the
+        // newest recorded transaction, and not for the generic walk below,
+        // which does not.
+        settled.insert(asset.id);
         let repair = match settle_burn(pool, das, pipeline, asset, slot).await {
             Ok(repair) => repair,
             Err(error) => {
@@ -567,7 +590,6 @@ pub async fn run(
                 continue;
             }
         };
-        settled.insert(asset.id);
         if let Some(counts) = report
             .collections
             .iter_mut()
@@ -577,6 +599,7 @@ pub async fn run(
             counts.activity.add(repair.activity);
             counts.state.updated += repair.marked;
             counts.burns_unrecorded += u64::from(repair.unrecorded);
+            counts.burns_deferred += u64::from(repair.deferred);
         }
     }
     // Their walk is done: a second one from the generic loop below would
@@ -787,16 +810,23 @@ pub(crate) enum Stop {
     /// Nothing. Every signature above the floor is replayed: the walk is
     /// closing the gap between what is recorded and what happened.
     AtFloor,
-    /// The transaction that burned the asset.
+    /// The transaction that burned the asset — and it is the only one written.
     ///
     /// For a burned asset with no recorded history at all. It has no floor, so
     /// a walk "to the floor" is a walk through its whole life — and unlike the
     /// archival crawl, this path prices nothing: every sale it passed would be
     /// stored as a plain transfer, under the very `(signature, seq)` the crawl
     /// would later want for the priced row. The walk is newest first and the
-    /// burn is the last thing that happened to the token, so stopping there
-    /// records the one event the sweep is after and leaves the rest of the
-    /// history to `backfill-activity`, whose it is.
+    /// burn is the last thing that happened to the token, so it takes the one
+    /// event the sweep is after and leaves the rest of the history to
+    /// `backfill-activity`, whose it is.
+    ///
+    /// Each transaction is therefore *decoded* before anything is written, and
+    /// replayed only if it burns this asset. Stopping after the burn was
+    /// recorded is not the same thing: a burn the node no longer has, or one
+    /// the decoder cannot read, is then never recorded, and such a walk would
+    /// go on down the history writing exactly the rows this mode exists to
+    /// keep out — until its budget ran out.
     AtBurn,
 }
 
@@ -888,6 +918,9 @@ struct BurnRepair {
     marked: u64,
     /// The asset is burned and its timeline still holds no burn.
     unrecorded: bool,
+    /// Nothing was settled: the endpoint did not answer for the asset's
+    /// history, and the next sweep starts over.
+    deferred: bool,
 }
 
 /// Brings one asset whose mint supply is zero into line with that: its burn
@@ -906,13 +939,25 @@ struct BurnRepair {
 /// could read half of. An asset with no recorded history has no floor at all;
 /// it gets [`Stop::AtBurn`] instead.
 ///
-/// **Then the fact, unconditionally.** The supply is zero whether or not a
-/// transaction could be found, fetched and decoded, and three things can stop
-/// the event from doing the job: the walk fails; it finds nothing it can read
-/// a burn from; or the burn was stored long ago but never *applied* — the
-/// writer flags an event whose sender contradicts the open interval instead of
-/// applying it, and the rebuild that follows re-derives intervals, not
-/// `burned`. `apply_state` is a no-op when the event got there first.
+/// **Then the fact — once the chain has been heard.** The supply is zero
+/// whether or not a transaction could be found, fetched and decoded, and
+/// three things can stop the event from doing the job: the walk finds nothing
+/// it can read a burn from; it fails on an *answer* (a transaction the node
+/// refuses to serve will be refused again); or the burn was stored long ago
+/// but never *applied* — the writer flags an event whose sender contradicts
+/// the open interval instead of applying it, and the rebuild that follows
+/// re-derives intervals, not `burned`. In all three the row is marked burned
+/// here; `apply_state` is a no-op when the event got there first.
+///
+/// **One case is left alone: the endpoint did not answer** ([`unanswered`]).
+/// Nothing has been learned about the asset's history then, and marking it
+/// burned would close the only door a later sweep has. A burned asset is no
+/// longer read by this tier; the generic walk stops *at* the newest recorded
+/// slot, so a burn sharing that slot is beyond it for good, and an asset with
+/// no recorded history is not in its backlog at all. So the asset stays as the
+/// supply read found it, counted and logged, and the next sweep does the whole
+/// of this again. It costs the API an hour of an already wrong answer, on a
+/// run in which the endpoint was failing anyway.
 ///
 /// An asset marked burned with no burn in its timeline is logged by address
 /// and counted, never left to be noticed. One that *has* recorded history then
@@ -940,6 +985,19 @@ async fn settle_burn(
                 repair.signatures = signatures;
                 repair.activity = outcome;
             }
+            // The walk may have recorded the burn before it failed further
+            // down; then there is nothing left to wait for.
+            Err(error)
+                if unanswered(&error) && !activity::burn_recorded(pool, asset.id).await? =>
+            {
+                log::warn!(
+                    "{}: mint supply is 0, but its history could not be read ({error:#}); \
+                     left as it is for the next sweep",
+                    asset.address
+                );
+                repair.deferred = true;
+                return Ok(repair);
+            }
             Err(error) => log::warn!("recovering the burn of {}: {error:#}", asset.address),
         }
     }
@@ -966,6 +1024,25 @@ async fn settle_burn(
         );
     }
     Ok(repair)
+}
+
+/// Did a walk fail because the endpoint gave no answer, rather than an answer
+/// that was an error?
+///
+/// The client has already retried a transport fault or a 5xx four times by
+/// the time it reports one, so this is an endpoint that is down, throttling
+/// (a 429 is never retried) or refusing the key — and asking again in an hour
+/// is the whole remedy. A JSON-RPC error is the opposite: the node's
+/// considered reply to this request, which the same request will get again.
+/// Anything that is not the RPC at all — the database — is not this either;
+/// the state write that follows a walk would fail on it too, and say so.
+fn unanswered(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<DasError>(),
+            Some(DasError::Transport(_) | DasError::Status { .. })
+        )
+    })
 }
 
 /// Walks one asset's signatures back to `floor` and replays them through the
@@ -1035,13 +1112,16 @@ pub(crate) async fn recover_asset(
                 continue;
             }
             match das.get_transaction(&info.signature).await? {
+                // Not the burn, in a walk that writes nothing else.
+                Some(transaction)
+                    if stop == Stop::AtBurn && !pipeline.burns(&transaction, &asset.address) => {}
                 Some(transaction) => {
                     outcome.add(
                         pipeline
                             .replay(&info.signature, info.slot, &transaction)
                             .await?,
                     );
-                    if stop == Stop::AtBurn && activity::burn_recorded(pool, asset.id).await? {
+                    if stop == Stop::AtBurn {
                         return Ok((seen, outcome));
                     }
                 }

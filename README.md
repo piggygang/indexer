@@ -1338,6 +1338,13 @@ An out-of-order event — one older than what the live pipeline already recorded
 then runs `rebuild_ownership` for that asset itself, so a backfill over a
 running system converges instead of leaving `ownership_dirty` set.
 
+A re-crawl is also a re-decoding, and after a decoder change not the same one.
+Where a transaction's stored rows are not contained in the fresh reading of it,
+the crawl writes none of that reading and counts the events as `contradicted`
+(the cross-check line prints the total, the log names each asset and signature).
+`--address <mint> --reclassify` is the remedy; see
+[Live pipeline](#live-pipeline-alg-623) for why half of it is worse than none.
+
 ## Live pipeline (ALG-623)
 
 `indexer-ingester` keeps the database current from Helius Enhanced WebSockets:
@@ -1394,6 +1401,23 @@ one token with no decimals, so an instruction is never believed on its own.
 of zero. An account holding an NFT, named by one, used to decode as a real
 transfer — or as a burn, which is the one thing recorded here that nothing ever
 takes back. `amount` (or `tokenAmount.amount`) has to be `1`.
+
+**A transaction stored under one reading is never half-rewritten under
+another.** `seq` is an ordinal — the n-th event the decoder read for that asset
+in that transaction — so it names an event only while the decoder reads the
+same events. One that learns to read an *earlier* instruction renumbers
+everything after it: a token that leaves an account, comes back and is burned
+used to read as `[burn]` and now reads as `[transfer, transfer, burn]`. Replayed
+over the stored row through `ON CONFLICT DO NOTHING`, the first transfer is
+dropped as a "redelivery" of the burn and a second burn is inserted beside it.
+So before a signature's events are written for an asset they are held against
+what is stored for it (`activity::contradicts`): the new reading may only *add*
+to the old one — every stored row the same event, same kind and receiver, at the
+same `seq`. Otherwise nothing of it is written, the asset and signature are
+logged, and the count is `contradicted`. That is a reclassification, and it has
+one owner: `backfill-activity --address <mint> --reclassify`, which replaces an
+asset's rows as a set and prices what it re-inserts. The live path, every
+recovery walk and the crawl itself all go through the same rule.
 
 **Metaplex Core has no token balances, so its moves are read from the
 instruction.** A Core asset instruction opens with `(asset, collection)`, and the
@@ -1644,12 +1668,23 @@ one is settled in two steps:
    because a floor only ever meant "everything the decoder of the day could
    read", and a move and a burn in one transaction is exactly what it could read
    half of.
-2. **The fact, unconditionally.** The row is marked burned whether or not an
-   event could be written. The walk can fail; it can find no transaction a burn
-   is readable from; and a burn can have been stored long ago without being
-   *applied* — the writer flags an event whose sender contradicts the open
+2. **The fact, once the chain has been heard.** The row is marked burned whether
+   or not an event could be written. The walk can find no transaction a burn is
+   readable from; it can fail on an *answer* — a transaction the node refuses to
+   serve will be refused again; and a burn can have been stored long ago without
+   being *applied* — the writer flags an event whose sender contradicts the open
    interval instead of applying it, and the rebuild re-derives intervals, not
    `burned`, so that asset stayed live with a burn in its own timeline.
+
+One case is left alone: **the endpoint did not answer** for the walk — a
+transport fault or a 5xx that outlasted the client's retries, a 429. Nothing has
+been learned about the asset then, and marking it burned would close the only
+door a later sweep has: a burned asset is not read by this tier again, the
+generic walk stops *at* the newest recorded slot (so a burn sharing that slot is
+beyond it for good), and an asset with no recorded history is in no backlog at
+all. So it stays as the supply read found it, counted in `burns_deferred`, and
+the next sweep does all of this again. The price is one more hour of an answer
+that was already wrong, on a run in which the endpoint was failing anyway.
 
 The rules it keeps, and why:
 
@@ -1669,18 +1704,29 @@ The rules it keeps, and why:
   at 2 000 and what falls off its end is flagged for an ownership rebuild, which
   is the wrong thing to do to an asset whose only fault is an unrecorded burn.
   The day this was written the list stood at some 1 850, with 685 burns to add.
-- **An asset with no recorded history stops at its burn.** It has no floor, and
-  a third of the catalogue has never been crawled. Walking such an asset's
-  whole life here would store every sale it passed as a plain transfer — this
-  path prices nothing — under the very `(signature, seq)` the archival crawl
-  wants for the priced row. The burn is the last thing that happened to the
-  token and the walk is newest first, so it takes the burn and stops; the rest
-  is `backfill-activity`'s.
+- **For an asset with no recorded history, only the burning transaction is
+  written.** It has no floor, and a third of the catalogue has never been
+  crawled. Walking such an asset's whole life here would store every sale it
+  passed as a plain transfer — this path prices nothing — under the very
+  `(signature, seq)` the archival crawl wants for the priced row. So each
+  transaction is *decoded* first and replayed only if it burns this asset; the
+  rest is `backfill-activity`'s. Stopping once a burn had been recorded would
+  not be the same: a burn the node no longer has is never recorded, and that
+  walk would carry on down the history writing exactly those rows.
 - **An owner DAS names for a burned asset is not news.** DAS still attributes a
   plain-burned NFT to its last holder, and neither writer will ever give a
   burned asset an owner. The diff — the sweep's and the probe's — used to call
   that a moved owner every time it looked: a write that changes nothing and a
-  walk that finds nothing, per asset, per run, for good.
+  walk that finds nothing, per asset, per run, for good. To the probe it is not
+  agreement either: such an asset neither resets the streak that ends its walk
+  nor counts towards it.
+
+**What it does not do is un-burn.** `burned` only ever goes one way, in every
+writer, and the sweep reads the mints of assets *not* marked burned. Should a
+mint's supply ever return — a mint authority that can still issue is the only
+way — the index would go on showing that asset as burned, and nothing here
+would notice. No tracked mint is known to be in that position; taking a burn
+back would be a change to the schema's rules, not to this pass.
 
 An asset marked burned with no burn in its timeline is logged by address and
 counted (`burns_unrecorded`). If it has recorded history, that history now
@@ -1796,13 +1842,24 @@ disagreed at once. That is ALG-628's alert predicate, alongside the existing
 `now() - ingest_state.updated_at > 2 min`.
 
 `burned_on_chain` sits next to it and is the other half of it: assets the run
-found served as live with a mint supply of zero — burns nothing had recorded.
-It is counted before the run settles them, so one dropped burn reads `1` for
-one sweep and `0` after. **It should stay at 0**, and it is the one miss
-`corrections` could never show, because DAS does not show it to the sweep.
-`supply_unread` says how far that zero can be trusted: mints the run could not
-read are not in it. `burns_unrecorded` counts the ones marked burned without a
-burn event; the log names them.
+found *not marked burned* while their mint supply is zero. It is a statement
+about state and nothing narrower — the burn's event may be missing, or it may
+be on record and never have been applied. It is counted before the run settles
+them, so one dropped burn reads `1` for one sweep and `0` after. **It should
+stay at 0**, and it is the one miss `corrections` could never show, because DAS
+does not show it to the sweep. Three numbers qualify it:
+
+- `burns_unrecorded` — of those, the ones now burned with **no burn event** in
+  their timeline. This is the missing-event number, and the log names each
+  asset.
+- `burns_deferred` — of those, the ones left untouched because the endpoint did
+  not answer for their history. They are in `burned_on_chain` again next sweep.
+- `supply_unread` — mints the run could not read at all, which says how far a
+  `burned_on_chain` of zero can be trusted.
+
+`contradicted` counts events a walk decoded and did not write because the rows
+stored for their signature are another reading of it (see
+[Live pipeline](#live-pipeline-alg-623)). Not a correction; never silent.
 
 Each run also snapshots the integrity views, so `integrity(owner=… allowlist=…
 symbol=… dirty=…)` in the log is the same number `SELECT count(*) FROM
@@ -2107,15 +2164,17 @@ SELECT progress->>'scanned', progress->>'stale', progress->>'duration_ms',
 ```
 
 ```sql
--- Is Helius delivering at all? A healthy lane and a dead one look the same from
--- inside: 200s when asked, no errors, a quiet inbox, a heartbeat that keeps
--- moving. Only the arrivals differ. (Rows are pruned after WEBHOOK_RETAIN_DAYS,
--- so "no rows" means none for that long.)
-SELECT max(received_at) AS last_delivery, count(*) AS retained FROM webhook_inbox;
+-- Is Helius delivering anything new? A healthy lane and a dead one look the same
+-- from inside: 200s when asked, no errors, a quiet inbox, a heartbeat that keeps
+-- moving. Only the arrivals differ. `received_at` is when a signature was FIRST
+-- filed — a redelivery of one already stored changes nothing — so this is the
+-- last new signature, not the last request. (Rows are pruned after
+-- WEBHOOK_RETAIN_DAYS, so "no rows" means none for that long.)
+SELECT max(received_at) AS last_new_signature, count(*) AS retained FROM webhook_inbox;
 ```
 
-Railway's HTTP log for the service answers the same question without the
-database — `POST /webhooks/helius` with a `200` is a delivery — and
+Railway's HTTP log for the service is the record of every delivery, repeats
+included — `POST /webhooks/helius` with a `200` — and needs no database.
 `indexer-admin webhook --dry-run` says what Helius has registered, for free.
 
 That check exists because the lane was found silent. On 2026-11-30, looking for
