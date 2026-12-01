@@ -27,11 +27,12 @@
 //! the rebuild itself, so a backfill over a running system converges rather
 //! than leaving work behind.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use indexer_das::DasClient;
-use indexer_data_model::activity::{self, AssetRef, LiveEvent};
+use indexer_data_model::activity::{self, AssetRef, LiveEvent, StoredEvent};
 use indexer_data_model::types::MembershipRule;
 use indexer_data_model::{ingest_state, registry, PgPool};
 use indexer_ingest::decode::CoreCollections;
@@ -127,6 +128,10 @@ pub struct Counts {
     /// unclassified.
     pub undated: u64,
     pub repriced: u64,
+    /// Events not written, because the rows already stored for their
+    /// signature are another reading of the transaction — an older decoder's.
+    /// `--reclassify` is what replaces them; see [`activity::contradicts`].
+    pub contradicted: u64,
 }
 
 impl Counts {
@@ -142,6 +147,7 @@ impl Counts {
         self.rebuilt += other.rebuilt;
         self.undated += other.undated;
         self.repriced += other.repriced;
+        self.contradicted += other.contradicted;
     }
 
     /// Did this change anything? Backs `--expect-unchanged`. Reading and
@@ -423,6 +429,13 @@ where
             collection.slug, counts.undated
         ));
     }
+    if counts.contradicted > 0 {
+        warnings.push(format!(
+            "{}: {} event(s) not written — their transactions are stored under an older \
+             reading; re-run those assets with --reclassify (the log names them)",
+            collection.slug, counts.contradicted
+        ));
+    }
     Ok((counts, warnings))
 }
 
@@ -453,9 +466,31 @@ async fn write_asset(
     counts.signatures +=
         activity::record_signatures(&mut *tx, asset.id, &outcome.signatures).await?;
 
+    // A crawl over an asset that already has rows is a re-decoding of every
+    // transaction behind them, and not always by the decoder that wrote them.
+    // Where the two readings of a transaction disagree, none of the new one is
+    // written: `--reclassify` replaces an asset's rows as a set, and half of
+    // that through `ON CONFLICT DO NOTHING` is a timeline with a transfer
+    // missing and a burn twice.
+    let stored = activity::stored_for_asset(&mut *tx, asset.id).await?;
+    let contradicted = contradicted_signatures(&stored, &outcome.events);
+    for signature in &contradicted {
+        log::warn!(
+            "{}/{}: stored under another reading of this transaction; nothing written — \
+             `backfill-activity --address {} --reclassify` re-derives it",
+            signature,
+            asset.address,
+            asset.address
+        );
+    }
+
     let mut dirty = false;
     let mut classified: Vec<String> = Vec::new();
     for event in &outcome.events {
+        if contradicted.contains(event.signature.as_str()) {
+            counts.contradicted += 1;
+            continue;
+        }
         let applied = activity::record(
             &mut tx,
             &LiveEvent {
@@ -508,6 +543,41 @@ async fn write_asset(
         counts.mismatched += 1;
     }
     Ok(counts)
+}
+
+/// The signatures whose freshly classified events contradict what is already
+/// stored for them. Pure: the rule itself is [`activity::contradicts`].
+fn contradicted_signatures<'a>(
+    stored: &[StoredEvent],
+    events: &'a [classify::TimelineEvent],
+) -> BTreeSet<&'a str> {
+    if stored.is_empty() {
+        return BTreeSet::new();
+    }
+    let mut on_record: BTreeMap<&str, Vec<&StoredEvent>> = BTreeMap::new();
+    for row in stored {
+        on_record
+            .entry(row.signature.as_str())
+            .or_default()
+            .push(row);
+    }
+    let mut readings: BTreeMap<&'a str, Vec<_>> = BTreeMap::new();
+    for event in events {
+        readings.entry(event.signature.as_str()).or_default().push((
+            event.seq,
+            event.kind,
+            event.to_owner.as_deref(),
+        ));
+    }
+    readings
+        .into_iter()
+        .filter(|(signature, reading)| {
+            on_record
+                .get(signature)
+                .is_some_and(|rows| activity::contradicts(rows, reading))
+        })
+        .map(|(signature, _)| signature)
+        .collect()
 }
 
 /// The database-only pass: promote stored transfers to sales using the current
@@ -586,6 +656,7 @@ async fn write_state(
             "rebuilt": counts.rebuilt,
             "undated": counts.undated,
             "repriced": counts.repriced,
+            "contradicted": counts.contradicted,
         }),
         last_error: None,
         started_at,

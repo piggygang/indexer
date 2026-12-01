@@ -765,8 +765,12 @@ fn print_activity_report(report: &activity_backfill::Report) {
     // The acceptance criterion, printed where the operator will see it.
     println!(
         "cross-check      {} expanded to token accounts, {} still disagree with DAS, \
-{} unverifiable, {} rebuilt",
-        totals.expanded, totals.mismatched, totals.unverifiable, totals.rebuilt
+{} unverifiable, {} rebuilt, {} contradicting what is stored (see --reclassify)",
+        totals.expanded,
+        totals.mismatched,
+        totals.unverifiable,
+        totals.rebuilt,
+        totals.contradicted
     );
     for warning in &report.warnings {
         println!("WARN {warning}");

@@ -50,6 +50,11 @@ pub struct Outcome {
     /// Decoded events whose address we do not track. Expected: the filter
     /// matches whole transactions, which routinely touch other tokens.
     pub untracked: u64,
+    /// Decoded events not written, because what is already stored for their
+    /// asset under this signature is a different reading of the transaction.
+    /// See [`activity::contradicts`]. Not a change, so not a correction — but
+    /// never zero by accident, and every one is logged.
+    pub contradicted: u64,
 }
 
 impl Outcome {
@@ -66,6 +71,7 @@ impl Outcome {
         self.parked += other.parked;
         self.hydrated += other.hydrated;
         self.untracked += other.untracked;
+        self.contradicted += other.contradicted;
     }
 }
 
@@ -86,6 +92,19 @@ impl Pipeline {
 
     pub fn context_mut(&mut self) -> &mut DecodeContext {
         &mut self.context
+    }
+
+    /// Does this transaction burn `address`? A read: nothing is written.
+    ///
+    /// For the one walk that must not write what it passes — see
+    /// `reconcile::Stop::AtBurn`. It is asked of the decoder, with the same
+    /// context `replay` would decode under, so "this is the burn" here and
+    /// "a burn was recorded" there cannot come apart.
+    pub fn burns(&self, transaction: &Value, address: &str) -> bool {
+        decode::decode_json(transaction, &self.context)
+            .events
+            .iter()
+            .any(|event| event.kind == DecodedKind::Burn && event.address == address)
     }
 
     /// Decodes and applies one live transaction.
@@ -200,11 +219,25 @@ impl Pipeline {
             return Ok(outcome);
         };
 
+        // A transaction can reach this point twice — a redelivery, a recovery
+        // walk, another asset's walk through a transaction they share — and
+        // not always under the decoder that stored it the first time. Where
+        // the two readings disagree, nothing of the new one is written for
+        // that asset: see `activity::contradicts` for what the alternative
+        // does to a timeline.
+        let contradicted = self
+            .contradicted(update, &decoded.events, &core_events, &known)
+            .await?;
+
         for event in &decoded.events {
             let Some(asset) = known.get(&event.address) else {
                 outcome.untracked += 1;
                 continue;
             };
+            if contradicted.contains(&asset.id) {
+                outcome.contradicted += 1;
+                continue;
+            }
             let mut event_details = details.clone();
             event_details["instruction"] = json!(event.instruction);
             outcome.add(
@@ -229,6 +262,10 @@ impl Pipeline {
                 outcome.untracked += 1;
                 continue;
             };
+            if contradicted.contains(&asset.id) {
+                outcome.contradicted += 1;
+                continue;
+            }
             let mut event_details = details.clone();
             event_details["instruction"] = json!("core");
             outcome.add(
@@ -249,6 +286,69 @@ impl Pipeline {
         }
 
         Ok(outcome)
+    }
+
+    /// The assets for which this decoding contradicts what is already stored
+    /// under the same signature.
+    ///
+    /// One query per transaction, and only for assets that already have rows
+    /// under it is there anything to compare — a first delivery compares
+    /// nothing.
+    async fn contradicted(
+        &self,
+        update: &TransactionUpdate,
+        events: &[decode::TokenEvent],
+        core_events: &[(String, DecodedKind, Option<String>, Option<String>)],
+        known: &BTreeMap<String, AssetRef>,
+    ) -> anyhow::Result<BTreeSet<i64>> {
+        let ids: Vec<i64> = known.values().map(|asset| asset.id).collect();
+        let stored = activity::stored_for_signature(&self.pool, &ids, &update.signature).await?;
+        if stored.is_empty() {
+            return Ok(BTreeSet::new());
+        }
+
+        let mut out = BTreeSet::new();
+        for asset in known.values() {
+            let rows: Vec<&activity::StoredEvent> = stored
+                .iter()
+                .filter(|row| row.asset_id == asset.id)
+                .collect();
+            if rows.is_empty() {
+                continue;
+            }
+            // Exactly what the two loops in `handle_as` would write for it.
+            let reading: Vec<(i16, EventKind, Option<&str>)> = events
+                .iter()
+                .filter(|event| event.address == asset.address)
+                .map(|event| (event.seq, kind_of(event.kind), event.to_owner.as_deref()))
+                .chain(
+                    core_events
+                        .iter()
+                        .filter(|(address, ..)| *address == asset.address)
+                        .map(|(_, kind, _, to)| (0, kind_of(*kind), to.as_deref())),
+                )
+                .collect();
+            // Nothing decoded for it is nothing to write, whatever is stored:
+            // a pre-2022 transfer the crawl could name owners for, and this
+            // path cannot, is not a disagreement worth a line in the log.
+            if reading.is_empty() {
+                continue;
+            }
+            if activity::contradicts(&rows, &reading) {
+                log::warn!(
+                    "{}/{}: stored under another reading of this transaction ({} row(s) on \
+                     record, {} event(s) decoded now); nothing written — \
+                     `backfill-activity --address {} --reclassify` re-derives it",
+                    update.signature,
+                    asset.address,
+                    rows.len(),
+                    reading.len(),
+                    asset.address,
+                );
+                out.insert(asset.id);
+            }
+        }
+        Ok(out)
     }
 
     /// One asset, one transaction. Retries once on a commit-time conflict —
