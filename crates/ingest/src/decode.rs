@@ -840,6 +840,163 @@ pub fn block_time(update: &TransactionUpdate) -> Option<i64> {
     pick(payload, &["/blockTime", "/transaction/blockTime"]).and_then(Value::as_i64)
 }
 
+/// One program invocation of a transaction, in a form no transport owns: a
+/// top-level instruction, or an instruction that a program invoked while one
+/// of them ran.
+///
+/// It is for program decoders outside this crate — `crates/raffles` is the
+/// first — which need a program's own accounts and data, and must not learn
+/// the payload's shape to get them: only this module may (the containment
+/// rule). Addresses are base58 strings, as everywhere in this crate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Invocation {
+    /// The top-level instruction it ran under, by its index in the message:
+    /// its own, for a top-level instruction.
+    pub outer: u16,
+    /// Its place among that top-level instruction's inner instructions,
+    /// counted in the order they ran. `None` for the top-level instruction
+    /// itself.
+    pub inner: Option<u16>,
+    /// How deep it ran: 1 for a top-level instruction, and one more for each
+    /// program between it and the transaction. An inner instruction's comes
+    /// from the payload, and is `None` where the node recorded none.
+    pub stack_height: Option<u8>,
+    pub program_id: String,
+    /// The accounts, in the order the instruction lists them. Empty for an
+    /// instruction the node parsed. An index past the account keys, which a
+    /// payload without its `loadedAddresses` would have, stays in its place
+    /// as an empty string, which is no address: every account after it keeps
+    /// its position, and a decoder that names accounts by position fails on
+    /// that one instead of naming the rest wrong.
+    pub accounts: Vec<String>,
+    /// The instruction's data. `None` for an instruction the node parsed —
+    /// `jsonParsed` turns the programs it knows, such as the token programs,
+    /// into named fields and drops their bytes — and for data that isn't
+    /// base58, which no node writes.
+    pub data: Option<Vec<u8>>,
+}
+
+/// Every program invocation of a transaction that succeeded, in the order
+/// they ran: each top-level instruction, then its inner instructions. The
+/// same order [`decode_json`] walks, and the definition of "the order they
+/// ran" for a program's events.
+///
+/// Empty for a failed transaction: it keeps its inner instructions, and
+/// nothing in them happened.
+///
+/// This is the **third** permitted match on [`RawPayload`], here for the
+/// reason the other two are.
+pub fn invocations(update: &TransactionUpdate) -> Vec<Invocation> {
+    let RawPayload::Json(payload) = &update.raw else {
+        return Vec::new();
+    };
+    if update.failed {
+        return Vec::new();
+    }
+    invocations_json(payload)
+}
+
+/// [`invocations`] of a payload in either caller's nesting, the WebSocket
+/// notification's or `getTransaction`'s.
+///
+/// Reads both instruction forms a node writes: `jsonParsed`'s, which names
+/// the program and the accounts, and the index form of the `json` encoding
+/// and of a raw webhook, which points into the account keys — the static
+/// ones, then those an address lookup table loaded.
+pub fn invocations_json(payload: &Value) -> Vec<Invocation> {
+    let Some(meta) = pick(payload, &["/transaction/meta", "/meta"]) else {
+        return Vec::new();
+    };
+    if !meta.get("err").is_none_or(Value::is_null) {
+        return Vec::new();
+    }
+    let Some(message) = pick(
+        payload,
+        &["/transaction/transaction/message", "/transaction/message"],
+    ) else {
+        return Vec::new();
+    };
+    let keys = account_keys(message, meta);
+    let outer = message
+        .get("instructions")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let groups = meta
+        .get("innerInstructions")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+
+    let mut out = Vec::new();
+    for (index, instruction) in outer.iter().enumerate() {
+        let Ok(outer_index) = u16::try_from(index) else {
+            break;
+        };
+        out.extend(invocation(instruction, &keys, outer_index, None, Some(1)));
+        let inner = groups
+            .iter()
+            .filter(|group| group.get("index").and_then(Value::as_u64) == Some(index as u64))
+            .filter_map(|group| group.get("instructions").and_then(Value::as_array))
+            .flatten();
+        for (position, instruction) in inner.enumerate() {
+            let Ok(position) = u16::try_from(position) else {
+                break;
+            };
+            let stack_height = instruction
+                .get("stackHeight")
+                .and_then(Value::as_u64)
+                .and_then(|height| u8::try_from(height).ok());
+            out.extend(invocation(
+                instruction,
+                &keys,
+                outer_index,
+                Some(position),
+                stack_height,
+            ));
+        }
+    }
+    out
+}
+
+/// One instruction of either form, or `None` when it names no program.
+fn invocation(
+    instruction: &Value,
+    keys: &[String],
+    outer: u16,
+    inner: Option<u16>,
+    stack_height: Option<u8>,
+) -> Option<Invocation> {
+    let key = |value: &Value| match value {
+        Value::String(address) => Some(address.clone()),
+        other => other
+            .as_u64()
+            .and_then(|index| keys.get(usize::try_from(index).ok()?))
+            .cloned(),
+    };
+    let program_id = instruction
+        .get("programId")
+        .or_else(|| instruction.get("programIdIndex"))
+        .and_then(key)?;
+    let accounts = instruction
+        .get("accounts")
+        .and_then(Value::as_array)
+        .map(|list| list.iter().map(|k| key(k).unwrap_or_default()).collect())
+        .unwrap_or_default();
+    let data = instruction
+        .get("data")
+        .and_then(Value::as_str)
+        .and_then(|data| bs58::decode(data).into_vec().ok());
+    Some(Invocation {
+        outer,
+        inner,
+        stack_height,
+        program_id,
+        accounts,
+        data,
+    })
+}
+
 fn pick<'a>(value: &'a Value, paths: &[&str]) -> Option<&'a Value> {
     paths.iter().find_map(|path| value.pointer(path))
 }
@@ -2094,5 +2251,179 @@ mod tests {
             1,
             "the jsonParsed shape is what the decoder is for"
         );
+    }
+
+    /// A program's own instruction, as `jsonParsed` writes one it can't read.
+    fn raw(program: &str, accounts: &[&str], data: &[u8], stack_height: Option<u64>) -> Value {
+        json!({
+            "programId": program,
+            "accounts": accounts,
+            "data": bs58::encode(data).into_string(),
+            "stackHeight": stack_height,
+        })
+    }
+
+    #[test]
+    fn invocations_run_in_order_with_their_depth_and_their_bytes() {
+        let (program, other, signer, account) = (pk(70), pk(71), pk(72), pk(73));
+        let mut p = payload(
+            &[signer.clone(), account.clone()],
+            vec![
+                raw(&program, &[&signer, &account], &[1, 2, 3], None),
+                spl("transfer", json!({"source": pk(2), "destination": pk(3)})),
+            ],
+            vec![],
+            vec![],
+        );
+        // Outer 0 invokes `other`, which invokes the token program and then
+        // `program`: three levels, with a parsed instruction among them.
+        let mut burn = spl("burn", json!({"account": pk(2)}));
+        burn["stackHeight"] = json!(3);
+        p["transaction"]["meta"]["innerInstructions"] = json!([{
+            "index": 0,
+            "instructions": [
+                raw(&other, &[&account], &[9], Some(2)),
+                burn,
+                raw(&program, &[&account], &[4, 5], Some(3)),
+            ],
+        }]);
+
+        let got = invocations_json(&p);
+        let summary: Vec<_> = got
+            .iter()
+            .map(|i| (i.outer, i.inner, i.stack_height, i.program_id.clone()))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                (0, None, Some(1), program.clone()),
+                (0, Some(0), Some(2), other.clone()),
+                (0, Some(1), Some(3), pk(90)),
+                (0, Some(2), Some(3), program.clone()),
+                (1, None, Some(1), pk(90)),
+            ]
+        );
+        assert_eq!(got[0].accounts, vec![signer, account.clone()]);
+        assert_eq!(got[0].data.as_deref(), Some(&[1, 2, 3][..]));
+        assert_eq!(got[3].accounts, vec![account]);
+        assert_eq!(got[3].data.as_deref(), Some(&[4, 5][..]));
+        // A parsed instruction keeps its place and its program, and has no
+        // bytes to give.
+        assert_eq!(got[2].data, None);
+        assert!(got[2].accounts.is_empty());
+    }
+
+    #[test]
+    fn invocations_read_both_nestings_and_the_update() {
+        let program = pk(70);
+        let ws = payload(
+            &[pk(72)],
+            vec![raw(&program, &[], &[7], None)],
+            vec![],
+            vec![],
+        );
+        let get_transaction = ws["transaction"].clone();
+
+        let from_ws = invocations_json(&ws);
+        assert_eq!(from_ws.len(), 1);
+        assert_eq!(invocations_json(&get_transaction), from_ws);
+
+        let update = |failed: bool, raw: RawPayload| TransactionUpdate {
+            filters: vec![],
+            slot: 100,
+            signature: "SYNsig".into(),
+            failed,
+            account_keys: vec![],
+            raw,
+        };
+        assert_eq!(
+            invocations(&update(false, RawPayload::Json(ws.clone()))),
+            from_ws
+        );
+        assert!(invocations(&update(true, RawPayload::Json(ws))).is_empty());
+        assert!(invocations(&update(false, RawPayload::Bytes(vec![1]))).is_empty());
+    }
+
+    /// A failed transaction keeps its inner instructions, and nothing in them
+    /// happened.
+    #[test]
+    fn a_failed_transaction_has_no_invocations() {
+        let program = pk(70);
+        let mut p = payload(
+            &[pk(72)],
+            vec![raw(&program, &[], &[7], None)],
+            vec![],
+            vec![],
+        );
+        p["transaction"]["meta"]["innerInstructions"] = json!([{
+            "index": 0,
+            "instructions": [raw(&program, &[], &[8], Some(2))],
+        }]);
+        assert_eq!(invocations_json(&p).len(), 2);
+
+        p["transaction"]["meta"]["err"] = json!({"InstructionError": [0, {"Custom": 6000}]});
+        assert!(invocations_json(&p).is_empty());
+    }
+
+    /// The `json` encoding and a raw webhook point into the account keys:
+    /// the static ones, then the writable and the read-only ones a lookup
+    /// table loaded.
+    #[test]
+    fn index_form_instructions_resolve_through_the_account_keys() {
+        let (payer, program, static_account) = (pk(72), pk(70), pk(74));
+        let (loaded_writable, loaded_readonly) = (pk(75), pk(76));
+        let payload = json!({
+            "slot": 100,
+            "meta": {
+                "err": null,
+                "innerInstructions": [{
+                    "index": 0,
+                    "instructions": [{
+                        "programIdIndex": 1,
+                        "accounts": [4],
+                        "data": bs58::encode([2]).into_string(),
+                        "stackHeight": 2,
+                    }],
+                }],
+                "loadedAddresses": {
+                    "writable": [loaded_writable],
+                    "readonly": [loaded_readonly],
+                },
+            },
+            "transaction": {
+                "signatures": ["SYNsig"],
+                "message": {
+                    "accountKeys": [payer, program, static_account],
+                    "instructions": [{
+                        "programIdIndex": 1,
+                        "accounts": [0, 2, 3],
+                        "data": bs58::encode([1]).into_string(),
+                    }],
+                },
+            },
+        });
+
+        let got = invocations_json(&payload);
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].program_id, program);
+        assert_eq!(
+            got[0].accounts,
+            vec![payer.clone(), static_account.clone(), loaded_writable]
+        );
+        assert_eq!(got[0].stack_height, Some(1));
+        assert_eq!(got[1].program_id, program);
+        assert_eq!(got[1].accounts, vec![loaded_readonly]);
+        assert_eq!((got[1].inner, got[1].stack_height), (Some(0), Some(2)));
+
+        // Without the table's addresses, the indexes past the static keys
+        // resolve to nothing, and keep their places.
+        let mut unloaded = payload.clone();
+        unloaded["meta"]
+            .as_object_mut()
+            .unwrap()
+            .remove("loadedAddresses");
+        let got = invocations_json(&unloaded);
+        assert_eq!(got[0].accounts, vec![payer, static_account, String::new()]);
+        assert_eq!(got[1].accounts, vec![String::new()]);
     }
 }

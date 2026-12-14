@@ -1,0 +1,183 @@
+{
+  "blockTime": 1797227235,
+  "meta": {
+    "computeUnitsConsumed": 42358,
+    "costUnits": 45838,
+    "err": null,
+    "fee": 10000,
+    "innerInstructions": [
+      {
+        "index": 1,
+        "instructions": [
+          {
+            "accounts": [
+              "Fg5W5xs4LxtiDvTJiQU8eVNi3BpZXvqeP5PM7bzRJACE",
+              "AreDz3k5FfTvLpjN3dV2kjyGqTiWc8EJKf6bjVmpsrqU",
+              "3f6dc3nyP4ZooeA8GZcwSp1XnCHenMUR6XJjieozXaBC",
+              "RAFA9shRkA8Q9h2bSzCHGtaXNTE39yHV8DtxdguSsYM"
+            ],
+            "data": "q4mJptpTJLhE44vtjD1q",
+            "programId": "RAFA9shRkA8Q9h2bSzCHGtaXNTE39yHV8DtxdguSsYM",
+            "stackHeight": 2
+          },
+          {
+            "accounts": [
+              "3f6dc3nyP4ZooeA8GZcwSp1XnCHenMUR6XJjieozXaBC"
+            ],
+            "data": "UnEK7A4hAJa2HVGmssWkrcLT6MaPyFWCDmyfJgEetJHb1K6ddcCepyoXqfdpshCEvdLhKqGVXYqnUWrDuPoetEjDqfGsLovwywr85g9JdLsEw6teDwpeepDn2DwyJq2f8K8W7Pmi11E1tRYhckFyaj9VtWafGcXxjuFH97qfS4x2zxLmT4EW4rquc76xWCuwepBuh8TaffgfncZ2PdZeP7Nn5KbN7LMKATntRsXhohQfWaBzyEh2KAJ7jD97d52UxradgXFF4jNoRstC3WvBpsPY6zZHo3bDNT7Z5ntDghppT4oYTmCt7riWgzodbPdUk5V9siRTxFtKJsYhuEEjzsNJUxRZ18qznoL12tw8yrFZag1ocgTj1EkDC5c2y8MDJ6Ru",
+            "programId": "RAFA9shRkA8Q9h2bSzCHGtaXNTE39yHV8DtxdguSsYM",
+            "stackHeight": 3
+          }
+        ]
+      }
+    ],
+    "logMessages": [
+      "Program SQDS4ep65T869zMMBKyuUq6aD6EgTu8psMjkvj52pCf invoke [1]",
+      "Program log: Instruction: ProposalApprove",
+      "Program SQDS4ep65T869zMMBKyuUq6aD6EgTu8psMjkvj52pCf consumed 9433 of 400000 compute units",
+      "Program SQDS4ep65T869zMMBKyuUq6aD6EgTu8psMjkvj52pCf success",
+      "Program SQDS4ep65T869zMMBKyuUq6aD6EgTu8psMjkvj52pCf invoke [1]",
+      "Program log: Instruction: VaultTransactionExecute",
+      "Program RAFA9shRkA8Q9h2bSzCHGtaXNTE39yHV8DtxdguSsYM invoke [2]",
+      "Program log: Instruction: UpdateConfig",
+      "Program RAFA9shRkA8Q9h2bSzCHGtaXNTE39yHV8DtxdguSsYM invoke [3]",
+      "Program RAFA9shRkA8Q9h2bSzCHGtaXNTE39yHV8DtxdguSsYM consumed 419 of 360562 compute units",
+      "Program RAFA9shRkA8Q9h2bSzCHGtaXNTE39yHV8DtxdguSsYM success",
+      "Program RAFA9shRkA8Q9h2bSzCHGtaXNTE39yHV8DtxdguSsYM consumed 10468 of 369417 compute units",
+      "Program RAFA9shRkA8Q9h2bSzCHGtaXNTE39yHV8DtxdguSsYM success",
+      "Program SQDS4ep65T869zMMBKyuUq6aD6EgTu8psMjkvj52pCf consumed 32925 of 390567 compute units",
+      "Program SQDS4ep65T869zMMBKyuUq6aD6EgTu8psMjkvj52pCf success"
+    ],
+    "postBalances": [
+      499902874640,
+      1000000000,
+      3382560,
+      3486960,
+      1000000000,
+      1141440,
+      1141440,
+      0,
+      2686560,
+      2498640
+    ],
+    "postTokenBalances": [],
+    "preBalances": [
+      499902884640,
+      1000000000,
+      3382560,
+      3486960,
+      1000000000,
+      1141440,
+      1141440,
+      0,
+      2686560,
+      2498640
+    ],
+    "preTokenBalances": [],
+    "rewards": [],
+    "status": {
+      "Ok": null
+    }
+  },
+  "slot": 186,
+  "transaction": {
+    "message": {
+      "accountKeys": [
+        {
+          "pubkey": "CvEo7D7L8nHtzhTFJpJb2Zc12CWjZU8vCrKaH4iBVbGo",
+          "signer": true,
+          "source": "transaction",
+          "writable": true
+        },
+        {
+          "pubkey": "7YDr5LN13MDBsQ15khxRGKtXWuzZshddGRTx4Ufw5Lsm",
+          "signer": true,
+          "source": "transaction",
+          "writable": true
+        },
+        {
+          "pubkey": "7YMzmGEGsagN9V9X1g8MffKTRXGnuyDxvmui5ZZF6T6X",
+          "signer": false,
+          "source": "transaction",
+          "writable": true
+        },
+        {
+          "pubkey": "AreDz3k5FfTvLpjN3dV2kjyGqTiWc8EJKf6bjVmpsrqU",
+          "signer": false,
+          "source": "transaction",
+          "writable": true
+        },
+        {
+          "pubkey": "Fg5W5xs4LxtiDvTJiQU8eVNi3BpZXvqeP5PM7bzRJACE",
+          "signer": false,
+          "source": "transaction",
+          "writable": true
+        },
+        {
+          "pubkey": "RAFA9shRkA8Q9h2bSzCHGtaXNTE39yHV8DtxdguSsYM",
+          "signer": false,
+          "source": "transaction",
+          "writable": false
+        },
+        {
+          "pubkey": "SQDS4ep65T869zMMBKyuUq6aD6EgTu8psMjkvj52pCf",
+          "signer": false,
+          "source": "transaction",
+          "writable": false
+        },
+        {
+          "pubkey": "3f6dc3nyP4ZooeA8GZcwSp1XnCHenMUR6XJjieozXaBC",
+          "signer": false,
+          "source": "transaction",
+          "writable": false
+        },
+        {
+          "pubkey": "9MxGVeMtcBu44VuT3gJAAnd2sJdn7ocdVY5BAHdAhKDQ",
+          "signer": false,
+          "source": "transaction",
+          "writable": false
+        },
+        {
+          "pubkey": "J1d7M9UcvSMu3Ac2x5rgbtUb8TLvqcvL5NvqWwfgJ23U",
+          "signer": false,
+          "source": "transaction",
+          "writable": false
+        }
+      ],
+      "instructions": [
+        {
+          "accounts": [
+            "J1d7M9UcvSMu3Ac2x5rgbtUb8TLvqcvL5NvqWwfgJ23U",
+            "7YDr5LN13MDBsQ15khxRGKtXWuzZshddGRTx4Ufw5Lsm",
+            "7YMzmGEGsagN9V9X1g8MffKTRXGnuyDxvmui5ZZF6T6X"
+          ],
+          "data": "2qRHAEUKPa4CF",
+          "programId": "SQDS4ep65T869zMMBKyuUq6aD6EgTu8psMjkvj52pCf",
+          "stackHeight": 1
+        },
+        {
+          "accounts": [
+            "J1d7M9UcvSMu3Ac2x5rgbtUb8TLvqcvL5NvqWwfgJ23U",
+            "7YMzmGEGsagN9V9X1g8MffKTRXGnuyDxvmui5ZZF6T6X",
+            "9MxGVeMtcBu44VuT3gJAAnd2sJdn7ocdVY5BAHdAhKDQ",
+            "7YDr5LN13MDBsQ15khxRGKtXWuzZshddGRTx4Ufw5Lsm",
+            "Fg5W5xs4LxtiDvTJiQU8eVNi3BpZXvqeP5PM7bzRJACE",
+            "AreDz3k5FfTvLpjN3dV2kjyGqTiWc8EJKf6bjVmpsrqU",
+            "3f6dc3nyP4ZooeA8GZcwSp1XnCHenMUR6XJjieozXaBC",
+            "RAFA9shRkA8Q9h2bSzCHGtaXNTE39yHV8DtxdguSsYM"
+          ],
+          "data": "ZTNTtVtnvbC",
+          "programId": "SQDS4ep65T869zMMBKyuUq6aD6EgTu8psMjkvj52pCf",
+          "stackHeight": 1
+        }
+      ],
+      "recentBlockhash": "AqFhpW54svxgTtAThhZgoXpCKJkjApLzCVa8m6MtgG2M"
+    },
+    "signatures": [
+      "5WwPjYbjGhuSxBdFRs1drRtFWFDJ3TgMB87YJPdqetY1WoLPJQ8CNcmyjrQBW8Dx7dkDKhmU35yUWvSJNRr4MeZY",
+      "5syi2gnbCL8E4xCrxCdNdYbykRGqrkJxsWR92qBUMBU8BVoMqjzyeazMNZqVfvvVvD7EVHCYBgkgTBK4JeQuPPYZ"
+    ]
+  },
+  "transactionIndex": 1,
+  "version": "legacy"
+}

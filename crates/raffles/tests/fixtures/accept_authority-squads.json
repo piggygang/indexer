@@ -1,0 +1,183 @@
+{
+  "blockTime": 1797227233,
+  "meta": {
+    "computeUnitsConsumed": 39368,
+    "costUnits": 42848,
+    "err": null,
+    "fee": 10000,
+    "innerInstructions": [
+      {
+        "index": 1,
+        "instructions": [
+          {
+            "accounts": [
+              "Fg5W5xs4LxtiDvTJiQU8eVNi3BpZXvqeP5PM7bzRJACE",
+              "AreDz3k5FfTvLpjN3dV2kjyGqTiWc8EJKf6bjVmpsrqU",
+              "3f6dc3nyP4ZooeA8GZcwSp1XnCHenMUR6XJjieozXaBC",
+              "RAFA9shRkA8Q9h2bSzCHGtaXNTE39yHV8DtxdguSsYM"
+            ],
+            "data": "JxKhbCbXZc3",
+            "programId": "RAFA9shRkA8Q9h2bSzCHGtaXNTE39yHV8DtxdguSsYM",
+            "stackHeight": 2
+          },
+          {
+            "accounts": [
+              "3f6dc3nyP4ZooeA8GZcwSp1XnCHenMUR6XJjieozXaBC"
+            ],
+            "data": "3VGsCXGULqTBKi1nPq7Zsh612nMqiaxZZi3MV6TPPT6jtsd8e2gPiG28pZv8RyL7zTTuzmEBCzFRQYqXpEJ8BAkRDEv6qeQ6KqB2gj3v4rRmcA",
+            "programId": "RAFA9shRkA8Q9h2bSzCHGtaXNTE39yHV8DtxdguSsYM",
+            "stackHeight": 3
+          }
+        ]
+      }
+    ],
+    "logMessages": [
+      "Program SQDS4ep65T869zMMBKyuUq6aD6EgTu8psMjkvj52pCf invoke [1]",
+      "Program log: Instruction: ProposalApprove",
+      "Program SQDS4ep65T869zMMBKyuUq6aD6EgTu8psMjkvj52pCf consumed 9433 of 400000 compute units",
+      "Program SQDS4ep65T869zMMBKyuUq6aD6EgTu8psMjkvj52pCf success",
+      "Program SQDS4ep65T869zMMBKyuUq6aD6EgTu8psMjkvj52pCf invoke [1]",
+      "Program log: Instruction: VaultTransactionExecute",
+      "Program RAFA9shRkA8Q9h2bSzCHGtaXNTE39yHV8DtxdguSsYM invoke [2]",
+      "Program log: Instruction: AcceptAuthority",
+      "Program RAFA9shRkA8Q9h2bSzCHGtaXNTE39yHV8DtxdguSsYM invoke [3]",
+      "Program RAFA9shRkA8Q9h2bSzCHGtaXNTE39yHV8DtxdguSsYM consumed 419 of 363549 compute units",
+      "Program RAFA9shRkA8Q9h2bSzCHGtaXNTE39yHV8DtxdguSsYM success",
+      "Program RAFA9shRkA8Q9h2bSzCHGtaXNTE39yHV8DtxdguSsYM consumed 7626 of 369565 compute units",
+      "Program RAFA9shRkA8Q9h2bSzCHGtaXNTE39yHV8DtxdguSsYM success",
+      "Program SQDS4ep65T869zMMBKyuUq6aD6EgTu8psMjkvj52pCf consumed 29935 of 390567 compute units",
+      "Program SQDS4ep65T869zMMBKyuUq6aD6EgTu8psMjkvj52pCf success"
+    ],
+    "postBalances": [
+      499908973760,
+      1000000000,
+      3486960,
+      3382560,
+      1000000000,
+      1141440,
+      1141440,
+      0,
+      2637840,
+      2498640
+    ],
+    "postTokenBalances": [],
+    "preBalances": [
+      499908983760,
+      1000000000,
+      3486960,
+      3382560,
+      1000000000,
+      1141440,
+      1141440,
+      0,
+      2637840,
+      2498640
+    ],
+    "preTokenBalances": [],
+    "rewards": [],
+    "status": {
+      "Ok": null
+    }
+  },
+  "slot": 183,
+  "transaction": {
+    "message": {
+      "accountKeys": [
+        {
+          "pubkey": "CvEo7D7L8nHtzhTFJpJb2Zc12CWjZU8vCrKaH4iBVbGo",
+          "signer": true,
+          "source": "transaction",
+          "writable": true
+        },
+        {
+          "pubkey": "7YDr5LN13MDBsQ15khxRGKtXWuzZshddGRTx4Ufw5Lsm",
+          "signer": true,
+          "source": "transaction",
+          "writable": true
+        },
+        {
+          "pubkey": "AreDz3k5FfTvLpjN3dV2kjyGqTiWc8EJKf6bjVmpsrqU",
+          "signer": false,
+          "source": "transaction",
+          "writable": true
+        },
+        {
+          "pubkey": "Crr1tGATc4rc8jqnniCjXW55u3tvQb4KxATC47ee7Vvr",
+          "signer": false,
+          "source": "transaction",
+          "writable": true
+        },
+        {
+          "pubkey": "Fg5W5xs4LxtiDvTJiQU8eVNi3BpZXvqeP5PM7bzRJACE",
+          "signer": false,
+          "source": "transaction",
+          "writable": true
+        },
+        {
+          "pubkey": "RAFA9shRkA8Q9h2bSzCHGtaXNTE39yHV8DtxdguSsYM",
+          "signer": false,
+          "source": "transaction",
+          "writable": false
+        },
+        {
+          "pubkey": "SQDS4ep65T869zMMBKyuUq6aD6EgTu8psMjkvj52pCf",
+          "signer": false,
+          "source": "transaction",
+          "writable": false
+        },
+        {
+          "pubkey": "3f6dc3nyP4ZooeA8GZcwSp1XnCHenMUR6XJjieozXaBC",
+          "signer": false,
+          "source": "transaction",
+          "writable": false
+        },
+        {
+          "pubkey": "8urhH5q7MN2C3pTCGhWrN7B8ABmXVaN1QWrcBe6CTdfN",
+          "signer": false,
+          "source": "transaction",
+          "writable": false
+        },
+        {
+          "pubkey": "J1d7M9UcvSMu3Ac2x5rgbtUb8TLvqcvL5NvqWwfgJ23U",
+          "signer": false,
+          "source": "transaction",
+          "writable": false
+        }
+      ],
+      "instructions": [
+        {
+          "accounts": [
+            "J1d7M9UcvSMu3Ac2x5rgbtUb8TLvqcvL5NvqWwfgJ23U",
+            "7YDr5LN13MDBsQ15khxRGKtXWuzZshddGRTx4Ufw5Lsm",
+            "Crr1tGATc4rc8jqnniCjXW55u3tvQb4KxATC47ee7Vvr"
+          ],
+          "data": "2qRHAEUKPa4CF",
+          "programId": "SQDS4ep65T869zMMBKyuUq6aD6EgTu8psMjkvj52pCf",
+          "stackHeight": 1
+        },
+        {
+          "accounts": [
+            "J1d7M9UcvSMu3Ac2x5rgbtUb8TLvqcvL5NvqWwfgJ23U",
+            "Crr1tGATc4rc8jqnniCjXW55u3tvQb4KxATC47ee7Vvr",
+            "8urhH5q7MN2C3pTCGhWrN7B8ABmXVaN1QWrcBe6CTdfN",
+            "7YDr5LN13MDBsQ15khxRGKtXWuzZshddGRTx4Ufw5Lsm",
+            "Fg5W5xs4LxtiDvTJiQU8eVNi3BpZXvqeP5PM7bzRJACE",
+            "AreDz3k5FfTvLpjN3dV2kjyGqTiWc8EJKf6bjVmpsrqU",
+            "3f6dc3nyP4ZooeA8GZcwSp1XnCHenMUR6XJjieozXaBC",
+            "RAFA9shRkA8Q9h2bSzCHGtaXNTE39yHV8DtxdguSsYM"
+          ],
+          "data": "ZTNTtVtnvbC",
+          "programId": "SQDS4ep65T869zMMBKyuUq6aD6EgTu8psMjkvj52pCf",
+          "stackHeight": 1
+        }
+      ],
+      "recentBlockhash": "D7EMj46W3n97iPzMCRSGHeoeEEqiNv4FiJJSM22AjCYE"
+    },
+    "signatures": [
+      "4wxsCiNmKNtadLmuTtVWS4ENFCgk9RdycotTd8hTbYhKLLr23dtBym9RiUjoLCMY3WToM28hzGpjg68BaeELcXZ9",
+      "zCixn2QTQxBW1iXgui2Eww3nnKuxVkeNCeKYeZGLcQy1Tk7AQpbo8S5ebK82yygp1xHPQPaFu4fCgs7gPMuniVi"
+    ]
+  },
+  "transactionIndex": 1,
+  "version": "legacy"
+}
