@@ -217,6 +217,11 @@ fn explain(error: solana_rpc_client_api::client_error::Error) -> anyhow::Error {
 
 const MANIFEST: &str = "manifest.json";
 
+/// The manifest's `about`, which is also how a rerun knows a manifest for
+/// its own: change it, and the recorder refuses its earlier runs'
+/// directories until their files are removed by hand.
+const ABOUT: &str = "Transactions of the PiggyGang Raffles program, recorded on a local validator by crates/raffles/recorder (PIG-119). Each file is the node's getTransaction answer, verbatim. Don't edit them: rerun the recorder.";
+
 /// The recordings, and the manifest that lists them.
 pub struct Recorder {
     /// Where they go, once the run has them all.
@@ -349,16 +354,20 @@ impl Recorder {
     }
 
     /// Writes `manifest.json`, what was recorded and with what, and puts this
-    /// run's files in `out` in place of the earlier run's. The manifest goes
-    /// first and comes back last.
+    /// run's files in `out` in place of the earlier run's. They are copied in
+    /// under names that nothing here reads, the earlier run's are set aside,
+    /// and only then are this run's moved into place, the manifest last. An
+    /// error on the way undoes what was done, so a run that fails here
+    /// leaves `out` as it was too.
     pub fn finish(self, program_commit: &str, validator: &str) -> Result<()> {
-        let files = self
+        let mut files = self
             .entries
             .iter()
             .map(|entry| entry["file"].as_str().context("an entry without its file"))
             .collect::<Result<Vec<_>>>()?;
+        files.push(MANIFEST);
         let manifest = json!({
-            "about": "Transactions of the PiggyGang Raffles program, recorded on a local validator by crates/raffles/recorder (PIG-119). Each file is the node's getTransaction answer, verbatim. Don't edit them: rerun the recorder.",
+            "about": ABOUT,
             "program_id": raffles_client::ID.to_string(),
             "idl_version": raffles_client::VERSION,
             "program_commit": program_commit,
@@ -368,24 +377,81 @@ impl Recorder {
         let mut text = serde_json::to_string_pretty(&manifest)?;
         text.push('\n');
         fs::write(self.staging.path().join(MANIFEST), text)?;
-
         fs::create_dir_all(&self.out)
             .with_context(|| format!("creating {}", self.out.display()))?;
-        for path in &self.earlier {
-            fs::remove_file(path).with_context(|| format!("removing {}", path.display()))?;
+
+        // Each copied in, and where it goes; each set aside, and where it
+        // was; and how many of the first are in place.
+        let mut incoming = Vec::new();
+        let mut aside = Vec::new();
+        let mut placed = 0;
+        let published = (|| -> Result<()> {
+            for file in &files {
+                let path = self.out.join(format!("{file}.incoming"));
+                fs::copy(self.staging.path().join(file), &path)
+                    .with_context(|| format!("copying {file} to {}", self.out.display()))?;
+                incoming.push((path, self.out.join(file)));
+            }
+            for path in &self.earlier {
+                let to = path.with_extension("json.earlier");
+                fs::rename(path, &to)
+                    .with_context(|| format!("setting {} aside", path.display()))?;
+                aside.push((to, path));
+            }
+            for (from, to) in &incoming {
+                fs::rename(from, to)
+                    .with_context(|| format!("moving {} into place", to.display()))?;
+                placed += 1;
+            }
+            Ok(())
+        })();
+
+        if let Err(error) = published {
+            // Backwards: this run's out of the way, the earlier run's back.
+            let mut failed = Vec::new();
+            let mut undo = |done: io::Result<()>, path: &Path| {
+                if let Err(e) = done {
+                    failed.push(format!("{}: {e}", path.display()));
+                }
+            };
+            for (_, path) in &incoming[..placed] {
+                undo(fs::remove_file(path), path);
+            }
+            for (from, to) in aside.iter().rev() {
+                undo(fs::rename(from, to), to);
+            }
+            for (path, _) in &incoming[placed..] {
+                undo(fs::remove_file(path), path);
+            }
+            if failed.is_empty() {
+                return Err(error);
+            }
+            return Err(error.context(format!(
+                "and {} is not as it was: {}",
+                self.out.display(),
+                failed.join("; ")
+            )));
         }
-        for file in files.into_iter().chain([MANIFEST]) {
-            fs::copy(self.staging.path().join(file), self.out.join(file))
-                .with_context(|| format!("copying {file} to {}", self.out.display()))?;
+        for (path, _) in &aside {
+            fs::remove_file(path).with_context(|| {
+                format!(
+                    "the recordings are in place, but {} is left over",
+                    path.display()
+                )
+            })?;
         }
         Ok(())
     }
 }
 
 /// The files a manifest of this recorder's lists, or `None` if `text` is not
-/// one.
+/// one: a manifest whose `about` isn't the recorder's is someone else's,
+/// whatever it lists.
 fn listed_files(text: &str) -> Option<BTreeSet<String>> {
     let manifest: Value = serde_json::from_str(text).ok()?;
+    if manifest["about"] != ABOUT {
+        return None;
+    }
     manifest["transactions"]
         .as_array()?
         .iter()
@@ -400,7 +466,27 @@ mod tests {
     /// A manifest of the recorder's that lists `files`.
     fn manifest(files: &[&str]) -> String {
         let transactions: Vec<_> = files.iter().map(|file| json!({ "file": file })).collect();
-        json!({ "transactions": transactions }).to_string()
+        json!({ "about": ABOUT, "transactions": transactions }).to_string()
+    }
+
+    /// An earlier run's directory: `a.json` and `b.json`, and their manifest.
+    fn earlier_run() -> WorkDir {
+        let out = WorkDir::new().unwrap();
+        fs::write(out.path().join(MANIFEST), manifest(&["a.json", "b.json"])).unwrap();
+        fs::write(out.path().join("a.json"), "old").unwrap();
+        fs::write(out.path().join("b.json"), "old").unwrap();
+        out
+    }
+
+    /// Every file in `dir`, with what it holds.
+    fn contents(dir: &Path) -> Vec<(String, String)> {
+        names(dir)
+            .into_iter()
+            .map(|name| {
+                let text = fs::read_to_string(dir.join(&name)).unwrap_or_default();
+                (name, text)
+            })
+            .collect()
     }
 
     fn names(dir: &Path) -> Vec<String> {
@@ -444,8 +530,19 @@ mod tests {
         let error = refusal(dir.path());
         assert!(error.contains("(notes.json)"), "{error}");
 
+        // A manifest that isn't the recorder's, even one that lists its
+        // files the way the recorder's does.
         let other = WorkDir::new().unwrap();
         fs::write(other.path().join(MANIFEST), r#"{"name": "another tool's"}"#).unwrap();
+        let error = refusal(other.path());
+        assert!(
+            error.contains("is not a manifest this recorder wrote"),
+            "{error}"
+        );
+        let lookalike =
+            json!({ "about": "another tool's", "transactions": [{ "file": "a.json" }] });
+        fs::write(other.path().join(MANIFEST), lookalike.to_string()).unwrap();
+        fs::write(other.path().join("a.json"), "{}").unwrap();
         let error = refusal(other.path());
         assert!(
             error.contains("is not a manifest this recorder wrote"),
@@ -488,6 +585,39 @@ mod tests {
         assert!(!staging.exists());
         // The next run takes what this one wrote.
         assert_eq!(Recorder::new(out.path()).unwrap().earlier.len(), 2);
+    }
+
+    #[test]
+    fn a_copy_that_fails_leaves_the_earlier_run_as_it_was() {
+        let out = earlier_run();
+        let before = contents(out.path());
+        let mut recorder = Recorder::new(out.path()).unwrap();
+        fs::write(recorder.staging.path().join("a.json"), "new").unwrap();
+        // Listed, and never written.
+        recorder.entries.push(json!({ "file": "a.json" }));
+        recorder.entries.push(json!({ "file": "lost.json" }));
+        let error = format!("{:#}", recorder.finish("commit", "validator").unwrap_err());
+        assert!(error.contains("copying lost.json"), "{error}");
+        assert_eq!(contents(out.path()), before);
+    }
+
+    #[test]
+    fn a_move_that_fails_puts_the_earlier_run_back() {
+        let out = earlier_run();
+        let before = contents(out.path());
+        let mut recorder = Recorder::new(out.path()).unwrap();
+        for file in ["a.json", "z.json"] {
+            fs::write(recorder.staging.path().join(file), "new").unwrap();
+            recorder.entries.push(json!({ "file": file }));
+        }
+        // A directory where `z.json` would go, made after the check: `a.json`
+        // is in place by the time `z.json` can't be.
+        fs::create_dir(out.path().join("z.json")).unwrap();
+        let error = format!("{:#}", recorder.finish("commit", "validator").unwrap_err());
+        assert!(error.contains("moving"), "{error}");
+        assert!(!error.contains("is not as it was"), "{error}");
+        fs::remove_dir(out.path().join("z.json")).unwrap();
+        assert_eq!(contents(out.path()), before);
     }
 
     #[test]
