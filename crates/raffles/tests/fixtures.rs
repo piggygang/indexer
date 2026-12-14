@@ -75,11 +75,20 @@ impl Fixtures {
             .iter()
             .map(|entry| {
                 let text = |key: &str| entry[key].as_str().expect(key).to_owned();
+                let payload = read_json(&text("file"));
+                // The manifest and the recording are one run's: the
+                // signature it lists is the transaction's own.
+                assert_eq!(
+                    payload["transaction"]["signatures"][0].as_str(),
+                    Some(text("signature").as_str()),
+                    "{} is not the transaction the manifest lists",
+                    text("file")
+                );
                 Recording {
                     name: text("name"),
                     encoding: text("encoding"),
                     signature: text("signature"),
-                    payload: read_json(&text("file")),
+                    payload,
                 }
             })
             .collect();
