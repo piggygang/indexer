@@ -882,7 +882,10 @@ pub struct Invocation {
 /// ran" for a program's events.
 ///
 /// Empty for a failed transaction: it keeps its inner instructions, and
-/// nothing in them happened.
+/// nothing in them happened. Empty too for one whose meta doesn't say it
+/// succeeded, with an `err` that is there and null: a node without the meta
+/// answers `meta: null`, and a message alone is no evidence that anything
+/// ran.
 ///
 /// This is the **third** permitted match on [`RawPayload`], here for the
 /// reason the other two are.
@@ -907,7 +910,7 @@ pub fn invocations_json(payload: &Value) -> Vec<Invocation> {
     let Some(meta) = pick(payload, &["/transaction/meta", "/meta"]) else {
         return Vec::new();
     };
-    if !meta.get("err").is_none_or(Value::is_null) {
+    if meta.get("err") != Some(&Value::Null) {
         return Vec::new();
     }
     let Some(message) = pick(
@@ -2363,6 +2366,20 @@ mod tests {
 
         p["transaction"]["meta"]["err"] = json!({"InstructionError": [0, {"Custom": 6000}]});
         assert!(invocations_json(&p).is_empty());
+
+        // Nor one whose meta doesn't say: a node without it answers
+        // `meta: null`, and a meta without `err` states nothing either.
+        p["transaction"]["meta"]["err"] = Value::Null;
+        assert_eq!(invocations_json(&p).len(), 2);
+        let mut no_err = p.clone();
+        no_err["transaction"]["meta"]
+            .as_object_mut()
+            .unwrap()
+            .remove("err");
+        assert!(invocations_json(&no_err).is_empty());
+        let mut no_meta = p.clone();
+        no_meta["transaction"]["meta"] = Value::Null;
+        assert!(invocations_json(&no_meta).is_empty());
     }
 
     /// The `json` encoding and a raw webhook point into the account keys:

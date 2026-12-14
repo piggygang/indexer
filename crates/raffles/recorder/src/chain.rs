@@ -2,7 +2,8 @@
 //! node's own `getTransaction` answers in, written down verbatim.
 
 use std::{
-    fs,
+    collections::BTreeSet,
+    fs, io,
     path::{Path, PathBuf},
     thread,
     time::{Duration, Instant},
@@ -25,7 +26,7 @@ use solana_signature::Signature;
 use solana_signer::Signer;
 use solana_transaction::{versioned::VersionedTransaction, Transaction};
 
-use crate::validator::URL;
+use crate::validator::{WorkDir, URL};
 
 pub const SOL: u64 = 1_000_000_000;
 
@@ -168,12 +169,20 @@ impl Chain {
         Ok(())
     }
 
-    /// Waits until the confirmed slot is past `slot`.
+    /// Waits until the confirmed slot is past `slot`, for a minute at most.
     pub fn wait_for_slot(&self, slot: u64) -> Result<()> {
-        while self.rpc.get_slot()? <= slot {
+        let started = Instant::now();
+        loop {
+            let confirmed = self.rpc.get_slot()?;
+            if confirmed > slot {
+                return Ok(());
+            }
+            ensure!(
+                started.elapsed() < Duration::from_secs(60),
+                "the confirmed slot is still {confirmed} after a minute, waiting for one past {slot}"
+            );
             thread::sleep(Duration::from_millis(200));
         }
-        Ok(())
     }
 
     /// The newest entry of the SlotHashes sysvar: a recent slot and its hash.
@@ -206,25 +215,72 @@ fn explain(error: solana_rpc_client_api::client_error::Error) -> anyhow::Error {
     error.into()
 }
 
+const MANIFEST: &str = "manifest.json";
+
 /// The recordings, and the manifest that lists them.
 pub struct Recorder {
-    dir: PathBuf,
+    /// Where they go, once the run has them all.
+    out: PathBuf,
+    /// Where they are written until then.
+    staging: WorkDir,
+    /// An earlier run's files in `out`, which this run's replace: its
+    /// manifest first, then its recordings.
+    earlier: Vec<PathBuf>,
     entries: Vec<Value>,
 }
 
 impl Recorder {
-    /// Records into `dir`, which loses the recordings of an earlier run: a
-    /// rerun writes the whole set again.
-    pub fn new(dir: &Path) -> Result<Self> {
-        fs::create_dir_all(dir)?;
-        for entry in fs::read_dir(dir)? {
-            let path = entry?.path();
-            if path.extension().is_some_and(|ext| ext == "json") {
-                fs::remove_file(&path)?;
+    /// Records into `out`, which is new, empty, or an earlier run's: a
+    /// `manifest.json` of this recorder's that lists every other `*.json`
+    /// there. Any other directory with JSON in it is refused, so that an
+    /// `--out` at the wrong place loses nothing. Nothing in `out` changes
+    /// before [`Recorder::finish`], so a run that fails leaves it as it was.
+    pub fn new(out: &Path) -> Result<Self> {
+        let refused = "record into a new or empty directory, or one the recorder wrote";
+        let manifest = out.join(MANIFEST);
+        let listed = match fs::read_to_string(&manifest) {
+            Ok(text) => listed_files(&text).with_context(|| {
+                format!(
+                    "{} is not a manifest this recorder wrote: {refused}",
+                    manifest.display()
+                )
+            })?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => BTreeSet::new(),
+            Err(e) => return Err(e).context(format!("reading {}", manifest.display())),
+        };
+        let entries = match fs::read_dir(out) {
+            Ok(entries) => entries.collect::<io::Result<Vec<_>>>()?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => return Err(e).context(format!("reading {}", out.display())),
+        };
+        let mut earlier = Vec::new();
+        let mut strangers = Vec::new();
+        for entry in entries {
+            let path = entry.path();
+            if path.extension().is_none_or(|ext| ext != "json") {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name == MANIFEST {
+                earlier.insert(0, path);
+            } else if listed.contains(&name) {
+                earlier.push(path);
+            } else {
+                strangers.push(name);
             }
         }
+        if !strangers.is_empty() {
+            strangers.sort();
+            bail!(
+                "{} holds JSON the recorder didn't write ({}): {refused}",
+                out.display(),
+                strangers.join(", ")
+            );
+        }
         Ok(Recorder {
-            dir: dir.to_owned(),
+            out: out.to_owned(),
+            staging: WorkDir::new()?,
+            earlier,
             entries: Vec::new(),
         })
     }
@@ -280,7 +336,8 @@ impl Recorder {
         };
         let mut text = serde_json::to_string_pretty(&transaction)?;
         text.push('\n');
-        fs::write(self.dir.join(&file), text).with_context(|| format!("writing {file}"))?;
+        fs::write(self.staging.path().join(&file), text)
+            .with_context(|| format!("writing {file}"))?;
         println!("recorded {file}");
         self.entries.push(json!({
             "name": name,
@@ -291,8 +348,15 @@ impl Recorder {
         Ok(())
     }
 
-    /// Writes `manifest.json`: what was recorded, and with what.
+    /// Writes `manifest.json`, what was recorded and with what, and puts this
+    /// run's files in `out` in place of the earlier run's. The manifest goes
+    /// first and comes back last.
     pub fn finish(self, program_commit: &str, validator: &str) -> Result<()> {
+        let files = self
+            .entries
+            .iter()
+            .map(|entry| entry["file"].as_str().context("an entry without its file"))
+            .collect::<Result<Vec<_>>>()?;
         let manifest = json!({
             "about": "Transactions of the PiggyGang Raffles program, recorded on a local validator by crates/raffles/recorder (PIG-119). Each file is the node's getTransaction answer, verbatim. Don't edit them: rerun the recorder.",
             "program_id": raffles_client::ID.to_string(),
@@ -303,7 +367,138 @@ impl Recorder {
         });
         let mut text = serde_json::to_string_pretty(&manifest)?;
         text.push('\n');
-        fs::write(self.dir.join("manifest.json"), text)?;
+        fs::write(self.staging.path().join(MANIFEST), text)?;
+
+        fs::create_dir_all(&self.out)
+            .with_context(|| format!("creating {}", self.out.display()))?;
+        for path in &self.earlier {
+            fs::remove_file(path).with_context(|| format!("removing {}", path.display()))?;
+        }
+        for file in files.into_iter().chain([MANIFEST]) {
+            fs::copy(self.staging.path().join(file), self.out.join(file))
+                .with_context(|| format!("copying {file} to {}", self.out.display()))?;
+        }
         Ok(())
+    }
+}
+
+/// The files a manifest of this recorder's lists, or `None` if `text` is not
+/// one.
+fn listed_files(text: &str) -> Option<BTreeSet<String>> {
+    let manifest: Value = serde_json::from_str(text).ok()?;
+    manifest["transactions"]
+        .as_array()?
+        .iter()
+        .map(|entry| entry["file"].as_str().map(str::to_owned))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A manifest of the recorder's that lists `files`.
+    fn manifest(files: &[&str]) -> String {
+        let transactions: Vec<_> = files.iter().map(|file| json!({ "file": file })).collect();
+        json!({ "transactions": transactions }).to_string()
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<_> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn refusal(out: &Path) -> String {
+        match Recorder::new(out) {
+            Ok(_) => panic!("{} was taken", out.display()),
+            Err(error) => format!("{error:#}"),
+        }
+    }
+
+    #[test]
+    fn a_new_or_empty_directory_is_taken() {
+        let dir = WorkDir::new().unwrap();
+        assert!(Recorder::new(&dir.path().join("new"))
+            .unwrap()
+            .earlier
+            .is_empty());
+        fs::write(dir.path().join("notes.txt"), "").unwrap();
+        assert!(Recorder::new(dir.path()).unwrap().earlier.is_empty());
+    }
+
+    #[test]
+    fn json_the_recorder_did_not_write_is_refused() {
+        let dir = WorkDir::new().unwrap();
+        fs::write(dir.path().join("notes.json"), "{}").unwrap();
+        let error = refusal(dir.path());
+        assert!(
+            error.contains("holds JSON the recorder didn't write (notes.json)"),
+            "{error}"
+        );
+        // Beside a manifest of the recorder's that doesn't list it, too.
+        fs::write(dir.path().join(MANIFEST), manifest(&["a.json"])).unwrap();
+        let error = refusal(dir.path());
+        assert!(error.contains("(notes.json)"), "{error}");
+
+        let other = WorkDir::new().unwrap();
+        fs::write(other.path().join(MANIFEST), r#"{"name": "another tool's"}"#).unwrap();
+        let error = refusal(other.path());
+        assert!(
+            error.contains("is not a manifest this recorder wrote"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_finished_run_replaces_the_earlier_one_and_nothing_else() {
+        let out = WorkDir::new().unwrap();
+        let listed = manifest(&["kept.json", "dropped.json"]);
+        fs::write(out.path().join(MANIFEST), listed).unwrap();
+        fs::write(out.path().join("kept.json"), "old").unwrap();
+        fs::write(out.path().join("dropped.json"), "old").unwrap();
+        fs::write(out.path().join("notes.txt"), "mine").unwrap();
+        let before = names(out.path());
+
+        let mut recorder = Recorder::new(out.path()).unwrap();
+        // What `record_as` leaves behind.
+        fs::write(recorder.staging.path().join("kept.json"), "new").unwrap();
+        recorder.entries.push(json!({ "file": "kept.json" }));
+        assert_eq!(names(out.path()), before);
+        let staging = recorder.staging.path().to_owned();
+        recorder.finish("commit", "validator").unwrap();
+
+        assert_eq!(names(out.path()), ["kept.json", MANIFEST, "notes.txt"]);
+        assert_eq!(
+            fs::read_to_string(out.path().join("kept.json")).unwrap(),
+            "new"
+        );
+        assert_eq!(
+            fs::read_to_string(out.path().join("notes.txt")).unwrap(),
+            "mine"
+        );
+        let text = fs::read_to_string(out.path().join(MANIFEST)).unwrap();
+        assert_eq!(
+            listed_files(&text),
+            Some(BTreeSet::from(["kept.json".into()]))
+        );
+        assert!(!staging.exists());
+        // The next run takes what this one wrote.
+        assert_eq!(Recorder::new(out.path()).unwrap().earlier.len(), 2);
+    }
+
+    #[test]
+    fn the_committed_recordings_are_an_earlier_run() {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/fixtures");
+        let recorder = Recorder::new(&fixtures).unwrap();
+        assert_eq!(recorder.earlier[0], fixtures.join(MANIFEST));
+        let json = names(&fixtures)
+            .iter()
+            .filter(|name| name.ends_with(".json"))
+            .count();
+        assert_eq!(recorder.earlier.len(), json);
     }
 }

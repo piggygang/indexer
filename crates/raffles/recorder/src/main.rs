@@ -46,6 +46,15 @@ const PIGGY_GANG: u8 = 2;
 /// `CancelReason::PrizeDefect`.
 const PRIZE_DEFECT: u8 = 1;
 
+/// How long the two drawn raffles take entries, from their creation. Every
+/// claim on them lands inside it, the version-0 one last, once its lookup
+/// table serves: 23 s after the first create, when the committed recordings
+/// were made.
+const ENTRY_WINDOW_SECS: i64 = 90;
+
+/// The least time left before the version-0 claim is sent.
+const CLAIM_MARGIN_SECS: i64 = 5;
+
 const USAGE: &str =
     "usage: raffles-recorder --program-repo <raffles-program checkout, built> [--out <dir>]";
 
@@ -71,9 +80,10 @@ fn main() -> Result<()> {
     // The program's upgrade authority, and so its config's first authority.
     let admin = Keypair::new();
 
-    let work = env::temp_dir().join(format!("raffles-recorder-{}", std::process::id()));
-    let validator = Validator::start(&repo, &work, &admin.pubkey(), &orao.authorities)?;
+    // First, so that an output directory the recorder may not write into is
+    // refused before the validator starts.
     let mut recorder = Recorder::new(&out)?;
+    let validator = Validator::start(&repo, &admin.pubkey(), &orao.authorities)?;
     if let Err(error) = record(&mut recorder, &admin, &orao) {
         eprintln!("the validator's log ends:\n{}", validator.log_tail(40));
         return Err(error);
@@ -231,7 +241,7 @@ fn record(rec: &mut Recorder, admin: &Keypair, orao: &Orao) -> Result<()> {
     // creates and that is drawn, a token raffle nobody enters, and a Core
     // raffle that is cancelled.
     let now = chain.now()?;
-    let drawn_end = now + 45;
+    let drawn_end = now + ENTRY_WINDOW_SECS;
     let token_raffle = pda::raffle(&creator.pubkey(), 1).0;
     let ix = raffles::create_raffle(
         creator.pubkey(),
@@ -302,6 +312,14 @@ fn record(rec: &mut Recorder, admin: &Keypair, orao: &Orao) -> Result<()> {
     // A version-0 transaction that takes most of its accounts from a table.
     let claim = raffles::claim_entries(other_holder.pubkey(), core_raffle, &other_nft);
     let table = lookup_table(chain, &claim)?;
+    // The last claim on the drawn raffles: it has to land before they end.
+    let left = drawn_end - chain.now()?;
+    if left < CLAIM_MARGIN_SECS {
+        bail!(
+            "the drawn raffles end in {left} s, too soon for the version-0 claim: \
+             raise ENTRY_WINDOW_SECS ({ENTRY_WINDOW_SECS} s)"
+        );
+    }
     let sig = chain.send_v0(&[claim], &[&other_holder], &table)?;
     rec.record(chain, "claim_entries-v0", &sig)?;
     rec.record_as(chain, "claim_entries-v0", &sig, "json")?;

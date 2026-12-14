@@ -176,14 +176,16 @@ impl Idl {
             ));
         }
 
-        let types = list(&json, "types")?
-            .iter()
-            .map(|def| {
-                let name = text_at(def.get("name"), "type name")?;
-                let def = type_def(def).map_err(|e| IdlError(format!("type {name}: {}", e.0)))?;
-                Ok((name, def))
-            })
-            .collect::<Result<BTreeMap<_, _>, IdlError>>()?;
+        // A name defined twice is refused, rather than letting the order of
+        // the definitions pick the layout.
+        let mut types = BTreeMap::new();
+        for def in list(&json, "types")? {
+            let name = text_at(def.get("name"), "type name")?;
+            let parsed = type_def(def).map_err(|e| IdlError(format!("type {name}: {}", e.0)))?;
+            if types.insert(name.clone(), parsed).is_some() {
+                return error(format!("type {name} is defined twice"));
+            }
+        }
 
         let instructions = list(&json, "instructions")?
             .iter()
@@ -191,19 +193,12 @@ impl Idl {
                 let name = text_at(ix.get("name"), "instruction name")?;
                 let context = |e: IdlError| IdlError(format!("instruction {name}: {}", e.0));
                 let mut accounts = Vec::new();
-                for item in ix
-                    .get("accounts")
-                    .and_then(Json::as_array)
-                    .into_iter()
-                    .flatten()
-                {
+                for item in list(ix, "accounts").map_err(context)? {
                     flatten_account(item, "", &mut accounts).map_err(context)?;
                 }
-                let args = ix
-                    .get("args")
-                    .and_then(Json::as_array)
-                    .into_iter()
-                    .flatten()
+                let args = list(ix, "args")
+                    .map_err(context)?
+                    .iter()
                     .map(field)
                     .collect::<Result<_, _>>()
                     .map_err(context)?;
@@ -408,17 +403,21 @@ fn flatten_account(item: &Json, prefix: &str, out: &mut Vec<IdlAccount>) -> Resu
         return error("an account has no name");
     };
     let name = format!("{prefix}{name}");
-    if let Some(group) = item.get("accounts").and_then(Json::as_array) {
-        for nested in group {
+    if item.get("accounts").is_some() {
+        for nested in list(item, "accounts")? {
             flatten_account(nested, &format!("{name}."), out)?;
         }
         return Ok(());
     }
-    let flag = |key: &str| item.get(key).and_then(Json::as_bool).unwrap_or(false);
+    let flag = |key: &str| match item.get(key) {
+        None => Ok(false),
+        Some(Json::Bool(value)) => Ok(*value),
+        Some(_) => error(format!("account {name}: {key} is not true or false")),
+    };
     out.push(IdlAccount {
-        writable: flag("writable"),
-        signer: flag("signer"),
-        optional: flag("optional"),
+        writable: flag("writable")?,
+        signer: flag("signer")?,
+        optional: flag("optional")?,
         name,
     });
     Ok(())
@@ -437,8 +436,10 @@ fn field(json: &Json) -> Result<IdlField, IdlError> {
 }
 
 fn fields(json: Option<&Json>) -> Result<IdlFields, IdlError> {
-    let Some(items) = json.and_then(Json::as_array) else {
-        return Ok(IdlFields::Unit);
+    let items = match json {
+        None => return Ok(IdlFields::Unit),
+        Some(Json::Array(items)) => items,
+        Some(_) => return error("fields that are not a list"),
     };
     if items.is_empty() {
         return Ok(IdlFields::Unit);
@@ -646,6 +647,77 @@ mod tests {
 
         let no_layout = idl(r#""events": [{"name": "E", "discriminator": [1]}],"#);
         assert!(Idl::parse(&no_layout).unwrap_err().0.contains("layout"));
+    }
+
+    #[test]
+    fn a_type_defined_twice_is_refused() {
+        let twice = idl("").replace(
+            r#""types": []"#,
+            r#""types": [{"name": "E", "type": {"kind": "struct", "fields": [{"name": "a", "type": "u8"}]}},
+                         {"name": "E", "type": {"kind": "struct", "fields": [{"name": "a", "type": "u64"}]}}]"#,
+        );
+        assert!(Idl::parse(&twice)
+            .unwrap_err()
+            .0
+            .contains("type E is defined twice"));
+    }
+
+    #[test]
+    fn what_should_be_a_list_or_a_flag_and_is_not_is_refused() {
+        // Each would otherwise read as nothing: a unit struct, no accounts,
+        // no arguments, or a flag that is false.
+        let malformed = [
+            (
+                r#""types": [{"name": "E", "type": {"kind": "struct", "fields": {"x": "u8"}}}]"#,
+                "type E: fields that are not a list",
+            ),
+            (
+                r#""types": [{"name": "E", "type": {"kind": "enum", "variants": [{"name": "V", "fields": "u8"}]}}]"#,
+                "type E: fields that are not a list",
+            ),
+            (
+                r#""instructions": [{"name": "a", "discriminator": [1], "accounts": {"name": "x"}, "args": []}]"#,
+                "instruction a: accounts is not a list",
+            ),
+            (
+                r#""instructions": [{"name": "a", "discriminator": [1], "accounts": [], "args": {"name": "x"}}]"#,
+                "instruction a: args is not a list",
+            ),
+            (
+                r#""instructions": [{"name": "a", "discriminator": [1], "args": [], "accounts": [
+                    {"name": "group", "accounts": {"name": "inner"}}]}]"#,
+                "instruction a: accounts is not a list",
+            ),
+            (
+                r#""instructions": [{"name": "a", "discriminator": [1], "args": [], "accounts": [
+                    {"name": "x", "optional": "true"}]}]"#,
+                "instruction a: account x: optional is not true or false",
+            ),
+        ];
+        for (json, expected) in malformed {
+            let key = if json.contains(r#""types""#) {
+                r#""types": []"#
+            } else {
+                r#""instructions": []"#
+            };
+            let refused = Idl::parse(&idl("").replace(key, json)).unwrap_err().0;
+            assert_eq!(refused, expected, "{json}");
+        }
+        // Omitted and empty fields are a unit, as before.
+        for unit in [
+            r#"{"kind": "struct"}"#,
+            r#"{"kind": "struct", "fields": []}"#,
+        ] {
+            let json = idl("").replace(
+                r#""types": []"#,
+                &format!(r#""types": [{{"name": "U", "type": {unit}}}]"#),
+            );
+            let idl = Idl::parse(&json).unwrap();
+            assert!(matches!(
+                idl.types["U"],
+                IdlTypeDef::Struct(IdlFields::Unit)
+            ));
+        }
     }
 
     #[test]

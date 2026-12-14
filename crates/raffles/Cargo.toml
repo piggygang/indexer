@@ -24,3 +24,8 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 thiserror = { workspace = true }
+
+[dev-dependencies]
+# The fixture tests read both lockfiles, to hold the recordings to the commit
+# `raffles-client` resolves to.
+toml = { workspace = true }

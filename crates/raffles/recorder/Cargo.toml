@@ -17,6 +17,8 @@ resolver = "3"
 [dependencies]
 anyhow = "1"
 base64 = "0.22"
+# A name for the validator's directory that nobody can know beforehand.
+getrandom = "0.3"
 # The typed client, at the commit the indexer's IDL is pinned to: the root
 # Cargo.toml's `raffles-client`, with the `anchor` feature on.
 raffles-client = { git = "https://github.com/piggygang/raffles-program", rev = "809d4c7923efeff429fd0c7b1e21d8cd92babe5d" }

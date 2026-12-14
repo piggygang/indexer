@@ -328,9 +328,14 @@ impl Decoder {
         });
         let mut named = Vec::with_capacity(known.accounts.len());
         for account in &known.accounts {
+            // An optional account the caller left out is `None`: the
+            // program's own address in its place, or the end of the list.
+            // A required one can't be left out.
             let address = match addresses.next().transpose()? {
                 Some(address) if account.optional && address == self.program_id => None,
-                address => address,
+                Some(address) => Some(address),
+                None if account.optional => None,
+                None => return Err(format!("account {} is missing", account.name)),
             };
             named.push((account.name.as_str(), address));
         }
@@ -360,6 +365,7 @@ mod tests {
 
     use super::*;
     use crate::events::{AuthorityProposed, EntryAccountsClosed};
+    use crate::idl::IdlAccount;
     use crate::instructions::{CancelRaffle, SetAuthority};
     use crate::model::CancelReason;
 
@@ -753,8 +759,7 @@ mod tests {
         let as_program = [key(1), key(2), key(3), PROGRAM, event_authority(), PROGRAM];
         let decoded = Tx::default()
             .top(PROGRAM, &passed, data.clone())
-            .top(PROGRAM, &as_program, data.clone())
-            .top(PROGRAM, &passed[..3], data)
+            .top(PROGRAM, &as_program, data)
             .decode();
         assert!(decoded.skipped.is_empty());
         let requests: Vec<_> = decoded
@@ -762,7 +767,7 @@ mod tests {
             .iter()
             .map(|ix| ix.accounts.get("vrf_request"))
             .collect();
-        assert_eq!(requests, [Some(key(4)), None, None]);
+        assert_eq!(requests, [Some(key(4)), None]);
         assert_eq!(
             decoded.instructions[0].instruction,
             Instruction::CancelRaffle(CancelRaffle {
@@ -774,6 +779,56 @@ mod tests {
         assert_eq!(
             decoded.instructions[1].accounts.get("program"),
             Some(PROGRAM)
+        );
+    }
+
+    #[test]
+    fn a_required_account_left_out_makes_its_instruction_undecodable() {
+        // cancel_raffle cut short after `raffle`: the optional request may be
+        // missing at the end of the list, but the event authority after it
+        // may not.
+        let data = instruction_data("cancel_raffle", &[1]);
+        let decoded = Tx::default()
+            .top(PROGRAM, &[key(1), key(2), key(3)], data)
+            .decode();
+        assert!(decoded.instructions.is_empty());
+        assert_eq!(
+            decoded.skipped,
+            [Skipped {
+                position: Position {
+                    outer: 0,
+                    inner: None
+                },
+                reason: SkipReason::Undecodable {
+                    name: "cancel_raffle".into(),
+                    error: "account event_authority is missing".into(),
+                },
+            }]
+        );
+    }
+
+    #[test]
+    fn an_optional_account_may_be_missing_at_the_end_of_the_list() {
+        // Every instruction of the pinned IDL ends with the event authority
+        // and the program, so this one is made up.
+        let account = |name: &str, optional| IdlAccount {
+            name: name.into(),
+            writable: false,
+            signer: false,
+            optional,
+        };
+        let made_up: &'static IdlInstruction = Box::leak(Box::new(IdlInstruction {
+            name: "made_up".into(),
+            discriminator: vec![1],
+            accounts: vec![account("first", false), account("last", true)],
+            args: Vec::new(),
+        }));
+        let decoder = decoder();
+        let accounts = decoder.accounts(made_up, &[key(1).to_string()]).unwrap();
+        assert_eq!(accounts.named, [("first", Some(key(1))), ("last", None)]);
+        assert_eq!(
+            decoder.accounts(made_up, &[]).unwrap_err(),
+            "account first is missing"
         );
     }
 

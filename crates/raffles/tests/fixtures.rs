@@ -8,7 +8,7 @@
 
 use std::collections::BTreeSet;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use indexer_ingest::decode::invocations_json;
 use indexer_ingest::{RawPayload, TransactionUpdate};
@@ -160,6 +160,34 @@ macro_rules! cast {
     };
 }
 
+/// The commit the lockfile at `path` resolves `raffles-client` to: what
+/// follows the `#` of its git source, for a `rev` and a tag alike.
+fn locked_commit(path: &Path) -> String {
+    let text = fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    let lock: toml::Value = toml::from_str(&text).expect("a lockfile");
+    let sources: Vec<&str> = lock
+        .get("package")
+        .and_then(toml::Value::as_array)
+        .expect("locked packages")
+        .iter()
+        .filter(|package| {
+            package.get("name").and_then(toml::Value::as_str) == Some("raffles-client")
+        })
+        .filter_map(|package| package.get("source").and_then(toml::Value::as_str))
+        .collect();
+    let [source] = sources[..] else {
+        panic!(
+            "{} locks raffles-client {} times",
+            path.display(),
+            sources.len()
+        )
+    };
+    let (_, commit) = source
+        .rsplit_once('#')
+        .unwrap_or_else(|| panic!("{source} names no commit"));
+    commit.to_owned()
+}
+
 #[test]
 fn the_recordings_are_of_the_pinned_release() {
     let manifest = read_json("manifest.json");
@@ -167,6 +195,20 @@ fn the_recordings_are_of_the_pinned_release() {
     assert_eq!(manifest["idl_version"], fixtures.decoder.idl().version);
     assert_eq!(manifest["idl_version"], raffles_client::VERSION);
     assert!(!fixtures.recordings.is_empty());
+    // The program that ran them is the commit both lockfiles pin, so a pin
+    // that moves without a new recording fails here, even when the IDL's
+    // version didn't change (the recorder's README).
+    let recorded = manifest["program_commit"]
+        .as_str()
+        .expect("the manifest names the program's commit");
+    let crate_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    for lockfile in ["../../Cargo.lock", "recorder/Cargo.lock"] {
+        let locked = locked_commit(&crate_dir.join(lockfile));
+        assert_eq!(
+            locked, recorded,
+            "{lockfile} pins another commit than the recordings'"
+        );
+    }
     let files: BTreeSet<String> = fs::read_dir(dir())
         .unwrap()
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())

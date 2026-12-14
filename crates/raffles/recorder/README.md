@@ -77,8 +77,18 @@ cd ../../..
 cargo test -p indexer-raffles
 ```
 
-A run takes about two minutes, most of it waiting for the raffles' end times.
-It replaces every `*.json` in `tests/fixtures` (`--out <dir>` writes elsewhere).
+A run takes two to three minutes, most of it waiting for the raffles' end
+times. It replaces the recordings in `tests/fixtures`: the files that its
+`manifest.json` lists, and the manifest. Nothing else there is touched.
+`--out <dir>` records elsewhere, into a new or empty directory or one the
+recorder wrote. A directory with any other JSON is refused before the
+validator starts, and so is a `manifest.json` that isn't the recorder's.
+
+The recordings are written to a new directory under the system's temporary
+one, which only you can enter, and are put in place once the run has them all,
+so a run that fails leaves `tests/fixtures` as it was. The validator works in a
+directory of the same kind. Both go when the run ends.
+
 Every key in the recordings except the programs' is new on each run, so a rerun
 changes every file. The tests name no address and don't care. Don't edit a
 recording by hand: rerun the recorder.

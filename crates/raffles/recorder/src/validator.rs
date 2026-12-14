@@ -4,14 +4,14 @@
 //! fulfillment authorities become keys the recorder holds.
 
 use std::{
-    fs,
+    env, fs, io,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     thread,
     time::{Duration, Instant},
 };
 
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use serde_json::Value;
 use solana_keypair::Keypair;
@@ -97,18 +97,61 @@ pub fn read_account(path: &Path) -> Result<(Pubkey, Vec<u8>, Value)> {
     Ok((address, data, json))
 }
 
+/// A directory of the recorder's own under the system's temporary one, which
+/// goes when this does: the validator's (the network state with the
+/// recorder's keys, the ledger and the log), and the recordings' until the
+/// run has them all.
+pub struct WorkDir(PathBuf);
+
+impl WorkDir {
+    /// A directory that this creates, with a name nobody can know
+    /// beforehand, and that only its owner can enter. A path that already
+    /// exists is never taken: whoever made it, or a link in its place,
+    /// would decide where the files written into it go.
+    pub fn new() -> Result<Self> {
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        for _ in 0..8 {
+            let mut suffix = [0; 4];
+            getrandom::fill(&mut suffix).map_err(|e| anyhow!("no randomness: {e}"))?;
+            // Short: the validator's admin socket is in its ledger here, and
+            // a socket's path has to fit in 104 bytes on macOS.
+            let path = env::temp_dir().join(format!(
+                "raffles-recorder-{:08x}",
+                u32::from_le_bytes(suffix)
+            ));
+            match builder.create(&path) {
+                Ok(()) => return Ok(WorkDir(path)),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e).context(format!("creating {}", path.display())),
+            }
+        }
+        bail!("no new directory under {}", env::temp_dir().display())
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for WorkDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 pub struct Validator {
     child: Child,
-    work: PathBuf,
+    work: WorkDir,
 }
 
 impl Validator {
-    /// Starts the validator in `work` and waits until it answers.
+    /// Starts the validator in a new directory and waits until it answers.
     /// `upgrade_authority` can sign `init_config`; `orao_authorities` answer
     /// ORAO's requests.
     pub fn start(
         repo: &Repo,
-        work: &Path,
         upgrade_authority: &Pubkey,
         orao_authorities: &[Keypair],
     ) -> Result<Self> {
@@ -116,7 +159,7 @@ impl Validator {
         if rpc.get_version().is_ok() {
             bail!("a validator already answers on {URL}: stop it first");
         }
-        fs::create_dir_all(work)?;
+        let work = WorkDir::new()?;
 
         // ORAO's network state with the recorder's keys as its fulfillment
         // authorities, as many as it names: after the discriminator, ORAO's
@@ -132,7 +175,7 @@ impl Validator {
             data[at..at + 32].copy_from_slice(authority.pubkey().as_ref());
         }
         json["account"]["data"][0] = Value::String(BASE64.encode(&data));
-        let network_state = work.join("network_state.json");
+        let network_state = work.path().join("network_state.json");
         fs::write(&network_state, serde_json::to_vec(&json)?)?;
         let (treasury, ..) = read_account(&repo.fixture("orao/treasury.json"))?;
         let (squads_config, ..) = read_account(&repo.fixture("squads_program_config.json"))?;
@@ -141,7 +184,7 @@ impl Validator {
         let mut command = Command::new("solana-test-validator");
         command
             .args(["--reset", "--quiet", "--ledger"])
-            .arg(work.join("ledger"))
+            .arg(work.path().join("ledger"))
             .arg("--upgradeable-program")
             .arg(raffles_client::ID.to_string())
             .arg(path(repo.program()))
@@ -168,12 +211,9 @@ impl Validator {
             .arg(squads_config.to_string())
             .arg(path(repo.fixture("squads_program_config.json")))
             .stdout(Stdio::null())
-            .stderr(fs::File::create(work.join("validator.log"))?);
+            .stderr(fs::File::create(work.path().join("validator.log"))?);
         let child = command.spawn().context("starting solana-test-validator")?;
-        let mut validator = Validator {
-            child,
-            work: work.to_owned(),
-        };
+        let mut validator = Validator { child, work };
 
         let started = Instant::now();
         while rpc.get_version().is_err() {
@@ -190,16 +230,25 @@ impl Validator {
             thread::sleep(Duration::from_millis(500));
         }
         // A few slots in, so that SlotHashes has entries.
-        while rpc.get_slot()? < 8 {
+        let started = Instant::now();
+        loop {
+            let slot = rpc.get_slot()?;
+            if slot >= 8 {
+                return Ok(validator);
+            }
+            ensure!(
+                started.elapsed() < Duration::from_secs(60),
+                "the validator is still at slot {slot} after a minute:\n{}",
+                validator.log_tail(40)
+            );
             thread::sleep(Duration::from_millis(200));
         }
-        Ok(validator)
     }
 
     /// The last `lines` lines of the validator's log, which goes when the
     /// validator does.
     pub fn log_tail(&self, lines: usize) -> String {
-        let log = fs::read_to_string(self.work.join("validator.log")).unwrap_or_default();
+        let log = fs::read_to_string(self.work.path().join("validator.log")).unwrap_or_default();
         let all: Vec<&str> = log.lines().collect();
         all[all.len().saturating_sub(lines)..].join("\n")
     }
@@ -214,9 +263,29 @@ impl Validator {
 }
 
 impl Drop for Validator {
+    /// Stops the validator. Its directory goes after this, with `work`.
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
-        let _ = fs::remove_dir_all(&self.work);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_work_directory_is_new_and_its_owners_alone() {
+        let dir = WorkDir::new().unwrap();
+        let path = dir.path().to_owned();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700);
+        }
+        assert_ne!(WorkDir::new().unwrap().path(), path);
+        drop(dir);
+        assert!(!path.exists());
     }
 }
