@@ -359,6 +359,9 @@ impl Recorder {
     /// and only then are this run's moved into place, the manifest last. An
     /// error on the way undoes what was done, so a run that fails here
     /// leaves `out` as it was too.
+    ///
+    /// Nothing here replaces a file: a file that is already at one of these
+    /// names, or turns up at one during the run, is an error like any other.
     pub fn finish(self, program_commit: &str, validator: &str) -> Result<()> {
         let mut files = self
             .entries
@@ -388,18 +391,17 @@ impl Recorder {
         let published = (|| -> Result<()> {
             for file in &files {
                 let path = self.out.join(format!("{file}.incoming"));
-                fs::copy(self.staging.path().join(file), &path)
-                    .with_context(|| format!("copying {file} to {}", self.out.display()))?;
+                copy_new(&self.staging.path().join(file), &path)
+                    .with_context(|| format!("copying {file} to {}", path.display()))?;
                 incoming.push((path, self.out.join(file)));
             }
             for path in &self.earlier {
                 let to = path.with_extension("json.earlier");
-                fs::rename(path, &to)
-                    .with_context(|| format!("setting {} aside", path.display()))?;
+                move_new(path, &to).with_context(|| format!("setting {} aside", path.display()))?;
                 aside.push((to, path));
             }
             for (from, to) in &incoming {
-                fs::rename(from, to)
+                move_new(from, to)
                     .with_context(|| format!("moving {} into place", to.display()))?;
                 placed += 1;
             }
@@ -418,7 +420,7 @@ impl Recorder {
                 undo(fs::remove_file(path), path);
             }
             for (from, to) in aside.iter().rev() {
-                undo(fs::rename(from, to), to);
+                undo(move_new(from, to), to);
             }
             for (path, _) in &incoming[placed..] {
                 undo(fs::remove_file(path), path);
@@ -457,6 +459,32 @@ fn listed_files(text: &str) -> Option<BTreeSet<String>> {
         .iter()
         .map(|entry| entry["file"].as_str().map(str::to_owned))
         .collect()
+}
+
+/// Copies `from` to `to`, which must not exist yet.
+fn copy_new(from: &Path, to: &Path) -> io::Result<()> {
+    let mut source = fs::File::open(from)?;
+    let mut target = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(to)?;
+    if let Err(e) = io::copy(&mut source, &mut target) {
+        // Made here, so it goes.
+        let _ = fs::remove_file(to);
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Moves `from` to `to`, which must not exist yet: a second link, then the
+/// first goes. `fs::rename` would replace whatever is at `to`.
+fn move_new(from: &Path, to: &Path) -> io::Result<()> {
+    fs::hard_link(from, to)?;
+    if let Err(e) = fs::remove_file(from) {
+        let _ = fs::remove_file(to);
+        return Err(e);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -602,22 +630,36 @@ mod tests {
     }
 
     #[test]
-    fn a_move_that_fails_puts_the_earlier_run_back() {
+    fn a_file_that_turns_up_where_one_goes_is_kept_and_the_earlier_run_put_back() {
         let out = earlier_run();
-        let before = contents(out.path());
         let mut recorder = Recorder::new(out.path()).unwrap();
         for file in ["a.json", "z.json"] {
             fs::write(recorder.staging.path().join(file), "new").unwrap();
             recorder.entries.push(json!({ "file": file }));
         }
-        // A directory where `z.json` would go, made after the check: `a.json`
+        // Someone else's file where `z.json` goes, after the check: `a.json`
         // is in place by the time `z.json` can't be.
-        fs::create_dir(out.path().join("z.json")).unwrap();
+        fs::write(out.path().join("z.json"), "theirs").unwrap();
+        let before = contents(out.path());
         let error = format!("{:#}", recorder.finish("commit", "validator").unwrap_err());
         assert!(error.contains("moving"), "{error}");
         assert!(!error.contains("is not as it was"), "{error}");
-        fs::remove_dir(out.path().join("z.json")).unwrap();
         assert_eq!(contents(out.path()), before);
+    }
+
+    #[test]
+    fn files_at_the_names_it_works_under_are_not_its_own() {
+        for name in ["a.json.incoming", "a.json.earlier"] {
+            let out = earlier_run();
+            fs::write(out.path().join(name), "theirs").unwrap();
+            let before = contents(out.path());
+            let mut recorder = Recorder::new(out.path()).unwrap();
+            fs::write(recorder.staging.path().join("a.json"), "new").unwrap();
+            recorder.entries.push(json!({ "file": "a.json" }));
+            let error = format!("{:#}", recorder.finish("commit", "validator").unwrap_err());
+            assert!(!error.contains("is not as it was"), "{error}");
+            assert_eq!(contents(out.path()), before, "{name}");
+        }
     }
 
     #[test]

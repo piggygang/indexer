@@ -89,8 +89,10 @@ means removing the old recordings by hand once.
 The recordings are written to a new directory under the system's temporary
 one, which only you can enter, and are put in place once the run has them all.
 Until the new set is in, the old one is only set aside, and an error puts it
-back, so a run that fails leaves `tests/fixtures` as it was. The validator
-works in a directory of the same kind. Both go when the run ends.
+back, so a run that fails leaves `tests/fixtures` as it was. Putting them in
+place never replaces a file: one that turns up where a recording goes, while
+the recorder runs, is such an error. The validator works in a directory of the
+same kind as the recordings. Both go when the run ends.
 
 Every key in the recordings except the programs' is new on each run, so a rerun
 changes every file. The tests name no address and don't care. Don't edit a
