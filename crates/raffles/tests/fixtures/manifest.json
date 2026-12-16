@@ -1,0 +1,201 @@
+{
+  "about": "Transactions of the PiggyGang Raffles program, recorded on a local validator by crates/raffles/recorder (PIG-119). Each file is the node's getTransaction answer, verbatim. Don't edit them: rerun the recorder.",
+  "idl_version": "0.1.0",
+  "program_commit": "809d4c7923efeff429fd0c7b1e21d8cd92babe5d",
+  "program_id": "RAFA9shRkA8Q9h2bSzCHGtaXNTE39yHV8DtxdguSsYM",
+  "transactions": [
+    {
+      "encoding": "jsonParsed",
+      "file": "init_config.json",
+      "name": "init_config",
+      "signature": "5T8WW2TiKhG9H7J34dzVycdEorZT6t7MekMznELfx5Q12aS86GVd6ehfAxMg2oNricobcdYzGXGCj2bbZPz4q5xk"
+    },
+    {
+      "encoding": "jsonParsed",
+      "file": "update_config.json",
+      "name": "update_config",
+      "signature": "X98ZoYPmLTz8D7TSVmaoy35fbNE3NNrrf1cBhngUiLtFQR5Bgr1xddicdYji3SAuiMFXehahBpAjKDEnt4koV5v"
+    },
+    {
+      "encoding": "jsonParsed",
+      "file": "creator_add.json",
+      "name": "creator_add",
+      "signature": "5CzzduFh295R7tPpTwHnN7DRorbtsJXjaxL1U3qrp42e2zhn5mTzJAAQ7EJhbqUW5DuFJ29cJxChNyouXthKsC8z"
+    },
+    {
+      "encoding": "jsonParsed",
+      "file": "creator_remove.json",
+      "name": "creator_remove",
+      "signature": "3CXKR72QW8FhiaoE59PLhQDP37hJVfvGUYz9q75JDnv3PopNforjjVsMU8UGCzNRUQBurbu279eZBCDC9qBc6NXJ"
+    },
+    {
+      "encoding": "jsonParsed",
+      "file": "allowlist_add-mint.json",
+      "name": "allowlist_add-mint",
+      "signature": "3rg3WvV6QCxY7JePkiLAXpmPaaTq1eMA21x4S9nGSQo9YTsKXCtq1LRexDwRFdhUvvduW942BuD9jy1QQMNa55zy"
+    },
+    {
+      "encoding": "jsonParsed",
+      "file": "allowlist_add-core_collection.json",
+      "name": "allowlist_add-core_collection",
+      "signature": "3xSDMfvEN8iN9GpsMp5pdjbcgMUV11uhu4aYhQ16FuD8iJHEaFdj8YC45PfbYZLKuXLiMMK7kHnixDSB9SrSc6sU"
+    },
+    {
+      "encoding": "jsonParsed",
+      "file": "allowlist_remove.json",
+      "name": "allowlist_remove",
+      "signature": "q4avwREZsXg1dQLPA75nAEfyZepYKVqPWNKQzP1UqLaHL8hBrzgSRZUf3sEmaRMnJ9DJUjv9ahjZvyBNPx6LAmX"
+    },
+    {
+      "encoding": "jsonParsed",
+      "file": "create_raffle.json",
+      "name": "create_raffle",
+      "signature": "4d2PXij55offioe59xnZdzNcZg7Q9byCzfFaGch2gWoAddJrbK7oXDHCSf6tXM4j6FQWZ85b9di8nFG8zijeJaLU"
+    },
+    {
+      "encoding": "jsonParsed",
+      "file": "create_core_raffle-by_authority.json",
+      "name": "create_core_raffle-by_authority",
+      "signature": "39Bb5YyCag5aJJEriQdePdZBpV16U63zv9sMnhFzKFsmQhTXJkz4ovtVDvPE2Rnkc6ngJihwCgjAsn6HjatTV5ne"
+    },
+    {
+      "encoding": "jsonParsed",
+      "file": "create_core_raffle.json",
+      "name": "create_core_raffle",
+      "signature": "2WJEkRk4rygiCqxxVsHUgfWaXVs4FFuo64z6BmuuPnpfgDygjdUNPeBmjtii6V96kHABZCuJ5b5hskeer1xrabF2"
+    },
+    {
+      "encoding": "jsonParsed",
+      "file": "claim_entries-full_gang.json",
+      "name": "claim_entries-full_gang",
+      "signature": "4dZiyb5aU1vhAJoDWRDaVrfJGNB9N68pNdm2xwa7yozauEEhUbaGdzmH5i3f7e2LuGGWGxBh7ttsmqKfnMChMR3t"
+    },
+    {
+      "encoding": "json",
+      "file": "claim_entries-full_gang.index-form.json",
+      "name": "claim_entries-full_gang",
+      "signature": "4dZiyb5aU1vhAJoDWRDaVrfJGNB9N68pNdm2xwa7yozauEEhUbaGdzmH5i3f7e2LuGGWGxBh7ttsmqKfnMChMR3t"
+    },
+    {
+      "encoding": "jsonParsed",
+      "file": "claim_entries.json",
+      "name": "claim_entries",
+      "signature": "5nsn647ij1LRRNvhzm7wVVg5ChkarbMQVTBwg2f3tY1ccobH6NaZZKS6kJJCuuHBoRsNcd1d59XJDGYenKD5VJCB"
+    },
+    {
+      "encoding": "jsonParsed",
+      "file": "claim_entries-v0.json",
+      "name": "claim_entries-v0",
+      "signature": "2xv3oDj88E1kgx6iMabAewPCCqEX6XUjjPT8XzGf4sSDd9MoZm6NpTPmNdvyV2TkeD1wumSaFjo6dyCGDAPs7AWY"
+    },
+    {
+      "encoding": "json",
+      "file": "claim_entries-v0.index-form.json",
+      "name": "claim_entries-v0",
+      "signature": "2xv3oDj88E1kgx6iMabAewPCCqEX6XUjjPT8XzGf4sSDd9MoZm6NpTPmNdvyV2TkeD1wumSaFjo6dyCGDAPs7AWY"
+    },
+    {
+      "encoding": "jsonParsed",
+      "file": "cancel_raffle.json",
+      "name": "cancel_raffle",
+      "signature": "5e23LA5AhVXpujdR2jYZtP9HGzGePboJBkduwVUNWfmsTgmXmuGPEgdthmQdhVaPbd4JZtrAiGCykPNEutzF6tkK"
+    },
+    {
+      "encoding": "jsonParsed",
+      "file": "claim_entries-failed.json",
+      "name": "claim_entries-failed",
+      "signature": "33VL7xK3YT2ubAYyVAeT2hKsTrMj3na9AokUPUr3oTzHue53WWrUBJcStRLmJF8pnmrR3QVZQtaPb1VSTGz58gNB"
+    },
+    {
+      "encoding": "jsonParsed",
+      "file": "reclaim_core_prize.json",
+      "name": "reclaim_core_prize",
+      "signature": "5E5s3iZJbTE39dKMyzyf669dPQAAwYLAhesiHYqxMuSy1HXSjwjE2HiDERYwMQooQiJiUWCRP7DUFDFHnvDnbvFD"
+    },
+    {
+      "encoding": "jsonParsed",
+      "file": "close_core_raffle-cancelled.json",
+      "name": "close_core_raffle-cancelled",
+      "signature": "4prSVnj3ic5ZP1pxFrxd9a3jUx1Xb2MV7d8ctE7SUc4JZTopDE3FBAX9TUHqXFfVg9bUpD9PCtdZvFFyo3fHsC7G"
+    },
+    {
+      "encoding": "jsonParsed",
+      "file": "reclaim_prize.json",
+      "name": "reclaim_prize",
+      "signature": "2SWjGuQb7r6KjTTecNvDdJb3zVRJdb1xQcpd4BmPZJysUdP3tMd98kSLhwWLKbiwXXHGaG7QW6uaqeL3TcG5z84R"
+    },
+    {
+      "encoding": "jsonParsed",
+      "file": "close_raffle-unentered.json",
+      "name": "close_raffle-unentered",
+      "signature": "5UFkk2gB9HZHc5xUMLgW2cZaVcWzDExiQXDB18aEgdip94P8caM7UgGBn8KcLAAnz3fH9qPCg3hcHgLZoMFjB1n"
+    },
+    {
+      "encoding": "jsonParsed",
+      "file": "request_draw.json",
+      "name": "request_draw",
+      "signature": "2y7S2aoPM7RPXVbVTnveJZLQd8UxaTnuQjG4oPPwPqjjrCr9oTp2ozZqtu72WCCNFJj1j1MF68aYZamProVwXwSy"
+    },
+    {
+      "encoding": "jsonParsed",
+      "file": "fulfill_draw.json",
+      "name": "fulfill_draw",
+      "signature": "56ZykrDS61Lp6FzsvBk2fXVpyrRNLEMgAQW9wXVXnu7DpKmHjYxDudx27aDuhQmx8mTHAUmdCDG8Mq6LVRcmytLq"
+    },
+    {
+      "encoding": "jsonParsed",
+      "file": "claim_prize.json",
+      "name": "claim_prize",
+      "signature": "2cNFmiLD4B2KRvNhJdieWx6NDCJbeo6Su44xJLNhZoD9GhYfy2Jn7oKQbwH4LfRGAqRwVY6ihkArwPUM88vB351p"
+    },
+    {
+      "encoding": "jsonParsed",
+      "file": "close_entry_accounts.json",
+      "name": "close_entry_accounts",
+      "signature": "4L3WPFrD2SFLgjCFJqrVrCoTNg4GvWhf6VaZA8vdSe9jHXh5GkbruxVq5t5XRLvMHhPUgKecfQi9qVSx4vazEtz1"
+    },
+    {
+      "encoding": "jsonParsed",
+      "file": "close_raffle.json",
+      "name": "close_raffle",
+      "signature": "5DxLjPqav8BZxyoh2mRxKBrHhjjAXpp8KP1w3jMrn5478ELeTiDRysJ1XCBbwBNyoAngjTvnux79fhDvDJxgYVYh"
+    },
+    {
+      "encoding": "jsonParsed",
+      "file": "claim_core_prize.json",
+      "name": "claim_core_prize",
+      "signature": "4Hw8riCT8Uv7PmySneQ3swTffPTEXqun3yWW3fpFBE5wthRZLzsGnf3fVJMFzfsUGpgeefRy6hV9fkVLBirMqyVu"
+    },
+    {
+      "encoding": "jsonParsed",
+      "file": "close_core_raffle.json",
+      "name": "close_core_raffle",
+      "signature": "5FGLMSqAvVdovcQL9XSVcdLtMsZP3JkpKLcAPdGHTpmjbWzP5Znj9drKxQrYJtaMJbyGvWiSKdizgTtkABkfugvc"
+    },
+    {
+      "encoding": "jsonParsed",
+      "file": "set_authority.json",
+      "name": "set_authority",
+      "signature": "3EDXCKGngLwDezsstMieiFxi1SvHogYccPoZdKuDjMR8UZrUsCdDmUgyRAtULD5ANg8p9HykhwTshgkXRXX8LFBb"
+    },
+    {
+      "encoding": "jsonParsed",
+      "file": "accept_authority-squads.json",
+      "name": "accept_authority-squads",
+      "signature": "4wxsCiNmKNtadLmuTtVWS4ENFCgk9RdycotTd8hTbYhKLLr23dtBym9RiUjoLCMY3WToM28hzGpjg68BaeELcXZ9"
+    },
+    {
+      "encoding": "json",
+      "file": "accept_authority-squads.index-form.json",
+      "name": "accept_authority-squads",
+      "signature": "4wxsCiNmKNtadLmuTtVWS4ENFCgk9RdycotTd8hTbYhKLLr23dtBym9RiUjoLCMY3WToM28hzGpjg68BaeELcXZ9"
+    },
+    {
+      "encoding": "jsonParsed",
+      "file": "update_config-squads.json",
+      "name": "update_config-squads",
+      "signature": "5WwPjYbjGhuSxBdFRs1drRtFWFDJ3TgMB87YJPdqetY1WoLPJQ8CNcmyjrQBW8Dx7dkDKhmU35yUWvSJNRr4MeZY"
+    }
+  ],
+  "validator": "solana-test-validator 4.1.2 (src:182084b8; feat:c763ae0a, client:Agave)"
+}

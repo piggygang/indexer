@@ -35,3 +35,10 @@ asset-backup/
 # (The one file it adds under config/, programs.toml, does ship in the admin
 # image with the rest of that directory, where nothing opens it.)
 authority-check/
+# The PIG-119 fixture recorder: a Rust workspace of its own (the Solana client
+# and Anchor, on Rust 1.95) that runs on a workstation against a local
+# validator, with a target/ of gigabytes that the root `target/` above doesn't
+# cover. No image builds it. Nor reads the transactions it recorded: only
+# `cargo test` does, from the checkout.
+crates/raffles/recorder/
+crates/raffles/tests/fixtures/

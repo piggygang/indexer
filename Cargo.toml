@@ -15,6 +15,19 @@ indexer-data-model = { path = "crates/data-model" }
 # --all-targets` lints it as a member exactly as before. Dependents that need
 # the transport ask for it (`features = ["ws"]`).
 indexer-ingest = { path = "crates/ingest", default-features = false }
+indexer-raffles = { path = "crates/raffles" }
+
+# The PiggyGang Raffles program's interface, at one release (PIG-117): its IDL
+# of record, byte for byte, as `raffles_client::IDL`. Without features, so it is
+# the IDL alone and brings no dependency: `crates/raffles` reads the IDL itself
+# rather than taking the typed client, which is anchor-lang 1.2.2 and the
+# Solana 3 crates under it — 131 crates for what one IDL-driven decoder does.
+#
+# Pinned to a commit until the program tags v0.1.0 (PIG-155), then to that tag:
+# `tag = "v0.1.0"` in place of `rev`, as the program's docs/releases.md has its
+# consumers do. Cargo.lock records the commit either way, so a moved pin is a
+# reviewed change. PIG-442 moves the URL with the repository.
+raffles-client = { git = "https://github.com/piggygang/raffles-program", rev = "809d4c7923efeff429fd0c7b1e21d8cd92babe5d", default-features = false }
 
 # actix-cors is an inert version pin for ALG-625 (public API); nothing depends
 # on it yet.
@@ -47,6 +60,11 @@ base64 = "0.22"
 bs58 = "0.5"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
+# The one curve check a program-derived address needs: a PDA is a sha256 that
+# is NOT an ed25519 point, and telling which takes a point decompression. The
+# same crate and the same call (`CompressedEdwardsY::decompress`) Solana's own
+# `find_program_address` makes. No default features: no tables, no alloc.
+curve25519-dalek = { version = "5", default-features = false }
 dotenv = "0.15"
 env_logger = "0.11"
 # Already vendored by actix-web; declared because services/api parses the

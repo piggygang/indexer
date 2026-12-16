@@ -1,0 +1,176 @@
+{
+  "blockTime": 1797227196,
+  "meta": {
+    "computeUnitsConsumed": 18384,
+    "costUnits": 21511,
+    "err": {
+      "InstructionError": [
+        0,
+        {
+          "Custom": 6035
+        }
+      ]
+    },
+    "fee": 10000,
+    "innerInstructions": [
+      {
+        "index": 0,
+        "instructions": [
+          {
+            "parsed": {
+              "info": {
+                "lamports": 1809600,
+                "newAccount": "EeBTN1t3LqBsw39zEkELZbuNAfWgH8p4yxnAzDhknDt",
+                "owner": "RAFA9shRkA8Q9h2bSzCHGtaXNTE39yHV8DtxdguSsYM",
+                "source": "7TWM3cgZryCzR8Q5n7saXGpd7hVJ2Pds5AgkpNHpvUVK",
+                "space": 132
+              },
+              "type": "createAccount"
+            },
+            "program": "system",
+            "programId": "11111111111111111111111111111111",
+            "stackHeight": 2
+          }
+        ]
+      }
+    ],
+    "logMessages": [
+      "Program RAFA9shRkA8Q9h2bSzCHGtaXNTE39yHV8DtxdguSsYM invoke [1]",
+      "Program log: Instruction: ClaimEntries",
+      "Program 11111111111111111111111111111111 invoke [2]",
+      "Program 11111111111111111111111111111111 success",
+      "Program log: AnchorError thrown in programs/raffles/src/instructions/claim_entries.rs:106. Error Code: RaffleNotLive. Error Number: 6035. Error Message: the raffle isn't taking entries: it has ended, or it isn't active.",
+      "Program RAFA9shRkA8Q9h2bSzCHGtaXNTE39yHV8DtxdguSsYM consumed 18384 of 200000 compute units",
+      "Program RAFA9shRkA8Q9h2bSzCHGtaXNTE39yHV8DtxdguSsYM failed: custom program error: 0x1793"
+    ],
+    "postBalances": [
+      499917722800,
+      19989894080,
+      0,
+      6131760,
+      0,
+      1,
+      1141440,
+      0,
+      3246960,
+      3486960
+    ],
+    "postTokenBalances": [],
+    "preBalances": [
+      499917732800,
+      19989894080,
+      0,
+      6131760,
+      0,
+      1,
+      1141440,
+      0,
+      3246960,
+      3486960
+    ],
+    "preTokenBalances": [],
+    "rewards": [],
+    "status": {
+      "Err": {
+        "InstructionError": [
+          0,
+          {
+            "Custom": 6035
+          }
+        ]
+      }
+    }
+  },
+  "slot": 112,
+  "transaction": {
+    "message": {
+      "accountKeys": [
+        {
+          "pubkey": "CvEo7D7L8nHtzhTFJpJb2Zc12CWjZU8vCrKaH4iBVbGo",
+          "signer": true,
+          "source": "transaction",
+          "writable": true
+        },
+        {
+          "pubkey": "7TWM3cgZryCzR8Q5n7saXGpd7hVJ2Pds5AgkpNHpvUVK",
+          "signer": true,
+          "source": "transaction",
+          "writable": true
+        },
+        {
+          "pubkey": "EeBTN1t3LqBsw39zEkELZbuNAfWgH8p4yxnAzDhknDt",
+          "signer": false,
+          "source": "transaction",
+          "writable": true
+        },
+        {
+          "pubkey": "2mgcAibQF1uWHB8F2TtghSMBioA21oGp6xWdydCT1R6x",
+          "signer": false,
+          "source": "transaction",
+          "writable": true
+        },
+        {
+          "pubkey": "6tT7Cfvf2mVpLMDWfzyeqwuJMk5hSr33rGx698h4bbzQ",
+          "signer": false,
+          "source": "transaction",
+          "writable": true
+        },
+        {
+          "pubkey": "11111111111111111111111111111111",
+          "signer": false,
+          "source": "transaction",
+          "writable": false
+        },
+        {
+          "pubkey": "RAFA9shRkA8Q9h2bSzCHGtaXNTE39yHV8DtxdguSsYM",
+          "signer": false,
+          "source": "transaction",
+          "writable": false
+        },
+        {
+          "pubkey": "3f6dc3nyP4ZooeA8GZcwSp1XnCHenMUR6XJjieozXaBC",
+          "signer": false,
+          "source": "transaction",
+          "writable": false
+        },
+        {
+          "pubkey": "6CuganvaXdZPLxF8A8Cjg183t2tNYRrEsnWAbj6HDuS4",
+          "signer": false,
+          "source": "transaction",
+          "writable": false
+        },
+        {
+          "pubkey": "AreDz3k5FfTvLpjN3dV2kjyGqTiWc8EJKf6bjVmpsrqU",
+          "signer": false,
+          "source": "transaction",
+          "writable": false
+        }
+      ],
+      "instructions": [
+        {
+          "accounts": [
+            "7TWM3cgZryCzR8Q5n7saXGpd7hVJ2Pds5AgkpNHpvUVK",
+            "AreDz3k5FfTvLpjN3dV2kjyGqTiWc8EJKf6bjVmpsrqU",
+            "2mgcAibQF1uWHB8F2TtghSMBioA21oGp6xWdydCT1R6x",
+            "EeBTN1t3LqBsw39zEkELZbuNAfWgH8p4yxnAzDhknDt",
+            "11111111111111111111111111111111",
+            "3f6dc3nyP4ZooeA8GZcwSp1XnCHenMUR6XJjieozXaBC",
+            "RAFA9shRkA8Q9h2bSzCHGtaXNTE39yHV8DtxdguSsYM",
+            "6CuganvaXdZPLxF8A8Cjg183t2tNYRrEsnWAbj6HDuS4",
+            "6tT7Cfvf2mVpLMDWfzyeqwuJMk5hSr33rGx698h4bbzQ"
+          ],
+          "data": "BdFZMtzutnK4EGi3RK",
+          "programId": "RAFA9shRkA8Q9h2bSzCHGtaXNTE39yHV8DtxdguSsYM",
+          "stackHeight": 1
+        }
+      ],
+      "recentBlockhash": "43b1HnFogjNUqFasyLRax7FybcP2wdiAnWqHZyXzvgAn"
+    },
+    "signatures": [
+      "33VL7xK3YT2ubAYyVAeT2hKsTrMj3na9AokUPUr3oTzHue53WWrUBJcStRLmJF8pnmrR3QVZQtaPb1VSTGz58gNB",
+      "493kzj3bGkYQf7SBToeQBRaAXmaPvYT35y7mLtT33H6SVyoMEifxy3wmxjJk6ozbUGogvhhvoVUCV6LodXHsKc8T"
+    ]
+  },
+  "transactionIndex": 1,
+  "version": "legacy"
+}

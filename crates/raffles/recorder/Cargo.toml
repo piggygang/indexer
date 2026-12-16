@@ -1,0 +1,45 @@
+[package]
+name = "raffles-recorder"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.95"
+publish = false
+
+# Records the raffles program's transactions on a local validator into
+# `crates/raffles/tests/fixtures` (PIG-119). A workspace of its own, like
+# raffles-program's `scripts/fixtures`: it needs the whole Solana client and
+# Anchor 1.2.2 (Rust 1.95), which the indexer's workspace (Rust 1.90) must
+# never link. Nothing in the indexer depends on it, the Dockerfile never
+# copies it, and CI doesn't build it: the fixtures it writes are committed.
+[workspace]
+resolver = "3"
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+# A name for the validator's directory that nobody can know beforehand.
+getrandom = "0.3"
+# The typed client, at the commit the indexer's IDL is pinned to: the root
+# Cargo.toml's `raffles-client`, with the `anchor` feature on.
+raffles-client = { git = "https://github.com/piggygang/raffles-program", rev = "809d4c7923efeff429fd0c7b1e21d8cd92babe5d" }
+# The versions raffles-program's own tests build with.
+orao-solana-vrf = { version = "=0.8.1", default-features = false, features = ["cpi"] }
+mpl-core = "0.12.1"
+mpl-token-metadata = "=5.1.2-alpha.2"
+serde_json = "1"
+solana-address-lookup-table-interface = { version = "3", features = ["bincode"] }
+solana-commitment-config = "3"
+solana-instruction = "3"
+solana-keypair = "3"
+solana-message = "4"
+solana-program-pack = "3"
+solana-pubkey = "3"
+solana-rpc-client = "~4.2"
+solana-rpc-client-api = "~4.2"
+solana-sdk-ids = "3"
+solana-signature = "3"
+solana-signer = "3"
+solana-system-interface = { version = "3", features = ["bincode"] }
+solana-transaction = "4"
+spl-associated-token-account-interface = "2"
+spl-token-interface = "2"

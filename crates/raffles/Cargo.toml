@@ -1,0 +1,31 @@
+[package]
+name = "indexer-raffles"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# The PiggyGang Raffles program's transactions in, typed instructions and
+# events out (PIG-119): the one place in the workspace that knows the
+# program's byte layout, and it learns it from the program's IDL.
+#
+# `indexer-ingest` arrives without the `ws` feature, as it does for
+# `crates/activity`: this needs `decode::invocations`, which hands over a
+# transaction's instructions without anyone outside `decode` reading the
+# payload, and none of the WebSocket stack. Like `crates/das` and
+# `crates/activity` it holds NO SQL; the projection writer (PIG-78) keeps its
+# statements in `indexer-data-model`.
+[dependencies]
+indexer-ingest = { workspace = true }
+bs58 = { workspace = true }
+curve25519-dalek = { workspace = true }
+log = { workspace = true }
+raffles-client = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+# The fixture tests read both lockfiles, to hold the recordings to the commit
+# `raffles-client` resolves to.
+toml = { workspace = true }

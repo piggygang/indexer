@@ -1,0 +1,7 @@
+# The Agave 4.2 client crates build on Rust 1.95, which the indexer's 1.90
+# does not reach. This directory is its own workspace with its own toolchain;
+# nothing in the indexer workspace links it.
+[toolchain]
+channel = "1.95.0"
+components = ["rustfmt", "clippy"]
+profile = "minimal"
