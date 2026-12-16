@@ -56,6 +56,8 @@ impl Recording {
 }
 
 struct Fixtures {
+    /// The manifest, read once: the one the recordings were loaded by.
+    manifest: Value,
     program_id: Pubkey,
     decoder: Decoder,
     recordings: Vec<Recording>,
@@ -93,6 +95,7 @@ impl Fixtures {
             })
             .collect();
         Fixtures {
+            manifest,
             program_id,
             decoder: Decoder::new(program_id).expect("the pinned IDL"),
             recordings,
@@ -199,8 +202,10 @@ fn locked_commit(path: &Path) -> String {
 
 #[test]
 fn the_recordings_are_of_the_pinned_release() {
-    let manifest = read_json("manifest.json");
     let fixtures = Fixtures::load();
+    // The manifest the recordings were loaded by, so that what is checked
+    // here is the set the other tests read.
+    let manifest = &fixtures.manifest;
     assert_eq!(manifest["idl_version"], fixtures.decoder.idl().version);
     assert_eq!(manifest["idl_version"], raffles_client::VERSION);
     assert!(!fixtures.recordings.is_empty());

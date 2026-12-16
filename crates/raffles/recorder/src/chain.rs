@@ -222,6 +222,11 @@ const MANIFEST: &str = "manifest.json";
 /// directories until their files are removed by hand.
 const ABOUT: &str = "Transactions of the PiggyGang Raffles program, recorded on a local validator by crates/raffles/recorder (PIG-119). Each file is the node's getTransaction answer, verbatim. Don't edit them: rerun the recorder.";
 
+/// What [`Recorder::finish`] appends to a file's name while it puts the file
+/// in place, and to an earlier run's file it has set aside.
+const INCOMING: &str = ".incoming";
+const EARLIER: &str = ".earlier";
+
 /// The recordings, and the manifest that lists them.
 pub struct Recorder {
     /// Where they go, once the run has them all.
@@ -238,8 +243,10 @@ impl Recorder {
     /// Records into `out`, which is new, empty, or an earlier run's: a
     /// `manifest.json` of this recorder's that lists every other `*.json`
     /// there. Any other directory with JSON in it is refused, so that an
-    /// `--out` at the wrong place loses nothing. Nothing in `out` changes
-    /// before [`Recorder::finish`], so a run that fails leaves it as it was.
+    /// `--out` at the wrong place loses nothing, and so is one that holds
+    /// files a run left under the names [`Recorder::finish`] works with.
+    /// Nothing in `out` changes before [`Recorder::finish`], so a run that
+    /// fails leaves it as it was.
     pub fn new(out: &Path) -> Result<Self> {
         let refused = "record into a new or empty directory, or one the recorder wrote";
         let manifest = out.join(MANIFEST);
@@ -260,12 +267,20 @@ impl Recorder {
         };
         let mut earlier = Vec::new();
         let mut strangers = Vec::new();
+        let mut left = Vec::new();
         for entry in entries {
             let path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if [INCOMING, EARLIER]
+                .iter()
+                .any(|work| name.ends_with(&format!(".json{work}")))
+            {
+                left.push(name);
+                continue;
+            }
             if path.extension().is_none_or(|ext| ext != "json") {
                 continue;
             }
-            let name = entry.file_name().to_string_lossy().into_owned();
             if name == MANIFEST {
                 earlier.insert(0, path);
             } else if listed.contains(&name) {
@@ -273,6 +288,18 @@ impl Recorder {
             } else {
                 strangers.push(name);
             }
+        }
+        // Before the JSON, which a run stopped halfway leaves unlisted; and
+        // now, rather than when this run puts its recordings in place, which
+        // would fail on them after the whole run.
+        if !left.is_empty() {
+            left.sort();
+            bail!(
+                "{} holds files a run left while putting its recordings in place ({}): \
+                 see that the rest of it is as it should be, then remove them",
+                out.display(),
+                left.join(", ")
+            );
         }
         if !strangers.is_empty() {
             strangers.sort();
@@ -390,13 +417,13 @@ impl Recorder {
         let mut placed = 0;
         let published = (|| -> Result<()> {
             for file in &files {
-                let path = self.out.join(format!("{file}.incoming"));
+                let path = self.out.join(format!("{file}{INCOMING}"));
                 copy_new(&self.staging.path().join(file), &path)
                     .with_context(|| format!("copying {file} to {}", path.display()))?;
                 incoming.push((path, self.out.join(file)));
             }
             for path in &self.earlier {
-                let to = path.with_extension("json.earlier");
+                let to = path.with_extension(format!("json{EARLIER}"));
                 move_new(path, &to).with_context(|| format!("setting {} aside", path.display()))?;
                 aside.push((to, path));
             }
@@ -648,14 +675,40 @@ mod tests {
     }
 
     #[test]
-    fn files_at_the_names_it_works_under_are_not_its_own() {
+    fn what_a_run_left_while_putting_its_recordings_in_place_is_refused() {
+        for name in ["a.json.incoming", "manifest.json.earlier"] {
+            let out = earlier_run();
+            fs::write(out.path().join(name), "left").unwrap();
+            let before = contents(out.path());
+            let error = refusal(out.path());
+            assert!(
+                error.contains(&format!("putting its recordings in place ({name})")),
+                "{error}"
+            );
+            assert_eq!(contents(out.path()), before, "{name}");
+        }
+        // Where a run stopped halfway: the manifest set aside, its JSON
+        // unlisted.
+        let out = earlier_run();
+        fs::rename(
+            out.path().join(MANIFEST),
+            out.path().join("manifest.json.earlier"),
+        )
+        .unwrap();
+        let error = refusal(out.path());
+        assert!(error.contains("(manifest.json.earlier)"), "{error}");
+    }
+
+    #[test]
+    fn files_that_turn_up_at_the_names_it_works_under_are_not_its_own() {
         for name in ["a.json.incoming", "a.json.earlier"] {
             let out = earlier_run();
-            fs::write(out.path().join(name), "theirs").unwrap();
-            let before = contents(out.path());
             let mut recorder = Recorder::new(out.path()).unwrap();
             fs::write(recorder.staging.path().join("a.json"), "new").unwrap();
             recorder.entries.push(json!({ "file": "a.json" }));
+            // After the check.
+            fs::write(out.path().join(name), "theirs").unwrap();
+            let before = contents(out.path());
             let error = format!("{:#}", recorder.finish("commit", "validator").unwrap_err());
             assert!(!error.contains("is not as it was"), "{error}");
             assert_eq!(contents(out.path()), before, "{name}");

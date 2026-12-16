@@ -94,6 +94,13 @@ place never replaces a file: one that turns up where a recording goes, while
 the recorder runs, is such an error. The validator works in a directory of the
 same kind as the recordings. Both go when the run ends.
 
+While it puts them in place, a recording is `<name>.json.incoming` and an
+old one set aside is `<name>.json.earlier`. If a run leaves one behind (it
+couldn't remove it, and says so, or it was stopped halfway), the next run
+refuses the directory before the validator starts, and so does the test that
+every file is listed. Check that the rest of the directory is as it should be
+(for `tests/fixtures`, `git status`), then remove them.
+
 Every key in the recordings except the programs' is new on each run, so a rerun
 changes every file. The tests name no address and don't care. Don't edit a
 recording by hand: rerun the recorder.
