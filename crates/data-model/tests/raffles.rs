@@ -2935,7 +2935,8 @@ async fn the_claims_of_one_transaction_in_the_reuse_slot_are_one_raffles(pool: P
 /// A raffle kept open by a slot that reused its address twice, with no
 /// close in the slot that reuses it again, closed earlier, and its entry
 /// accounts with it: a cleanup there of an account it held open in the log
-/// is the new raffle's, which claimed that account again.
+/// is the new raffle's, which claimed that account again, a position and a
+/// receipt each on their own.
 #[sqlx::test]
 #[ignore = "needs DATABASE_URL"]
 async fn a_raffle_that_closed_earlier_keeps_no_entry_account_open_after(pool: PgPool) {
@@ -2964,32 +2965,52 @@ async fn a_raffle_that_closed_earlier_keeps_no_entry_account_open_after(pool: Pg
         // The third raffle's claim; its cleanup and close are not in the log.
         tx(11, 27, vec![claimed(22, 0, 1, 32)]),
     ];
-    let later = [
-        tx(6, 30, vec![with_prize(created("fourth"), 6, 1)]),
-        tx(7, 30, vec![claimed(22, 0, 1, 32), other()]),
-        tx(8, 30, vec![entries_closed(&[22], &[32])]),
+    // The new raffle claims the same position or the same receipt again,
+    // and cleans up only that one.
+    let later = |claim: Event, close: Event| {
+        vec![
+            tx(6, 30, vec![with_prize(created("fourth"), 6, 1)]),
+            tx(7, 30, vec![claim, other()]),
+            tx(8, 30, vec![close]),
+        ]
+    };
+    let cases = [
+        (
+            "a position",
+            later(claimed(22, 0, 1, 33), entries_closed(&[22], &[])),
+            [("position".to_string(), Some(30)), ("receipt".into(), None)],
+        ),
+        (
+            "a receipt",
+            later(claimed(21, 0, 1, 32), entries_closed(&[], &[32])),
+            [("position".to_string(), None), ("receipt".into(), Some(30))],
+        ),
     ];
-    let mut expected = None;
-    for order in permutations(later.len()) {
-        clear(&pool).await;
-        record_all(&pool, &unentered().iter().collect::<Vec<_>>()).await;
-        record_all(&pool, &crowded.iter().collect::<Vec<_>>()).await;
-        record_all(&pool, &order.iter().map(|&i| &later[i]).collect::<Vec<_>>()).await;
-        settle(&pool).await;
-        assert_eq!(
-            positions(&pool).await,
-            [
-                ("third".into(), pk(22), false),
-                ("fourth".into(), pk(22), true),
-            ],
-            "{order:?}"
-        );
-        let rows = snapshot(&pool, false).await;
-        raffles::rebuild(&pool, &pk(RAFFLE)).await.unwrap();
-        assert_eq!(snapshot(&pool, false).await, rows, "{order:?}");
-        match &expected {
-            None => expected = Some(rows),
-            Some(expected) => assert_eq!(&rows, expected, "{order:?}"),
+    for (case, later, fourth) in cases {
+        let mut expected = None;
+        for order in permutations(later.len()) {
+            clear(&pool).await;
+            record_all(&pool, &unentered().iter().collect::<Vec<_>>()).await;
+            record_all(&pool, &crowded.iter().collect::<Vec<_>>()).await;
+            record_all(&pool, &order.iter().map(|&i| &later[i]).collect::<Vec<_>>()).await;
+            settle(&pool).await;
+            assert_eq!(
+                entry_closes(&pool, "third").await,
+                [("position".into(), None), ("receipt".into(), None)],
+                "{case} {order:?}"
+            );
+            assert_eq!(
+                entry_closes(&pool, "fourth").await,
+                fourth,
+                "{case} {order:?}"
+            );
+            let rows = snapshot(&pool, false).await;
+            raffles::rebuild(&pool, &pk(RAFFLE)).await.unwrap();
+            assert_eq!(snapshot(&pool, false).await, rows, "{case} {order:?}");
+            match &expected {
+                None => expected = Some(rows),
+                Some(expected) => assert_eq!(&rows, expected, "{case} {order:?}"),
+            }
         }
     }
 }
