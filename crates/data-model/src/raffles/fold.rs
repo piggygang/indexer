@@ -9,7 +9,8 @@
 //!   prize applied before the draw it follows still leaves the raffle
 //!   Settled;
 //! - a claim and the close of its entry accounts write disjoint columns of
-//!   one row, whichever creates it;
+//!   one row, whichever creates it, and only a claim from a later slot than
+//!   the close clears it (the accounts were opened again);
 //! - what happens once (the draw, the prize leaving, the cancel, the close)
 //!   keeps the first that is applied, and on the chain there is only one.
 //!
@@ -22,14 +23,18 @@
 //! before it had to be gone first, so the close is that one's if it is still
 //! open. A close that never arrives therefore leaves its raffle open and
 //! takes nothing from the next one, whatever order the next one's events
-//! arrive in. An event the newest raffle cannot take (it closed in an earlier
-//! slot, or there is none) is an orphan: the caller flags the address, and
-//! the rebuild that follows places it once its create is in the log. (A raffle closed and another created at
-//! its address in one slot leave that slot's other events ambiguous: they go
-//! to the new one. The program allows it; nothing in the events orders it.
-//! The writer leaves such a create to the rebuild, and so a create at an
-//! address holding orphans, so that the answer never depends on the order
-//! the events arrived in.)
+//! arrive in. Nor does a raffle that ended in an earlier slot take what needs
+//! it live: once cancelled or once its prize has left, no claim, draw, cancel
+//! or prize claim, and once its prize has left, no reclaim. On the chain
+//! those are the next raffle's, whose create has not arrived. An event the
+//! newest raffle cannot take (it closed or ended in an earlier slot, or there
+//! is none) is an orphan: the caller flags the address, and the rebuild that
+//! follows places it once its create is in the log. (A raffle closed and
+//! another created at its address in one slot leave that slot's other events
+//! ambiguous: they go to the new one. The program allows it; nothing in the
+//! events orders it. The writer leaves such a create to the rebuild, and so a
+//! create at an address holding orphans, so that the answer never depends on
+//! the order the events arrived in.)
 
 use chrono::{DateTime, Utc};
 use sqlx::PgConnection;
@@ -131,10 +136,44 @@ pub(crate) async fn apply(
         return Ok(Applied::Orphan);
     };
     let id = target.id;
-    if let Event::RaffleClosed(_) = event {
-        target.closed_slot = Some(at.slot);
+    // A raffle that ended in an earlier slot, by its cancel or by its prize
+    // leaving, takes no event that needs it live: that event is a later
+    // raffle's, whose create (and the ended one's close) has not arrived.
+    // The same slot can: its order is unknown, and the fold commutes there.
+    let needs_live = match event {
+        Event::EntriesClaimed(_)
+        | Event::DrawRequested(_)
+        | Event::WinnerDrawn(_)
+        | Event::PrizeClaimed(_)
+        | Event::RaffleCancelled(_) => true,
+        // A cancelled raffle's prize goes back after the cancel, so only the
+        // prize leaving ends a reclaim's raffle.
+        Event::PrizeReclaimed(_) => false,
+        _ => {
+            if let Event::RaffleClosed(_) = event {
+                target.closed_slot = Some(at.slot);
+            }
+            return apply_to(conn, id, at, event)
+                .await
+                .map(|()| Applied::Applied);
+        }
+    };
+    let (ended, prize_out): (Option<i64>, Option<i64>) = sqlx::query_as(
+        "SELECT LEAST(cancelled_slot, prize_out_slot), prize_out_slot FROM raffles WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_one(&mut *conn)
+    .await?;
+    let gone = if needs_live { ended } else { prize_out };
+    if gone.is_some_and(|slot| slot < at.slot) {
+        return Ok(Applied::Orphan);
     }
+    apply_to(conn, id, at, event).await?;
+    Ok(Applied::Applied)
+}
 
+/// Applies a non-create `event` to the raffle `id`.
+async fn apply_to(conn: &mut PgConnection, id: i64, at: &At, event: &Event) -> sqlx::Result<()> {
     match event {
         Event::RaffleCreated(_) => unreachable!("handled above"),
         Event::EntriesClaimed(e) => {
@@ -149,7 +188,13 @@ pub(crate) async fn apply(
                     bonus_awarded = entry_positions.bonus_awarded OR EXCLUDED.bonus_awarded, \
                     entries = entry_positions.entries + EXCLUDED.entries, \
                     first_claim_slot = LEAST(entry_positions.first_claim_slot, EXCLUDED.first_claim_slot), \
-                    last_claim_slot = GREATEST(entry_positions.last_claim_slot, EXCLUDED.last_claim_slot)",
+                    last_claim_slot = GREATEST(entry_positions.last_claim_slot, EXCLUDED.last_claim_slot), \
+                    closed_signature = CASE WHEN entry_positions.closed_slot < EXCLUDED.last_claim_slot \
+                                            THEN NULL ELSE entry_positions.closed_signature END, \
+                    closed_at = CASE WHEN entry_positions.closed_slot < EXCLUDED.last_claim_slot \
+                                     THEN NULL ELSE entry_positions.closed_at END, \
+                    closed_slot = CASE WHEN entry_positions.closed_slot < EXCLUDED.last_claim_slot \
+                                       THEN NULL ELSE entry_positions.closed_slot END",
             )
             .bind(id)
             .bind(&e.wallet)
@@ -190,7 +235,13 @@ pub(crate) async fn apply(
                     claim_signature = EXCLUDED.claim_signature, \
                     claim_event_index = EXCLUDED.claim_event_index, \
                     claim_slot = EXCLUDED.claim_slot, \
-                    claimed_at = EXCLUDED.claimed_at \
+                    claimed_at = EXCLUDED.claimed_at, \
+                    closed_signature = CASE WHEN entry_receipts.closed_slot < EXCLUDED.claim_slot \
+                                            THEN NULL ELSE entry_receipts.closed_signature END, \
+                    closed_at = CASE WHEN entry_receipts.closed_slot < EXCLUDED.claim_slot \
+                                     THEN NULL ELSE entry_receipts.closed_at END, \
+                    closed_slot = CASE WHEN entry_receipts.closed_slot < EXCLUDED.claim_slot \
+                                       THEN NULL ELSE entry_receipts.closed_slot END \
                   WHERE entry_receipts.claim_signature IS NULL",
             )
             .bind(id)
@@ -288,7 +339,8 @@ pub(crate) async fn apply(
             // that settled cannot be both.
             sqlx::query(
                 "UPDATE raffles SET \
-                    state = 'cancelled', cancel_reason = $2, cancelled_by = $3, cancelled_at = $4 \
+                    state = 'cancelled', cancel_reason = $2, cancelled_by = $3, cancelled_at = $4, \
+                    cancelled_slot = $5 \
                   WHERE id = $1 AND cancel_reason IS NULL \
                     AND (state = 'cancelled' OR raffle_state_rank(state) < raffle_state_rank('cancelled'))",
             )
@@ -296,6 +348,7 @@ pub(crate) async fn apply(
             .bind(e.cancel_reason)
             .bind(&e.authority)
             .bind(at.block_time)
+            .bind(at.slot)
             .execute(&mut *conn)
             .await?;
         }
@@ -356,7 +409,7 @@ pub(crate) async fn apply(
         | Event::PrizeAllowlisted(_)
         | Event::PrizeDelisted(_) => unreachable!("the caller folds raffle events only"),
     }
-    Ok(Applied::Applied)
+    Ok(())
 }
 
 /// The raffle `created` describes, as it is before anything happens to it.
@@ -403,9 +456,10 @@ async fn create(
             description = EXCLUDED.description, \
             state = 'active', total_entries = 0, draw_requested_at = NULL, vrf_requests = 0, \
             vrf_requested_slot = NULL, vrf_seed = NULL, vrf_request = NULL, \
-            cancel_reason = NULL, cancelled_by = NULL, cancelled_at = NULL, \
+            cancel_reason = NULL, cancelled_by = NULL, cancelled_at = NULL, cancelled_slot = NULL, \
             prize_out = NULL, prize_out_to = NULL, prize_out_amount = NULL, \
             prize_reclaimed_by = NULL, prize_out_signature = NULL, prize_out_at = NULL, \
+            prize_out_slot = NULL, \
             closed_signature = NULL, closed_slot = NULL, closed_at = NULL \
          RETURNING id",
     )
@@ -480,7 +534,8 @@ async fn prize_out(
         "UPDATE raffles SET \
             state = CASE WHEN raffle_state_rank($2) > raffle_state_rank(state) THEN $2 ELSE state END, \
             prize_out = $3, prize_out_to = $4, prize_out_amount = $5::numeric, \
-            prize_reclaimed_by = $6, prize_out_signature = $7, prize_out_at = $8 \
+            prize_reclaimed_by = $6, prize_out_signature = $7, prize_out_at = $8, \
+            prize_out_slot = $9 \
           WHERE id = $1 AND prize_out IS NULL",
     )
     .bind(id)
@@ -491,6 +546,7 @@ async fn prize_out(
     .bind(out.reclaimed_by)
     .bind(&at.signature)
     .bind(at.block_time)
+    .bind(at.slot)
     .execute(conn)
     .await?;
     Ok(())

@@ -687,6 +687,162 @@ async fn a_missing_close_takes_nothing_from_the_next_raffle(pool: PgPool) {
     assert_eq!(snapshot(&pool, false).await, settled);
 }
 
+/// A claim from a later slot than the close of its entry accounts opened
+/// them again, so it clears that close and the raffle's own cleanup is the
+/// one that counts. A raffle sees a close before a claim in one case: the
+/// slot that closes one raffle and creates the next, whose cleanup goes to
+/// the new raffle whatever order the slot arrives in.
+#[sqlx::test]
+#[ignore = "needs DATABASE_URL"]
+async fn a_claim_after_its_accounts_closed_opens_them_again(pool: PgPool) {
+    let before = [
+        tx(1, 10, vec![created("first")]),
+        tx(2, 11, vec![claimed(20, 0, 1, 30)]),
+        tx(3, 12, vec![cancelled()]),
+        tx(4, 13, vec![reclaimed(RaffleState::Cancelled)]),
+    ];
+    let slot = [
+        tx(5, 25, vec![entries_closed(&[20], &[30])]),
+        tx(6, 25, vec![closed()]),
+        tx(7, 25, vec![created("second")]),
+    ];
+    // The same wallet enters the second raffle with the same NFT.
+    let after = [
+        tx(8, 26, vec![claimed(20, 0, 2, 30)]),
+        tx(9, 27, vec![cancelled()]),
+        tx(10, 28, vec![reclaimed(RaffleState::Cancelled)]),
+        tx(11, 35, vec![entries_closed(&[20], &[30])]),
+        tx(12, 36, vec![closed()]),
+    ];
+    // Where the second raffle's position and receipt were closed.
+    let second_closes = || async {
+        let rows: Vec<(String, Option<i64>)> = sqlx::query_as(
+            "SELECT 'position', p.closed_slot FROM entry_positions p \
+               JOIN raffles r ON r.id = p.raffle_id WHERE r.title = 'second' \
+             UNION ALL \
+             SELECT 'receipt', t.closed_slot FROM entry_receipts t \
+               JOIN raffles r ON r.id = t.raffle_id WHERE r.title = 'second' \
+             ORDER BY 1",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        rows
+    };
+    let orders = [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ];
+    let mut expected = None;
+    for order in orders {
+        clear(&pool).await;
+        record_all(&pool, &before.iter().collect::<Vec<_>>()).await;
+        record_all(&pool, &order.map(|i| &slot[i])).await;
+        settle(&pool).await;
+        // In order, so the writer folds the rest as it arrives.
+        let recorded = record_all(&pool, &after.iter().collect::<Vec<_>>()).await;
+        assert!(
+            recorded.iter().all(|r| r.applied == 1 && r.deferred == 0),
+            "{order:?}"
+        );
+        assert_eq!(
+            second_closes().await,
+            [("position".into(), Some(35)), ("receipt".into(), Some(35))],
+            "{order:?}"
+        );
+        assert_eq!(
+            raffles_at(&pool).await,
+            [("cancelled".into(), 1, true), ("cancelled".into(), 2, true),],
+            "{order:?}"
+        );
+        let rows = snapshot(&pool, false).await;
+        // The rebuild agrees.
+        raffles::rebuild(&pool, &pk(RAFFLE)).await.unwrap();
+        assert_eq!(snapshot(&pool, false).await, rows, "{order:?}");
+        match &expected {
+            None => expected = Some(rows),
+            Some(expected) => assert_eq!(&rows, expected, "{order:?}"),
+        }
+    }
+}
+
+/// A raffle that ended in an earlier slot, by its cancel or by its prize
+/// leaving, takes nothing that needs it live, even while its close is
+/// missing: a claim, draw, cancel or reclaim after it is the next raffle's,
+/// and waits for that create. Its own slot can still claim, since order
+/// inside a slot is unknown.
+#[sqlx::test]
+#[ignore = "needs DATABASE_URL"]
+async fn an_ended_raffle_takes_nothing_from_a_later_slot(pool: PgPool) {
+    let first = [
+        tx(1, 10, vec![created("first")]),
+        tx(2, 11, vec![claimed(20, 0, 1, 30)]),
+        tx(3, 12, vec![cancelled()]),
+        // Delivered after the cancel, and of its slot: it may have run first.
+        tx(4, 12, vec![claimed(22, 1, 1, 32)]),
+        tx(5, 13, vec![reclaimed(RaffleState::Cancelled)]),
+        tx(6, 14, vec![entries_closed(&[20, 22], &[30, 32])]),
+    ];
+    // Neither is delivered yet.
+    let first_close = tx(7, 15, vec![closed()]);
+    let second_create = tx(8, 20, vec![created("second")]);
+    let second = [
+        tx(9, 30, vec![claimed(21, 0, 3, 31)]),
+        tx(10, 40, vec![draw_requested(3)]),
+        tx(11, 43, vec![cancelled()]),
+        tx(12, 44, vec![reclaimed(RaffleState::Cancelled)]),
+    ];
+    for recorded in record_all(&pool, &first.iter().collect::<Vec<_>>()).await {
+        assert_eq!((recorded.applied, recorded.deferred), (1, 0));
+    }
+    for recorded in record_all(&pool, &second.iter().collect::<Vec<_>>()).await {
+        assert_eq!((recorded.applied, recorded.deferred), (0, 1));
+    }
+    settle(&pool).await;
+    assert_eq!(raffles_at(&pool).await, [("cancelled".into(), 2, false)]);
+    let orphans: i32 = sqlx::query_scalar("SELECT orphan_events FROM raffle_addresses")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(orphans, 4);
+
+    // The second create, late, places them.
+    let recorded = record(&pool, &second_create).await;
+    assert_eq!(recorded.deferred, 1);
+    settle(&pool).await;
+    assert_eq!(
+        raffles_at(&pool).await,
+        [
+            ("cancelled".into(), 2, false),
+            ("cancelled".into(), 3, false),
+        ]
+    );
+    // And the missing close is the first raffle's.
+    record(&pool, &first_close).await;
+    settle(&pool).await;
+    let settled = snapshot(&pool, false).await;
+    assert_eq!(
+        raffles_at(&pool).await,
+        [
+            ("cancelled".into(), 2, true),
+            ("cancelled".into(), 3, false),
+        ]
+    );
+    // That is what the whole history, in order, gives.
+    clear(&pool).await;
+    let mut whole: Vec<&Transaction> = first.iter().collect();
+    whole.extend([&first_close, &second_create]);
+    whole.extend(&second);
+    for recorded in record_all(&pool, &whole).await {
+        assert_eq!((recorded.applied, recorded.deferred), (1, 0));
+    }
+    assert_eq!(snapshot(&pool, false).await, settled);
+}
+
 /// A claim that arrived before its create, with a rebuild between the two:
 /// the create, in the claim's slot, still places it.
 #[sqlx::test]

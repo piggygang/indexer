@@ -32,7 +32,10 @@
 --     belongs to the newest one there if it is open or closed in the event's
 --     own slot (the event ran before that close), and is an orphan otherwise;
 --     a close in the newest one's creating slot is the previous raffle's if
---     that one is open. A close that never arrives takes nothing from the next
+--     that one is open. A raffle that ended (cancelled, or its prize gone) in
+--     an earlier slot takes no claim, draw, cancel or prize event either: that
+--     event is an orphan, a later raffle's whose create has not arrived. So a
+--     close or a create that never arrives takes nothing from the next
 --     raffle. A
 --     create that would change where stored events belong (orphans at its
 --     address, or another raffle's events applied in its slot) is left to the
@@ -201,6 +204,10 @@ CREATE TABLE raffles (
                          ('prize_defect', 'rules_defect', 'entries_compromised', 'draw_stuck', 'other')),
     cancelled_by         text COLLATE "C" CHECK (is_pubkey(cancelled_by)),
     cancelled_at         timestamptz,
+    -- The slots a raffle ended in, by its cancel or by its prize leaving:
+    -- after them it takes no claim, draw, cancel or prize event (see the
+    -- writer contract above).
+    cancelled_slot       bigint CHECK (cancelled_slot >= 0),
     -- How the prize left escrow: `claimed` by the winner, or `reclaimed` by
     -- its creator. Only the events tell the two apart.
     prize_out            text CHECK (prize_out IN ('claimed', 'reclaimed')),
@@ -213,6 +220,7 @@ CREATE TABLE raffles (
     prize_reclaimed_by   text COLLATE "C" CHECK (is_pubkey(prize_reclaimed_by)),
     prize_out_signature  text COLLATE "C" CHECK (is_signature(prize_out_signature)),
     prize_out_at         timestamptz,
+    prize_out_slot       bigint CHECK (prize_out_slot >= 0),
     closed_signature     text COLLATE "C" CHECK (is_signature(closed_signature)),
     closed_slot          bigint CHECK (closed_slot >= 0),
     closed_at            timestamptz,
@@ -223,7 +231,8 @@ CREATE TABLE raffles (
     CONSTRAINT raffles_cancel_shape CHECK (cancel_reason IS NULL OR state = 'cancelled'),
     CONSTRAINT raffles_cancelled_by_shape
         CHECK ((cancel_reason IS NULL) = (cancelled_by IS NULL)
-           AND (cancel_reason IS NULL) = (cancelled_at IS NULL)),
+           AND (cancel_reason IS NULL) = (cancelled_at IS NULL)
+           AND (cancel_reason IS NULL) = (cancelled_slot IS NULL)),
     CONSTRAINT raffles_request_shape
         CHECK ((vrf_requests = 0) = (vrf_requested_slot IS NULL)
            AND (vrf_requests = 0) = (vrf_seed IS NULL)
@@ -234,6 +243,7 @@ CREATE TABLE raffles (
            AND (prize_out IS NULL) = (prize_out_amount IS NULL)
            AND (prize_out IS NULL) = (prize_out_signature IS NULL)
            AND (prize_out IS NULL) = (prize_out_at IS NULL)
+           AND (prize_out IS NULL) = (prize_out_slot IS NULL)
            AND (prize_reclaimed_by IS NULL OR prize_out = 'reclaimed')),
     -- Settled is reached only by a prize leaving escrow.
     CONSTRAINT raffles_settled_has_prize_out CHECK (state <> 'settled' OR prize_out IS NOT NULL),
