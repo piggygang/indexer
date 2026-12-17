@@ -571,7 +571,8 @@ impl Group<'_> {
 /// each, and one that settles is never cancelled; the raffle before closes
 /// here, after its prize left, and a newest that closes or lets its prize go
 /// was cancelled. A claim and a close of entry accounts go by their entries
-/// ([`entries`]).
+/// ([`entries`]), read again once every transaction that ends a raffle is
+/// placed, so the claims and closes left are weighed against all of those.
 /// What none of it decides goes to the raffle before first, in signature
 /// order, and is marked when another transaction could have been it; a
 /// claim or a close of entry accounts either raffle could have made is
@@ -603,17 +604,12 @@ fn owners(slot: &ReuseSlot, events: &[(Key, Event)]) -> HashMap<Key, (Owner, boo
         group.owner = group.events.iter().find_map(|(_, event)| pin(slot, event));
     }
     // What a transaction is already, the entries take as given.
-    let fixed: HashMap<&Key, Owner> = groups
-        .iter()
-        .filter_map(|g| g.owner.map(|owner| (g, owner)))
-        .flat_map(|(g, owner)| g.events.iter().map(move |(key, _)| (*key, owner)))
-        .collect();
-    let entries = entries(slot, events, &fixed);
+    let first = entries(slot, events, &given(&groups));
     for group in groups.iter_mut().filter(|g| g.owner.is_none()) {
         group.owner = group
             .events
             .iter()
-            .find_map(|(key, _)| match entries.get(key) {
+            .find_map(|(key, _)| match first.get(key) {
                 Some(Placed::Shown(owner)) => Some(*owner),
                 _ => None,
             });
@@ -627,19 +623,21 @@ fn owners(slot: &ReuseSlot, events: &[(Key, Event)]) -> HashMap<Key, (Owner, boo
             }
         }
     }
-    // A claim or a close of entry accounts either raffle could have made
-    // goes where `entries` guessed.
+    // The claims and closes of entry accounts left go by their entries
+    // again, against every transaction that is placed now: one either raffle
+    // could have made goes where `entries` guessed.
+    let again = entries(slot, events, &given(&groups));
     for group in groups.iter_mut().filter(|g| g.owner.is_none()) {
-        let either = group
-            .events
-            .iter()
-            .find_map(|(key, _)| match entries.get(key) {
-                Some(Placed::Guessed(owner)) => Some(*owner),
-                _ => None,
-            });
-        if either.is_some() {
-            group.owner = either;
-            group.guess = true;
+        for (key, _) in &group.events {
+            match again.get(key) {
+                Some(Placed::Shown(owner)) => group.owner = Some(*owner),
+                Some(Placed::Guessed(owner)) => {
+                    group.owner = Some(*owner);
+                    group.guess = true;
+                }
+                _ => continue,
+            }
+            break;
         }
     }
     let mut owners = HashMap::new();
@@ -652,6 +650,15 @@ fn owners(slot: &ReuseSlot, events: &[(Key, Event)]) -> HashMap<Key, (Owner, boo
     owners
 }
 
+/// The raffle each event of a placed transaction is.
+fn given<'a>(groups: &[Group<'a>]) -> HashMap<&'a Key, Owner> {
+    groups
+        .iter()
+        .filter_map(|g| g.owner.map(|owner| (g, owner)))
+        .flat_map(|(g, owner)| g.events.iter().map(move |(key, _)| (*key, owner)))
+        .collect()
+}
+
 /// Which of the two raffles each claim and each close of entry accounts in
 /// the slot that reused an address is, by what the entries show.
 ///
@@ -661,7 +668,8 @@ fn owners(slot: &ReuseSlot, events: &[(Key, Event)]) -> HashMap<Key, (Owner, boo
 /// claim can be a raffle's only if that raffle's own claims reach its start,
 /// and every claim placed narrows what the others can be. The raffle before
 /// closed in this slot, and a raffle closes only once every entry account it
-/// opened is closed, so a claim of its here has its accounts closed here too.
+/// opened is closed, so a claim of its here has its accounts closed here too,
+/// by a close that is not the newest's.
 /// A close of entry accounts closes one raffle's: the raffle before's still
 /// open as the slot began or opened by a claim it could have made, the
 /// newest's by a claim it could have made, and the newest closes them only
@@ -693,18 +701,16 @@ fn entries<'a>(
         })
         .collect();
     let opened = |e: &'a EntriesClaimed| std::iter::once(&e.wallet).chain(&e.nfts);
+    // Closed by a close that can be the raffle before's.
     let cleaned: HashSet<&str> = closes
         .iter()
+        .filter(|(key, _)| fixed.get(key) != Some(&Owner::Newest))
         .flat_map(|(_, e)| e.wallets.iter().chain(&e.nfts))
         .map(String::as_str)
         .collect();
     let cleans =
         |e: &'a EntriesClaimed| opened(e).all(|account| cleaned.contains(account.as_str()));
 
-    let given: Vec<bool> = claims
-        .iter()
-        .map(|(key, _)| fixed.contains_key(key))
-        .collect();
     let mut could: Vec<Could> = claims
         .iter()
         .map(|(key, e)| match fixed.get(key) {
@@ -712,13 +718,13 @@ fn entries<'a>(
             None => (slot.before_live && cleans(e), true),
         })
         .collect();
-    follow_on(slot, &claims, &given, &mut could);
+    follow_on(slot, &claims, &mut could);
     let shown = could.clone();
     while let Some(i) = could.iter().position(|c| *c == BOTH) {
         let tries = [Owner::Newest, Owner::Before].map(|owner| {
             let mut tried = could.clone();
             tried[i] = only(owner);
-            follow_on(slot, &claims, &given, &mut tried);
+            follow_on(slot, &claims, &mut tried);
             tried
         });
         // A guess that leaves a claim to neither raffle contradicts the
@@ -813,17 +819,14 @@ fn placement(shown: Could, guessed: Could, default: Owner) -> Placed {
     }
 }
 
-/// Narrows what each claim not `given` can be until nothing changes: a raffle
-/// takes a claim only at a start its own possible claims reach from where its
+/// Narrows what each claim can be until nothing changes: a raffle takes a
+/// claim only at a start its own possible claims reach from where its
 /// entries stood, and a start one raffle's placed claim takes is the other's
 /// in a claim either could have made. (A claim of no entries takes no
-/// range.)
-fn follow_on(
-    slot: &ReuseSlot,
-    claims: &[(&Key, &EntriesClaimed)],
-    given: &[bool],
-    could: &mut [Could],
-) {
+/// range.) A claim its transaction places is narrowed too: one its raffle's
+/// claims no longer reach is left to neither, which is how a guess that
+/// contradicts it shows.
+fn follow_on(slot: &ReuseSlot, claims: &[(&Key, &EntriesClaimed)], could: &mut [Could]) {
     let takes = |e: &EntriesClaimed| e.range.count > 0;
     loop {
         let reach = |from: u32, side: fn(&Could) -> bool| {
@@ -857,10 +860,7 @@ fn follow_on(
         let before_taken = taken(only(Owner::Before));
         let newest_taken = taken(only(Owner::Newest));
         let mut changed = false;
-        for (((_, e), c), given) in claims.iter().zip(could.iter_mut()).zip(given) {
-            if *given {
-                continue;
-            }
+        for ((_, e), c) in claims.iter().zip(could.iter_mut()) {
             let was = *c;
             c.0 &= before_starts.contains(&e.range.start);
             c.1 &= newest_starts.contains(&e.range.start);

@@ -2545,7 +2545,7 @@ async fn the_reuse_slots_entries_go_by_their_ranges_and_accounts(pool: PgPool) {
             ],
         ),
         (
-            "two claims either raffle could have made keep a range each",
+            "a claim only the new raffle's cleanup closes is the new raffle's",
             unentered(),
             vec![
                 tx(3, 25, vec![claimed(22, 0, 1, 32)]),
@@ -2564,21 +2564,54 @@ async fn the_reuse_slots_entries_go_by_their_ranges_and_accounts(pool: PgPool) {
                 tx(6, 25, vec![other(), entries_closed(&[21], &[31])]),
             ],
             vec![
-                first(true),
+                first(false),
                 end(
                     "second",
                     "cancelled",
                     Some(("other", 51)),
                     None,
                     false,
-                    true,
+                    false,
                 ),
             ],
             vec![
-                ("first".into(), pk(21), false),
                 ("first".into(), pk(22), true),
                 ("second".into(), pk(21), true),
-                ("second".into(), pk(22), false),
+            ],
+        ),
+        (
+            "a claim beside the new raffle's cancel keeps its start from the other",
+            unentered(),
+            vec![
+                tx(3, 25, vec![claimed(22, 0, 1, 32)]),
+                tx(4, 25, vec![entries_closed(&[22], &[32])]),
+                tx(
+                    5,
+                    25,
+                    vec![
+                        other(),
+                        reclaimed(RaffleState::Cancelled),
+                        closed(),
+                        second(4, 2),
+                    ],
+                ),
+                tx(6, 25, vec![claimed(21, 0, 1, 31), other()]),
+                tx(7, 25, vec![entries_closed(&[21], &[31])]),
+            ],
+            vec![
+                first(false),
+                end(
+                    "second",
+                    "cancelled",
+                    Some(("other", 51)),
+                    None,
+                    false,
+                    false,
+                ),
+            ],
+            vec![
+                ("first".into(), pk(22), true),
+                ("second".into(), pk(21), true),
             ],
         ),
         (
