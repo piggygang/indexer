@@ -23,26 +23,28 @@
 //! or closed in the event's own slot (the event ran before that close). A
 //! close is the exception in the slot that created the newest: the raffle
 //! before it had to be gone first, so the close is that one's if it is still
-//! open. A close that never arrives therefore leaves its raffle open and
-//! takes nothing from the next one, whatever order the next one's events
-//! arrive in. Nor does a raffle that ended in an earlier slot take what needs
-//! it live: once cancelled or once its prize has left, no claim, draw, cancel
-//! or prize claim, and once its prize has left, no reclaim. On the chain
-//! those are the next raffle's, whose create has not arrived. (A cleanup or a
-//! close it takes, as it would its own late one: nothing in either tells the
-//! two raffles apart without refusing some of its own, and the next raffle's
-//! older events, arriving after it, flag the address, so the rebuild gives it
-//! back.) An event the newest raffle cannot take (it closed or ended in an
-//! earlier slot, or there is none) is an orphan: the caller flags the
-//! address, and the rebuild that follows places it once its create is in the
-//! log. An orphan also shows that a raffle not yet seen was live in its slot,
-//! so every event of a later slot is an orphan too until a create is folded:
-//! the next raffle's cleanup and close do not go to the one before it either.
-//! (A raffle closed and another created at its address in one slot leave that
-//! slot's other events ambiguous: they go to the new one. The program allows
-//! it; nothing in the events orders it. The writer leaves such a create to
-//! the rebuild, and so a create at an address holding orphans, so that the
-//! answer never depends on the order the events arrived in.)
+//! open, and so is a cancel or a prize leaving that it can take, since it had
+//! to end and give its prize back before it closed. A close that never
+//! arrives therefore leaves its raffle open and takes nothing from the next
+//! one, whatever order the next one's events arrive in. Nor does a raffle
+//! that ended in an earlier slot take what needs it live: once cancelled or
+//! once its prize has left, no claim, draw, cancel or prize claim, and once
+//! its prize has left, no reclaim. On the chain those are the next raffle's,
+//! whose create has not arrived. (A cleanup or a close it takes, as it would
+//! its own late one: nothing in either tells the two raffles apart without
+//! refusing some of its own, and the next raffle's older events, arriving
+//! after it, flag the address, so the rebuild gives it back.) An event the
+//! newest raffle cannot take (it closed or ended in an earlier slot, or there
+//! is none) is an orphan: the caller flags the address, and the rebuild that
+//! follows places it once its create is in the log. An orphan also shows that
+//! a raffle not yet seen was live in its slot, so every event of a later slot
+//! is an orphan too until a create is folded: the next raffle's cleanup and
+//! close do not go to the one before it either. (A raffle closed and another
+//! created at its address in one slot leave that slot's other events
+//! ambiguous: they go to the new one. The program allows it; nothing in the
+//! events orders it. The writer leaves such a create to the rebuild, and so a
+//! create at an address holding orphans, so that the answer never depends on
+//! the order the events arrived in.)
 
 use chrono::{DateTime, Utc};
 use sqlx::PgConnection;
@@ -149,33 +151,6 @@ async fn place(
     event: &Event,
     instances: &mut [Instance],
 ) -> sqlx::Result<Applied> {
-    // Only one raffle exists at an address at a time, so an older one still
-    // open has a close that is missing, or that is in the newest one's
-    // creating slot, sorted after that create.
-    let target = match instances.len().checked_sub(1) {
-        None => None,
-        Some(newest) => {
-            let open = |i: usize| instances[i].closed_slot.is_none();
-            let index = match event {
-                Event::RaffleClosed(_) if !open(newest) => None,
-                Event::RaffleClosed(_)
-                    if instances[newest].created_slot == at.slot
-                        && newest > 0
-                        && open(newest - 1) =>
-                {
-                    Some(newest - 1)
-                }
-                Event::RaffleClosed(_) => Some(newest),
-                _ if open(newest) || instances[newest].closed_slot == Some(at.slot) => Some(newest),
-                _ => None,
-            };
-            index.map(|i| &mut instances[i])
-        }
-    };
-    let Some(target) = target else {
-        return Ok(Applied::Orphan);
-    };
-    let id = target.id;
     // A raffle that ended in an earlier slot, by its cancel or by its prize
     // leaving, takes no event that needs it live: that event is a later
     // raffle's, whose create (and the ended one's close) has not arrived.
@@ -185,44 +160,89 @@ async fn place(
         | Event::DrawRequested(_)
         | Event::WinnerDrawn(_)
         | Event::PrizeClaimed(_)
-        | Event::RaffleCancelled(_) => Guard::Live,
+        | Event::RaffleCancelled(_) => Some(Guard::Live),
         // A cancelled raffle's prize goes back after the cancel, so only the
         // prize leaving ends that reclaim's raffle. A reclaim that settles
         // its raffle is a live one's.
-        Event::PrizeReclaimed(e) if e.state == RaffleState::Cancelled => Guard::PrizeOut,
-        Event::PrizeReclaimed(_) => Guard::Live,
-        _ => {
+        Event::PrizeReclaimed(e) if e.state == RaffleState::Cancelled => Some(Guard::PrizeOut),
+        Event::PrizeReclaimed(_) => Some(Guard::Live),
+        _ => None,
+    };
+    let Some(newest) = instances.len().checked_sub(1) else {
+        return Ok(Applied::Orphan);
+    };
+    // Only one raffle exists at an address at a time, so an older one still
+    // open has a close that is missing, or that is in the newest one's
+    // creating slot, sorted after that create. There the raffle before had
+    // to end, give its prize back and close before the address was reused:
+    // the close is its, and so is a cancel or a prize leaving that it can
+    // take.
+    let open = |i: usize| instances[i].closed_slot.is_none();
+    let reuse_slot = newest > 0 && instances[newest].created_slot == at.slot;
+    let ends_the_one_before = match (event, guard) {
+        (
+            Event::RaffleCancelled(_) | Event::PrizeClaimed(_) | Event::PrizeReclaimed(_),
+            Some(guard),
+        ) if reuse_slot
+            && instances[newest - 1]
+                .closed_slot
+                .is_none_or(|slot| slot == at.slot) =>
+        {
+            takes(conn, instances[newest - 1].id, guard, at.slot).await?
+        }
+        _ => false,
+    };
+    let index = match event {
+        Event::RaffleClosed(_) if !open(newest) => None,
+        Event::RaffleClosed(_) if reuse_slot && open(newest - 1) => Some(newest - 1),
+        Event::RaffleClosed(_) => Some(newest),
+        _ if ends_the_one_before => Some(newest - 1),
+        _ if open(newest) || instances[newest].closed_slot == Some(at.slot) => Some(newest),
+        _ => None,
+    };
+    let Some(index) = index else {
+        return Ok(Applied::Orphan);
+    };
+    let target = &mut instances[index];
+    let id = target.id;
+    match guard {
+        None => {
             if let Event::RaffleClosed(_) = event {
                 target.closed_slot = Some(at.slot);
             }
-            return apply_to(conn, id, at, event)
-                .await
-                .map(|()| Applied::Applied);
         }
-    };
-    let (ended, prize_out): (Option<i64>, Option<i64>) = sqlx::query_as(
-        "SELECT LEAST(cancelled_slot, prize_out_slot), prize_out_slot FROM raffles WHERE id = $1",
-    )
-    .bind(id)
-    .fetch_one(&mut *conn)
-    .await?;
-    let gone = match guard {
-        Guard::Live => ended,
-        Guard::PrizeOut => prize_out,
-    };
-    if gone.is_some_and(|slot| slot < at.slot) {
-        return Ok(Applied::Orphan);
+        Some(guard) => {
+            if !ends_the_one_before && !takes(conn, id, guard, at.slot).await? {
+                return Ok(Applied::Orphan);
+            }
+        }
     }
     apply_to(conn, id, at, event).await?;
     Ok(Applied::Applied)
 }
 
 /// What a raffle must be to take an event that needs it.
+#[derive(Debug, Clone, Copy)]
 enum Guard {
     /// Neither cancelled nor its prize gone, before the event's slot.
     Live,
     /// Its prize not gone before the event's slot.
     PrizeOut,
+}
+
+/// Whether raffle `id` is what `guard` asks of it in `slot`.
+async fn takes(conn: &mut PgConnection, id: i64, guard: Guard, slot: i64) -> sqlx::Result<bool> {
+    let (ended, prize_out): (Option<i64>, Option<i64>) = sqlx::query_as(
+        "SELECT LEAST(cancelled_slot, prize_out_slot), prize_out_slot FROM raffles WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_one(conn)
+    .await?;
+    let gone = match guard {
+        Guard::Live => ended,
+        Guard::PrizeOut => prize_out,
+    };
+    Ok(gone.is_none_or(|gone| gone >= slot))
 }
 
 /// Applies a non-create `event` to the raffle `id`.

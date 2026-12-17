@@ -1205,6 +1205,12 @@ async fn the_reuse_slots_cleanup_leaves_the_new_raffles_own_to_count(pool: PgPoo
         record_all(&pool, &before.iter().collect::<Vec<_>>()).await;
         record_all(&pool, &order.map(|i| &slot[i])).await;
         settle(&pool).await;
+        // The claim in the slot keeps that slot's close.
+        assert_eq!(
+            second_closes().await,
+            [("position".into(), Some(25)), ("receipt".into(), Some(25))],
+            "{order:?}"
+        );
         let recorded = record_all(&pool, &after.iter().collect::<Vec<_>>()).await;
         assert!(
             recorded.iter().all(|r| r.applied == 1 && r.deferred == 0),
@@ -1226,6 +1232,87 @@ async fn the_reuse_slots_cleanup_leaves_the_new_raffles_own_to_count(pool: PgPoo
         match &expected {
             None => expected = Some(rows),
             Some(expected) => assert_eq!(&rows, expected, "{order:?}"),
+        }
+    }
+}
+
+/// Every order of `0..n`.
+fn permutations(n: usize) -> Vec<Vec<usize>> {
+    if n == 0 {
+        return vec![Vec::new()];
+    }
+    let mut all = Vec::new();
+    for rest in permutations(n - 1) {
+        for at in 0..=rest.len() {
+            let mut order = rest.clone();
+            order.insert(at, n - 1);
+            all.push(order);
+        }
+    }
+    all
+}
+
+/// The slot that closes one raffle and creates the next can also end the
+/// old one: it had to be cancelled or give its prize back before it could
+/// close. Its cancel and prize events there are its own, in any order, so
+/// the new raffle stays live and takes its claims.
+#[sqlx::test]
+#[ignore = "needs DATABASE_URL"]
+async fn the_reuse_slots_end_of_the_old_raffle_is_its_own(pool: PgPool) {
+    let cases = [
+        (
+            "no entries, its prize settled back",
+            vec![tx(1, 10, vec![created("first")])],
+            vec![
+                tx(3, 25, vec![reclaimed(RaffleState::Settled)]),
+                tx(4, 25, vec![closed()]),
+                tx(5, 25, vec![created("second")]),
+            ],
+            [
+                ("settled".to_owned(), 0, true),
+                ("active".to_owned(), 3, false),
+            ],
+        ),
+        (
+            "cancelled, its prize back",
+            vec![
+                tx(1, 10, vec![created("first")]),
+                tx(2, 11, vec![claimed(20, 0, 1, 30)]),
+            ],
+            vec![
+                tx(3, 25, vec![cancelled()]),
+                tx(4, 25, vec![reclaimed(RaffleState::Cancelled)]),
+                tx(5, 25, vec![closed()]),
+                tx(6, 25, vec![created("second")]),
+            ],
+            [
+                ("cancelled".to_owned(), 1, true),
+                ("active".to_owned(), 3, false),
+            ],
+        ),
+    ];
+    let claim = tx(9, 26, vec![claimed(21, 0, 3, 31)]);
+    for (case, before, slot, placed) in cases {
+        let mut expected = None;
+        for order in permutations(slot.len()) {
+            clear(&pool).await;
+            record_all(&pool, &before.iter().collect::<Vec<_>>()).await;
+            record_all(&pool, &order.iter().map(|&i| &slot[i]).collect::<Vec<_>>()).await;
+            settle(&pool).await;
+            let recorded = record(&pool, &claim).await;
+            assert_eq!(
+                (recorded.applied, recorded.deferred),
+                (1, 0),
+                "{case} {order:?}"
+            );
+            assert_eq!(raffles_at(&pool).await, placed, "{case} {order:?}");
+            let rows = snapshot(&pool, false).await;
+            raffles::rebuild(&pool, &pk(RAFFLE)).await.unwrap();
+            assert_eq!(snapshot(&pool, false).await, rows, "{case} {order:?}");
+            match &expected {
+                None => expected = Some(rows),
+                Some(expected) => assert_eq!(&rows, expected, "{case} {order:?}"),
+            }
         }
     }
 }
