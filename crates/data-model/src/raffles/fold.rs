@@ -569,23 +569,24 @@ impl Group<'_> {
 /// only then was the newest created; after a close nothing touches the
 /// address until a create. So the events of one transaction are one
 /// raffle's, except in the newest's create, where those before it are the
-/// raffle before's and those after it the newest's. A raffle created in
-/// this slot ends before its `end_ts`, which is at least `min_duration`
-/// (never 0) away: it cannot be drawn or settle here, so a draw, a prize
-/// claimed, a prize reclaimed from a settled raffle and a cancel for a stuck
-/// draw are the raffle before's. A prize goes back to the raffle that
-/// escrowed its mint, with all the escrow held, so never less than that
-/// raffle put in. A raffle is cancelled, lets its prize go and closes once
-/// each, and one that settles is never cancelled; the raffle before closes
-/// here, after its prize left, and a newest that closes or lets its prize go
-/// was cancelled. A claim and a close of entry accounts go by their entries
-/// ([`entries`]), read again once every transaction that ends a raffle is
-/// placed, so the claims and closes left are weighed against all of those.
-/// What none of it decides goes to the raffle before first, in signature
-/// order, and is marked when another transaction could have been it; a
-/// claim or a close of entry accounts either raffle could have made is
-/// marked too, a claim the newest's and a close the raffle before's. A
-/// transaction that does none of these is the newest's.
+/// raffle before's and those after it the newest's. A raffle created in this
+/// slot ends before its `end_ts`, which is at least `min_duration` (never 0)
+/// away: it cannot be drawn or settle here, so a draw, a prize claimed, a
+/// prize reclaimed from a settled raffle and a cancel for a stuck draw are
+/// the raffle before's. A prize goes back to the raffle that escrowed its
+/// mint, with all the escrow held, so never less than that raffle put in. A
+/// raffle is cancelled, lets its prize go and closes once each, and one that
+/// settles is never cancelled; the raffle before closes here, after its
+/// prize left, and a newest that closes or lets its prize go was cancelled.
+/// A claim and a close of entry accounts go by their entries ([`entries`]),
+/// read again once every transaction that ends a raffle is placed, so the
+/// claims and closes left are weighed against all of those. What none of it
+/// decides goes to the raffle before first, in signature order, and is
+/// marked when another transaction could have been it; a claim or a close of
+/// entry accounts either raffle could have made is marked too, a claim the
+/// newest's and a close the raffle before's. A transaction that does none of
+/// these is the newest's. Two of a raffle's ranges at one start, which only
+/// a log missing an event leaves, mark the transactions that hold them.
 fn owners(slot: &ReuseSlot, events: &[(Key, Event)]) -> HashMap<Key, (Owner, bool)> {
     let mut groups: Vec<Group> = Vec::new();
     let mut found: HashMap<(&str, Option<Owner>), usize> = HashMap::new();
@@ -654,6 +655,25 @@ fn owners(slot: &ReuseSlot, events: &[(Key, Event)]) -> HashMap<Key, (Owner, boo
             break;
         }
     }
+    // Two of a raffle's ranges at one start: the log is missing something,
+    // whatever placed them, so both raffles are marked.
+    let mut starts: HashMap<(Owner, u32), usize> = HashMap::new();
+    let mut doubled = Vec::new();
+    for (i, group) in groups.iter().enumerate() {
+        let owner = group.owner.unwrap_or(Owner::Newest);
+        for (_, event) in &group.events {
+            if let Event::EntriesClaimed(e) = event {
+                if e.range.count > 0 {
+                    if let Some(other) = starts.insert((owner, e.range.start), i) {
+                        doubled.extend([i, other]);
+                    }
+                }
+            }
+        }
+    }
+    for i in doubled {
+        groups[i].guess = true;
+    }
     let mut owners = HashMap::new();
     for group in &groups {
         let owner = group.owner.unwrap_or(Owner::Newest);
@@ -691,9 +711,9 @@ fn given<'a>(groups: &[Group<'a>]) -> HashMap<&'a Key, Owner> {
 /// account is opened once by a raffle and closed once, so no raffle closes
 /// one account twice, and one closed twice was opened by each. So the claims
 /// that could have opened an account a raffle closed, when they are one
-/// transaction's, are that raffle's, and a guess that leaves it none is not
-/// taken. The raffle before, live as the slot began, needed a cancel of the
-/// slot's unless it settled.
+/// transaction's, are that raffle's, and a guess that leaves it none, or
+/// leaves a raffle two ranges at one start, is not taken. The raffle before,
+/// live as the slot began, needed a cancel of the slot's unless it settled.
 ///
 /// What all of that leaves open is guessed one event at a time, each guess
 /// narrowing the rest: a claim the newest's, which is open, unless that
@@ -788,15 +808,17 @@ fn entries<'a>(
             follow_on(slot, &claims, &tied, &mut tried);
             tried
         });
-        // A guess that leaves a claim to neither raffle, or an account a
-        // raffle closed to none of its claims, contradicts the entries, and
-        // the other one is taken if it does not.
+        // A guess that leaves a claim to neither raffle, an account a raffle
+        // closed to none of its claims, or two of a raffle's ranges at one
+        // start contradicts the entries, and the other one is taken if it
+        // does not.
         let keeps = |tried: &[Could]| {
             tried
                 .iter()
                 .zip(&could)
                 .all(|(after, before)| *after != NEITHER || *before == NEITHER)
                 && tied.unmet(tried) <= tied.unmet(&could)
+                && doubled(&claims, tried) <= doubled(&claims, &could)
         };
         let [newest, before] = tries;
         could = if keeps(&newest) || !keeps(&before) {
@@ -904,6 +926,20 @@ fn placement(shown: Could, guessed: Could, default: Owner) -> Placed {
         BOTH => Placed::Guessed(owner_of(guessed).unwrap_or(default)),
         _ => Placed::Shown(owner_of(shown).expect("one owner")),
     }
+}
+
+/// How many claims that add entries start where another of their raffle's
+/// does, among those placed.
+fn doubled(claims: &[(&Key, &EntriesClaimed)], could: &[Could]) -> usize {
+    let mut starts = HashSet::new();
+    claims
+        .iter()
+        .zip(could)
+        .filter(|((_, e), c)| {
+            e.range.count > 0
+                && owner_of(**c).is_some_and(|owner| !starts.insert((owner, e.range.start)))
+        })
+        .count()
 }
 
 /// The one raffle `could` allows, if it allows one.

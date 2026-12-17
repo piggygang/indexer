@@ -3132,6 +3132,142 @@ async fn a_cleanup_needs_its_raffle_to_have_opened_what_it_closes(pool: PgPool) 
     }
 }
 
+/// A raffle has one range at each start. A guess that would give a raffle
+/// two is not taken, and two that the log itself leaves, because it is
+/// missing an event, mark both raffles rather than pass as sure.
+#[sqlx::test]
+#[ignore = "needs DATABASE_URL"]
+async fn two_ranges_of_one_raffle_at_one_start_are_never_unmarked(pool: PgPool) {
+    let cases = [
+        (
+            // Signature order guesses the old raffle's claim at 0 first:
+            // taken for the new raffle, it would leave the old raffle two
+            // claims at 1.
+            "a guess that would give a raffle two ranges at one start",
+            vec![
+                tx(
+                    3,
+                    25,
+                    vec![
+                        other(),
+                        reclaimed(RaffleState::Cancelled),
+                        entries_closed(&[23], &[32, 34]),
+                        closed(),
+                        second(4, 2),
+                    ],
+                ),
+                tx(4, 25, vec![entries_closed(&[22], &[])]),
+                tx(5, 25, vec![claimed(23, 0, 1, 34)]),
+                tx(6, 25, vec![claimed(23, 1, 1, 32)]),
+                tx(7, 25, vec![other()]),
+                tx(8, 25, vec![claimed(22, 1, 1, 34)]),
+                tx(9, 25, vec![claimed(22, 0, 1, 32)]),
+            ],
+            vec![
+                ("first".to_string(), 0, 1),
+                ("first".into(), 1, 1),
+                ("second".into(), 0, 1),
+                ("second".into(), 1, 1),
+            ],
+            vec![
+                ("first".to_string(), pk(23), true),
+                ("second".into(), pk(22), true),
+            ],
+            vec![
+                ("first".to_string(), pk(32), true),
+                ("first".into(), pk(34), true),
+                ("second".into(), pk(32), false),
+                ("second".into(), pk(34), false),
+            ],
+            [
+                end(
+                    "first",
+                    "cancelled",
+                    Some(("other", 51)),
+                    Some(1),
+                    true,
+                    true,
+                ),
+                end(
+                    "second",
+                    "cancelled",
+                    Some(("other", 51)),
+                    None,
+                    false,
+                    true,
+                ),
+            ],
+        ),
+        (
+            // The old raffle's cleanup is missing, so neither claim can be
+            // its: both are the new raffle's, which keeps one range at 0.
+            "a log missing the old raffle's cleanup",
+            vec![
+                tx(
+                    3,
+                    25,
+                    vec![
+                        other(),
+                        reclaimed(RaffleState::Cancelled),
+                        closed(),
+                        second(4, 2),
+                    ],
+                ),
+                tx(4, 25, vec![claimed(21, 0, 1, 31)]),
+                tx(5, 25, vec![claimed(22, 0, 1, 32)]),
+            ],
+            vec![("second".to_string(), 0, 1)],
+            vec![
+                ("second".to_string(), pk(21), false),
+                ("second".into(), pk(22), false),
+            ],
+            vec![
+                ("second".to_string(), pk(31), false),
+                ("second".into(), pk(32), false),
+            ],
+            [
+                end(
+                    "first",
+                    "cancelled",
+                    Some(("other", 51)),
+                    Some(1),
+                    true,
+                    true,
+                ),
+                end("second", "active", None, None, false, true),
+            ],
+        ),
+    ];
+    for (case, slot, ranges, held, kept, want) in cases {
+        let mut expected = None;
+        for order in rotations(slot.len()) {
+            clear(&pool).await;
+            record_all(&pool, &unentered().iter().collect::<Vec<_>>()).await;
+            record_all(&pool, &order.iter().map(|&i| &slot[i]).collect::<Vec<_>>()).await;
+            settle(&pool).await;
+            let stored: Vec<(String, i64, i16)> = sqlx::query_as(
+                "SELECT r.title, g.range_start, g.range_count \
+                   FROM entry_ranges g JOIN raffles r ON r.id = g.raffle_id \
+                  ORDER BY r.created_slot, r.created_signature, g.range_start",
+            )
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+            assert_eq!(stored, ranges, "{case} {order:?}");
+            assert_eq!(positions(&pool).await, held, "{case} {order:?}");
+            assert_eq!(receipts(&pool).await, kept, "{case} {order:?}");
+            assert_eq!(ends(&pool).await, want, "{case} {order:?}");
+            let rows = snapshot(&pool, false).await;
+            raffles::rebuild(&pool, &pk(RAFFLE)).await.unwrap();
+            assert_eq!(snapshot(&pool, false).await, rows, "{case} {order:?}");
+            match &expected {
+                None => expected = Some(rows),
+                Some(expected) => assert_eq!(&rows, expected, "{case} {order:?}"),
+            }
+        }
+    }
+}
+
 /// A raffle kept open by a slot that reused its address twice, with no
 /// close in the slot that reuses it again, closed earlier, and its entry
 /// accounts with it: a cleanup there of an account it held open in the log

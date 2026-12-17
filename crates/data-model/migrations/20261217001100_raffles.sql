@@ -58,22 +58,23 @@
 --     raffle's only once it is cancelled, and no raffle closes one account
 --     twice, so one closed twice was opened by each; the claims that could have
 --     opened an account a raffle closed are its when they are one
---     transaction's, and a guess that leaves it none is not taken), both
---     weighed again once every transaction that ends a raffle is placed, and
---     one either raffle could have made marks both, guessed one at a time with
---     each guess narrowing the rest: a claim going to the new raffle unless
---     that leaves another claim to neither, and a close to the raffle the
---     claims went to, or else the previous one. A transaction that does none of
---     these is the new raffle's. A slot that reused the address twice (a raffle
---     can be cancelled in the slot that created it, give its prize back and
---     close) is placed between its last two raffles and marks all of its
---     raffles `end_ambiguous`. It ends the newest there only when it holds a
---     close for every raffle that lived in it, with its last cancel, prize
---     going back and close (created there, the newest cannot settle); otherwise
---     the newest is kept open, so its later events still count, a raffle
---     created while it is open is marked too, since it may have ended before,
---     and with no close in that later slot it closed in the earlier one and
---     takes nothing of the later, nor holds an entry account open there. A
+--     transaction's, and a guess that leaves it none, or leaves a raffle two
+--     ranges at one start, is not taken; two such ranges left anyway mark both
+--     raffles), both weighed again once every transaction that ends a raffle is
+--     placed, and one either raffle could have made marks both, guessed one at
+--     a time with each guess narrowing the rest: a claim going to the new
+--     raffle unless that leaves another claim to neither, and a close to the
+--     raffle the claims went to, or else the previous one. A transaction that
+--     does none of these is the new raffle's. A slot that reused the address
+--     twice (a raffle can be cancelled in the slot that created it, give its
+--     prize back and close) is placed between its last two raffles and marks
+--     all of its raffles `end_ambiguous`. It ends the newest there only when it
+--     holds a close for every raffle that lived in it, with its last cancel,
+--     prize going back and close (created there, the newest cannot settle);
+--     otherwise the newest is kept open, so its later events still count, a
+--     raffle created while it is open is marked too, since it may have ended
+--     before, and with no close in that later slot it closed in the earlier one
+--     and takes nothing of the later, nor holds an entry account open there. A
 --     raffle that ended (cancelled, or its prize gone) in an earlier slot takes
 --     no claim, draw, cancel or prize event either: that event is an orphan, a
 --     later raffle's whose create has not arrived, and so is every event of a
@@ -286,8 +287,9 @@ CREATE TABLE raffles (
     -- rules, the entries nor the order inside a transaction tell apart (see
     -- the writer contract above). Also set on every raffle of a slot that
     -- reused its address twice, which the writer places between that slot's
-    -- last two raffles, and on a raffle created while one that is set is still
-    -- open.
+    -- last two raffles, on a raffle created while one that is set is still
+    -- open, and on both raffles of a reuse slot that leaves one of them two
+    -- ranges at one start, which only a log missing an event does.
     end_ambiguous        boolean NOT NULL DEFAULT false,
     updated_at           timestamptz NOT NULL DEFAULT now(),
 
