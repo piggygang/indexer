@@ -288,8 +288,9 @@ CREATE TABLE raffles (
     -- the writer contract above). Also set on every raffle of a slot that
     -- reused its address twice, which the writer places between that slot's
     -- last two raffles, on a raffle created while one that is set is still
-    -- open, and on both raffles of a reuse slot that leaves one of them two
-    -- ranges at one start, which only a log missing an event does.
+    -- open, on both raffles of a reuse slot that leaves one of them two ranges
+    -- at one start, and on a raffle with two claims at one start in any slots
+    -- (see `entry_ranges`), which only a log missing an event does.
     end_ambiguous        boolean NOT NULL DEFAULT false,
     updated_at           timestamptz NOT NULL DEFAULT now(),
 
@@ -362,7 +363,10 @@ CREATE INDEX entry_positions_wallet ON entry_positions (wallet);
 -- The entry indexes a claim added, `range_count` of them from `range_start`:
 -- what the draw reads to find the winner's position. A claim that added no
 -- entry (it completed the set at the cap, in a raffle without a bonus) has
--- no range.
+-- no range. A claim that finds another claim's range at its start, which
+-- only a log missing an event leaves, keeps none: the range there stays, and
+-- its raffle is marked `end_ambiguous`, with the raffle before it when either
+-- claim is of the slot that reused the address.
 CREATE TABLE entry_ranges (
     raffle_id      bigint NOT NULL REFERENCES raffles (id) ON DELETE CASCADE,
     range_start    bigint NOT NULL CHECK (range_start BETWEEN 0 AND 4294967295),

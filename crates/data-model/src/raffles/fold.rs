@@ -289,10 +289,22 @@ async fn place(
             }
         }
     }
-    apply_to(conn, id, at, event).await?;
+    let taken = apply_to(conn, id, at, event).await?;
     // A guess leaves either raffle possibly wrong: both are marked.
     if let (Some((_, true)), Some(pair)) = (reuse, pair) {
         mark(conn, &pair).await?;
+    }
+    // Two claims of one raffle at one start, which only a log missing an
+    // event leaves: the raffle is marked, and so is the one before it when
+    // either claim is of the slot that reused the address, since there it
+    // could have been that one's.
+    if let Some(slot) = taken {
+        let created = instances[index].created_slot;
+        let mut ids = vec![id];
+        if index > 0 && (slot == created || at.slot == created) {
+            ids.push(instances[index - 1].id);
+        }
+        mark(conn, &ids).await?;
     }
     Ok(Applied::Applied)
 }
@@ -1268,8 +1280,15 @@ async fn takes(conn: &mut PgConnection, id: i64, guard: Guard, slot: i64) -> sql
     Ok(gone.is_none_or(|gone| gone >= slot))
 }
 
-/// Applies a non-create `event` to the raffle `id`.
-async fn apply_to(conn: &mut PgConnection, id: i64, at: &At, event: &Event) -> sqlx::Result<()> {
+/// Applies a non-create `event` to the raffle `id`. Returns the slot of
+/// another claim's range that a claim found at its start, which keeps it.
+async fn apply_to(
+    conn: &mut PgConnection,
+    id: i64,
+    at: &At,
+    event: &Event,
+) -> sqlx::Result<Option<i64>> {
+    let mut taken = None;
     match event {
         Event::RaffleCreated(_) => unreachable!("handled above"),
         Event::EntriesClaimed(e) => {
@@ -1301,14 +1320,21 @@ async fn apply_to(conn: &mut PgConnection, id: i64, at: &At, event: &Event) -> s
             .bind(at.slot)
             .execute(&mut *conn)
             .await?;
-            // A claim that added no entry has no range.
+            // A claim that added no entry has no range. One whose start is
+            // another claim's leaves that one there, and says so.
             if e.range.count > 0 {
-                sqlx::query(
-                    "INSERT INTO entry_ranges \
-                        (raffle_id, range_start, wallet, range_count, bonus_entries, \
-                         signature, event_index, slot) \
-                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
-                     ON CONFLICT (raffle_id, range_start) DO NOTHING",
+                taken = sqlx::query_scalar(
+                    "WITH added AS ( \
+                        INSERT INTO entry_ranges \
+                            (raffle_id, range_start, wallet, range_count, bonus_entries, \
+                             signature, event_index, slot) \
+                        VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
+                        ON CONFLICT (raffle_id, range_start) DO NOTHING \
+                        RETURNING 1) \
+                     SELECT slot FROM entry_ranges \
+                      WHERE raffle_id = $1 AND range_start = $2 \
+                        AND (signature <> $6 OR event_index <> $7) \
+                        AND NOT EXISTS (SELECT 1 FROM added)",
                 )
                 .bind(id)
                 .bind(i64::from(e.range.start))
@@ -1318,7 +1344,7 @@ async fn apply_to(conn: &mut PgConnection, id: i64, at: &At, event: &Event) -> s
                 .bind(&at.signature)
                 .bind(at.event_index)
                 .bind(at.slot)
-                .execute(&mut *conn)
+                .fetch_optional(&mut *conn)
                 .await?;
             }
             sqlx::query(
@@ -1513,7 +1539,7 @@ async fn apply_to(conn: &mut PgConnection, id: i64, at: &At, event: &Event) -> s
         | Event::PrizeAllowlisted(_)
         | Event::PrizeDelisted(_) => unreachable!("the caller folds raffle events only"),
     }
-    Ok(())
+    Ok(taken)
 }
 
 /// The raffle `created` describes, as it is before anything happens to it.

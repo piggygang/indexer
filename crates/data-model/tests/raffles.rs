@@ -3350,6 +3350,86 @@ async fn a_late_cleanup_gives_back_the_range_its_absence_doubled(pool: PgPool) {
     }
 }
 
+/// A claim of the reuse slot taken for the new raffle, because the old
+/// raffle's cleanup is missing, meets the new raffle's own first claim at
+/// the same start in a later slot: the range written first keeps the start,
+/// and both raffles are marked, since either could be missing a claim. The
+/// late cleanup places both again.
+#[sqlx::test]
+#[ignore = "needs DATABASE_URL"]
+async fn a_claim_that_meets_its_start_taken_in_a_later_slot_marks_both_raffles(pool: PgPool) {
+    let log = [
+        tx(
+            3,
+            25,
+            vec![
+                other(),
+                reclaimed(RaffleState::Cancelled),
+                closed(),
+                second(4, 2),
+            ],
+        ),
+        tx(4, 25, vec![claimed(21, 0, 1, 31)]),
+        tx(5, 27, vec![claimed(22, 0, 1, 32)]),
+    ];
+    let cleanup = tx(6, 25, vec![entries_closed(&[21], &[31])]);
+    let ranges = |pool: PgPool| async move {
+        sqlx::query_as::<_, (String, i64, String)>(
+            "SELECT r.title, g.range_start, g.wallet \
+               FROM entry_ranges g JOIN raffles r ON r.id = g.raffle_id \
+              ORDER BY r.created_slot, r.created_signature, g.range_start",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap()
+    };
+    let mut expected = None;
+    for order in rotations(log.len()) {
+        clear(&pool).await;
+        record_all(&pool, &unentered().iter().collect::<Vec<_>>()).await;
+        record_all(&pool, &order.iter().map(|&i| &log[i]).collect::<Vec<_>>()).await;
+        settle(&pool).await;
+        assert_eq!(
+            ranges(pool.clone()).await,
+            [("second".to_string(), 0, pk(21))],
+            "{order:?}"
+        );
+        assert_eq!(
+            ends(&pool).await,
+            [
+                end(
+                    "first",
+                    "cancelled",
+                    Some(("other", 51)),
+                    Some(1),
+                    true,
+                    true,
+                ),
+                end("second", "active", None, None, false, true),
+            ],
+            "{order:?}"
+        );
+        let rows = snapshot(&pool, false).await;
+        raffles::rebuild(&pool, &pk(RAFFLE)).await.unwrap();
+        assert_eq!(snapshot(&pool, false).await, rows, "{order:?}");
+        match &expected {
+            None => expected = Some(rows),
+            Some(expected) => assert_eq!(&rows, expected, "{order:?}"),
+        }
+        record(&pool, &cleanup).await;
+        settle(&pool).await;
+        assert_eq!(
+            ranges(pool.clone()).await,
+            [
+                ("first".to_string(), 0, pk(21)),
+                ("second".into(), 0, pk(22)),
+            ],
+            "{order:?}"
+        );
+        assert!(ends(&pool).await.iter().all(|end| !end.6), "{order:?}");
+    }
+}
+
 /// A raffle kept open by a slot that reused its address twice, with no
 /// close in the slot that reuses it again, closed earlier, and its entry
 /// accounts with it: a cleanup there of an account it held open in the log
