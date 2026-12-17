@@ -34,14 +34,13 @@
 --     own slot (the event ran before that close), and is an orphan otherwise;
 --     a close in the newest one's creating slot is the previous raffle's if
 --     that one is open. A raffle that ended (cancelled, or its prize gone) in
---     an earlier slot takes no claim, draw, cancel or prize event either, nor
---     a cleanup naming entry accounts it does not hold open (its claims all
---     came before it ended): that event is an orphan, a later raffle's whose
---     create has not arrived, and so is every event of a later slot than that
---     orphan, until a create is folded. So a close or a create that never
---     arrives takes nothing from the next raffle. A close names only the
---     address: one that a raffle that ended could take is its until an older
---     event of the next raffle's arrives, which flags the address. A create
+--     an earlier slot takes no claim, draw, cancel or prize event either:
+--     that event is an orphan, a later raffle's whose create has not arrived,
+--     and so is every event of a later slot than that orphan, until a create
+--     is folded. So a close or a create that never arrives takes nothing from
+--     the next raffle. A cleanup or a close that a raffle that ended could
+--     take is its until an older event of the next raffle's arrives, which
+--     flags the address: nothing in either tells the two apart. A create
 --     that would change where stored events belong (orphans at its address,
 --     or another raffle's events applied in its slot) is left to the
 --     rebuild, so the result never depends on the order of arrival.

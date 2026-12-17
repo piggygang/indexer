@@ -1015,15 +1015,14 @@ async fn the_next_raffles_cleanup_waits_for_its_create(pool: PgPool) {
 }
 
 /// The next raffle's cleanup or close can arrive before anything of its
-/// own that is older. A raffle that ended in an earlier slot had every claim
-/// before it, so a cleanup naming entry accounts it does not hold open is
-/// not its: it waits, and so does everything after it. A close names only
-/// the address, so the raffle that ended takes it, as its own late close
-/// would be; the next raffle's older events, when they arrive, flag the
+/// own that is older. Nothing in either tells it from the ended raffle's own
+/// late cleanup or close without refusing some of those (a claim of its that
+/// is missing, or the slot that reused the address), so the ended raffle
+/// takes it; the next raffle's older events, when they arrive, flag the
 /// address, and the rebuild gives it back.
 #[sqlx::test]
 #[ignore = "needs DATABASE_URL"]
-async fn the_next_raffles_cleanup_or_close_arriving_first_is_not_kept(pool: PgPool) {
+async fn the_next_raffles_cleanup_or_close_arriving_first_is_given_back(pool: PgPool) {
     let first = [
         tx(1, 10, vec![created("first")]),
         tx(2, 11, vec![claimed(20, 0, 1, 30)]),
@@ -1044,7 +1043,7 @@ async fn the_next_raffles_cleanup_or_close_arriving_first_is_not_kept(pool: PgPo
         tx(11, 34, vec![reclaimed(RaffleState::Cancelled)]),
     ];
     // Each names an account the first raffle does not hold open: wallet 20's
-    // position there closed at 14, and the rest it never had.
+    // position there closed at 14, and the NFTs it never had.
     let cleanups = [
         tx(12, 35, vec![entries_closed(&[20], &[])]),
         tx(13, 35, vec![entries_closed(&[], &[31, 32])]),
@@ -1064,8 +1063,8 @@ async fn the_next_raffles_cleanup_or_close_arriving_first_is_not_kept(pool: PgPo
     }
     let expected = snapshot(&pool, false).await;
 
-    // Cleanup first: each waits, on a clean address, and the first raffle
-    // keeps its own cleanup alone.
+    // Cleanup first: the first raffle takes it, as it would its own, until
+    // the next raffle's claim, older, flags the address.
     for cleanup in &cleanups {
         clear(&pool).await;
         record_all(&pool, &first.iter().collect::<Vec<_>>()).await;
@@ -1073,22 +1072,21 @@ async fn the_next_raffles_cleanup_or_close_arriving_first_is_not_kept(pool: PgPo
         let recorded = record(&pool, cleanup).await;
         assert_eq!(
             (recorded.applied, recorded.deferred),
-            (0, 1),
+            (1, 0),
             "{}",
             cleanup.signature
         );
+        assert_ne!(snapshot(&pool, false).await, before);
+        let recorded = record(&pool, &second_claims[0]).await;
+        assert_eq!(recorded.flagged, [pk(RAFFLE)]);
         settle(&pool).await;
         assert_eq!(snapshot(&pool, false).await, before);
-        // The close after it waits too.
-        let recorded = record(&pool, &second_close).await;
-        assert_eq!((recorded.applied, recorded.deferred), (0, 1));
-        settle(&pool).await;
-        assert_eq!(raffles_at(&pool).await, [("cancelled".into(), 1, false)]);
         // The rest, late, settles to the history in order.
         let mut rest: Vec<&Transaction> = vec![&first_close, &second_create];
-        rest.extend(&second_claims);
+        rest.push(&second_claims[1]);
         rest.extend(&second_end);
         rest.extend(cleanups.iter().filter(|c| c.signature != cleanup.signature));
+        rest.push(&second_close);
         record_all(&pool, &rest).await;
         settle(&pool).await;
         assert_eq!(snapshot(&pool, false).await, expected);
@@ -1115,6 +1113,121 @@ async fn the_next_raffles_cleanup_or_close_arriving_first_is_not_kept(pool: PgPo
     record_all(&pool, &rest).await;
     settle(&pool).await;
     assert_eq!(snapshot(&pool, false).await, expected);
+}
+
+/// A raffle whose claim is missing still takes its own cleanup and close,
+/// so a gap costs only that claim until it arrives.
+#[sqlx::test]
+#[ignore = "needs DATABASE_URL"]
+async fn a_missing_claim_holds_back_nothing_else_of_its_raffle(pool: PgPool) {
+    let missing = tx(3, 12, vec![claimed(22, 1, 1, 32)]);
+    let rest = [
+        tx(1, 10, vec![created("first")]),
+        tx(2, 11, vec![claimed(20, 0, 1, 30)]),
+        tx(4, 13, vec![cancelled()]),
+        tx(5, 14, vec![reclaimed(RaffleState::Cancelled)]),
+        tx(6, 15, vec![entries_closed(&[20, 22], &[30, 32])]),
+        tx(7, 16, vec![closed()]),
+    ];
+    for recorded in record_all(&pool, &rest.iter().collect::<Vec<_>>()).await {
+        assert_eq!((recorded.applied, recorded.deferred), (1, 0));
+    }
+    assert_eq!(raffles_at(&pool).await, [("cancelled".into(), 1, true)]);
+    // The claim, late, is placed by the rebuild, as the history in order has
+    // it.
+    let recorded = record(&pool, &missing).await;
+    assert_eq!(recorded.flagged, [pk(RAFFLE)]);
+    settle(&pool).await;
+    assert_eq!(raffles_at(&pool).await, [("cancelled".into(), 2, true)]);
+    let settled = snapshot(&pool, false).await;
+    clear(&pool).await;
+    let mut whole: Vec<&Transaction> = rest.iter().collect();
+    whole.insert(2, &missing);
+    record_all(&pool, &whole).await;
+    assert_eq!(snapshot(&pool, false).await, settled);
+}
+
+/// The slot that closes one raffle and creates the next gives that slot's
+/// cleanup to the new raffle, and a claim of the new raffle in that slot
+/// keeps it. The new raffle's own cleanup and close, later, still count.
+#[sqlx::test]
+#[ignore = "needs DATABASE_URL"]
+async fn the_reuse_slots_cleanup_leaves_the_new_raffles_own_to_count(pool: PgPool) {
+    let before = [
+        tx(1, 10, vec![created("first")]),
+        tx(2, 11, vec![claimed(20, 0, 1, 30)]),
+        tx(3, 12, vec![cancelled()]),
+        tx(4, 13, vec![reclaimed(RaffleState::Cancelled)]),
+    ];
+    let slot = [
+        tx(5, 25, vec![entries_closed(&[20], &[30])]),
+        tx(6, 25, vec![closed()]),
+        tx(7, 25, vec![created("second")]),
+        tx(8, 25, vec![claimed(20, 0, 2, 30)]),
+    ];
+    let after = [
+        tx(9, 27, vec![cancelled()]),
+        tx(10, 28, vec![reclaimed(RaffleState::Cancelled)]),
+        tx(11, 35, vec![entries_closed(&[20], &[30])]),
+        tx(12, 36, vec![closed()]),
+    ];
+    let second_closes = || async {
+        let rows: Vec<(String, Option<i64>)> = sqlx::query_as(
+            "SELECT 'position', p.closed_slot FROM entry_positions p \
+               JOIN raffles r ON r.id = p.raffle_id WHERE r.title = 'second' \
+             UNION ALL \
+             SELECT 'receipt', t.closed_slot FROM entry_receipts t \
+               JOIN raffles r ON r.id = t.raffle_id WHERE r.title = 'second' \
+             ORDER BY 1",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        rows
+    };
+    let mut orders = Vec::new();
+    for a in 0..4 {
+        for b in 0..4 {
+            for c in 0..4 {
+                for d in 0..4 {
+                    let order = [a, b, c, d];
+                    if (0..4).all(|i| order.contains(&i)) {
+                        orders.push(order);
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(orders.len(), 24);
+    let mut expected = None;
+    for order in orders {
+        clear(&pool).await;
+        record_all(&pool, &before.iter().collect::<Vec<_>>()).await;
+        record_all(&pool, &order.map(|i| &slot[i])).await;
+        settle(&pool).await;
+        let recorded = record_all(&pool, &after.iter().collect::<Vec<_>>()).await;
+        assert!(
+            recorded.iter().all(|r| r.applied == 1 && r.deferred == 0),
+            "{order:?}"
+        );
+        assert_eq!(
+            second_closes().await,
+            [("position".into(), Some(35)), ("receipt".into(), Some(35))],
+            "{order:?}"
+        );
+        assert_eq!(
+            raffles_at(&pool).await,
+            [("cancelled".into(), 1, true), ("cancelled".into(), 2, true),],
+            "{order:?}"
+        );
+        let rows = snapshot(&pool, false).await;
+        raffles::rebuild(&pool, &pk(RAFFLE)).await.unwrap();
+        assert_eq!(snapshot(&pool, false).await, rows, "{order:?}");
+        match &expected {
+            None => expected = Some(rows),
+            Some(expected) => assert_eq!(&rows, expected, "{order:?}"),
+        }
+    }
 }
 
 /// A raffle that ended in an earlier slot, by its cancel or by its prize
