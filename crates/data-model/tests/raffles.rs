@@ -2777,6 +2777,22 @@ async fn the_reuse_slots_entries_go_by_their_ranges_and_accounts(pool: PgPool) {
             settle(&pool).await;
             assert_eq!(ends(&pool).await, want, "{case} {order:?}");
             assert_eq!(positions(&pool).await, held, "{case} {order:?}");
+            // Every claim here enters wallet n with NFT n + 10, and every
+            // cleanup closes both: each receipt is where its position is.
+            let mut by_wallet: Vec<_> = receipts(&pool)
+                .await
+                .into_iter()
+                .map(|(title, nft, closed)| {
+                    let wallet = (20..30)
+                        .find(|&w| pk(w + 10) == nft)
+                        .expect("an NFT n + 10");
+                    (title, pk(wallet), closed)
+                })
+                .collect();
+            let mut want_held = held.clone();
+            by_wallet.sort();
+            want_held.sort();
+            assert_eq!(by_wallet, want_held, "{case} {order:?}");
             let rows = snapshot(&pool, false).await;
             raffles::rebuild(&pool, &pk(RAFFLE)).await.unwrap();
             assert_eq!(snapshot(&pool, false).await, rows, "{case} {order:?}");
@@ -2882,14 +2898,8 @@ async fn the_claims_of_one_transaction_in_the_reuse_slot_are_one_raffles(pool: P
         tx(8, 25, vec![entries_closed(&[22, 23], &[32, 33])]),
         tx(9, 25, vec![other()]),
     ];
-    // Each rotation of the slot, in order and reversed.
-    let n = slot.len();
-    let orders = (0..n).flat_map(|k| {
-        let rotated: Vec<usize> = (0..n).map(|i| (i + k) % n).collect();
-        [rotated.clone(), rotated.into_iter().rev().collect()]
-    });
     let mut expected = None;
-    for order in orders {
+    for order in rotations(slot.len()) {
         clear(&pool).await;
         record_all(&pool, &unentered().iter().collect::<Vec<_>>()).await;
         record_all(&pool, &order.iter().map(|&i| &slot[i]).collect::<Vec<_>>()).await;
@@ -2905,6 +2915,16 @@ async fn the_claims_of_one_transaction_in_the_reuse_slot_are_one_raffles(pool: P
         assert_ne!(of(21), of(22), "{order:?}");
         assert_eq!(held.len(), 4, "{order:?}");
         assert!(held.iter().all(|(_, _, closed)| *closed), "{order:?}");
+        // Each receipt is closed on the raffle its claim went to.
+        let receipts = receipts(&pool).await;
+        assert_eq!(receipts.len(), 4, "{order:?}");
+        for (nft, wallet) in [(31, 21), (32, 22), (33, 23), (34, 24)] {
+            let receipt = receipts
+                .iter()
+                .find(|(_, held, _)| *held == pk(nft))
+                .map(|(title, _, closed)| (title.clone(), *closed));
+            assert_eq!(receipt, of(wallet), "{nft} {order:?}");
+        }
         let ranges: Vec<(String, i64, i16)> = sqlx::query_as(
             "SELECT r.title, g.range_start, g.range_count \
                FROM entry_ranges g JOIN raffles r ON r.id = g.raffle_id \
@@ -3141,9 +3161,10 @@ async fn a_raffle_that_closed_earlier_keeps_no_entry_account_open_after(pool: Pg
                 with_prize(created("third"), 5, 1),
             ],
         ),
-        tx(5, 25, vec![other(), returned(5, 1)]),
-        // The third raffle's claim; its cleanup and close are not in the log.
+        // The third raffle's claim, and then its cancel and its prize going
+        // back; its cleanup and close are not in the log.
         tx(11, 27, vec![claimed(22, 0, 1, 32)]),
+        tx(5, 28, vec![other(), returned(5, 1)]),
     ];
     // The new raffle claims the same position or the same receipt again,
     // and cleans up only that one.
