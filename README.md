@@ -683,9 +683,12 @@ short:
   commutes within a slot (counts only grow, the state only moves forward,
   once-only events keep the first), and a slot's events are applied as they
   come in any order.
-- **A raffle is its creating transaction, not its address**: a closed
-  raffle's address can hold a new raffle of the same creator and nonce. The
-  closed one keeps its rows.
+- **A raffle is the event that created it, not its address**: a closed
+  raffle's address can hold a new raffle of the same creator and nonce, and
+  one transaction can create several raffles. The closed one keeps its rows.
+  A create that would move events already folded (orphans at its address,
+  or another raffle's events in its slot) waits for the rebuild, so the
+  result never depends on the order of arrival.
 - **The config, the creator registry and the prize allowlist are not
   folded** — two changes in one slot do not commute. Their events flag
   `raffle_mirror`, and `raffles::mirror::replace` writes all three from one

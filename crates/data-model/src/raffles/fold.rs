@@ -22,7 +22,10 @@
 //! orphan: the caller flags the address, and the rebuild that follows places
 //! it once its create is in the log. (A raffle closed and another created at
 //! its address in one slot leave that slot's other events ambiguous: they go
-//! to the new one. The program allows it; nothing in the events orders it.)
+//! to the new one. The program allows it; nothing in the events orders it.
+//! The writer leaves such a create to the rebuild, and so a create at an
+//! address holding orphans, so that the answer never depends on the order
+//! the events arrived in.)
 
 use chrono::{DateTime, Utc};
 use sqlx::PgConnection;
@@ -62,7 +65,7 @@ pub(crate) async fn instances(
     let rows: Vec<(i64, Option<i64>)> = sqlx::query_as(
         "SELECT id, closed_slot \
            FROM raffles WHERE address = $1 \
-          ORDER BY created_slot, created_signature",
+          ORDER BY created_slot, created_signature, created_event_index",
     )
     .bind(address)
     .fetch_all(conn)
@@ -353,9 +356,8 @@ async fn create(
              rules_hash, rules_uri, title, description) \
          VALUES ($1, $2, $3, $4, $5, $6, $7::numeric, $8, $9, $10, $11::numeric, $12, $13, \
                  $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25) \
-         ON CONFLICT (created_signature) DO UPDATE SET \
+         ON CONFLICT (created_signature, created_event_index) DO UPDATE SET \
             address = EXCLUDED.address, \
-            created_event_index = EXCLUDED.created_event_index, \
             created_slot = EXCLUDED.created_slot, \
             created_block_time = EXCLUDED.created_block_time, \
             creator = EXCLUDED.creator, \

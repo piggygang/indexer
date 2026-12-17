@@ -26,10 +26,14 @@
 --     first and its closes last, and sorts the rest by signature and
 --     event_index only to be deterministic.
 --   * A raffle's address names a new raffle once the old one is closed, so a
---     raffle is identified by the transaction that created it, never by its
---     address alone. A close closes the oldest open raffle at its address, and
+--     raffle is identified by the event that created it (signature and event
+--     index: one transaction can create several), never by its address
+--     alone. A close closes the oldest open raffle at its address, and
 --     every other event belongs to the newest open one, or to the newest if it
---     closed in the event's own slot (the event ran before that close).
+--     closed in the event's own slot (the event ran before that close). A
+--     create that would change where stored events belong (orphans at its
+--     address, or another raffle's events applied in its slot) is left to the
+--     rebuild, so the result never depends on the order of arrival.
 --   * The config and the two registries are NOT folded: their state moves both
 --     ways, and two changes in one slot do not commute. Their events flag the
 --     mirror (`raffle_mirror`), and a read of the accounts replaces it.
@@ -137,8 +141,9 @@ CREATE TRIGGER raffle_events_append_only
 CREATE TABLE raffles (
     id                   bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     address              text COLLATE "C" NOT NULL REFERENCES raffle_addresses (address),
-    -- What tells two raffles at one address apart.
-    created_signature    text COLLATE "C" NOT NULL UNIQUE CHECK (is_signature(created_signature)),
+    -- The `RaffleCreated` event, which tells two raffles at one address apart.
+    -- Its index is part of it: one transaction can create several raffles.
+    created_signature    text COLLATE "C" NOT NULL CHECK (is_signature(created_signature)),
     created_event_index  integer NOT NULL CHECK (created_event_index >= 0),
     created_slot         bigint NOT NULL CHECK (created_slot >= 0),
     created_block_time   timestamptz NOT NULL,
@@ -211,6 +216,7 @@ CREATE TABLE raffles (
     updated_at           timestamptz NOT NULL DEFAULT now(),
 
     -- Only shapes that hold whatever order a slot's events arrive in.
+    CONSTRAINT raffles_created UNIQUE (created_signature, created_event_index),
     CONSTRAINT raffles_cancel_shape CHECK (cancel_reason IS NULL OR state = 'cancelled'),
     CONSTRAINT raffles_cancelled_by_shape
         CHECK ((cancel_reason IS NULL) = (cancelled_by IS NULL)

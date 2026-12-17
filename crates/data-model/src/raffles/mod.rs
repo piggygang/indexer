@@ -66,7 +66,9 @@ pub struct Recorded {
     /// New events the projections show.
     pub applied: usize,
     /// New events stored and not applied, their addresses flagged for a
-    /// rebuild: out of order, or with no raffle to belong to yet.
+    /// rebuild: out of order, with no raffle to belong to yet, or a create
+    /// that changes where stored events belong (orphans at its address, or
+    /// another raffle's events in its slot).
     pub deferred: usize,
     /// Addresses this call flagged for a rebuild.
     pub flagged: Vec<String>,
@@ -203,6 +205,26 @@ pub async fn record(pool: &PgPool, transaction: &Transaction) -> Result<Recorded
         .fetch_optional(&mut *tx)
         .await?;
         if inserted.is_none() {
+            // Not in the read above: a writer of the same signature stored it
+            // since, and the insert waited for it to commit. The same event is
+            // a redelivery; another is a contradiction, and nothing of this
+            // reading is written.
+            if !stored.contains_key(&(logged.index as i32)) {
+                let (name, data): (String, Value) = sqlx::query_as(
+                    "SELECT name, data FROM raffle_events \
+                      WHERE signature = $1 AND event_index = $2",
+                )
+                .bind(&transaction.signature)
+                .bind(logged.index as i32)
+                .fetch_one(&mut *tx)
+                .await?;
+                if name != logged.event.name() || data != logged.event.data() {
+                    return Ok(Recorded {
+                        contradicted: Some(logged.index),
+                        ..Recorded::default()
+                    });
+                }
+            }
             recorded.redelivered += 1;
             continue;
         }
@@ -223,7 +245,19 @@ pub async fn record(pool: &PgPool, transaction: &Transaction) -> Result<Recorded
                 raffles.insert(address, known);
             }
             let known = raffles.get_mut(address).expect("just read");
-            fold::apply(&mut tx, address, &at(logged.index), &logged.event, known).await?
+            // A create the rebuild has to place, because it changes where
+            // events already stored belong: the address holds orphans it may
+            // be theirs, or another raffle there has events applied in this
+            // slot, whose order against the create is unknown. Folding it here
+            // would make the result depend on the order of arrival.
+            let replaces = matches!(logged.event, Event::RaffleCreated(_))
+                && (state.orphans > 0
+                    || (!known.is_empty() && state.applied_slot == Some(transaction.slot)));
+            if replaces {
+                Applied::Orphan
+            } else {
+                fold::apply(&mut tx, address, &at(logged.index), &logged.event, known).await?
+            }
         } else {
             // Stored, and left for the rebuild like an orphan.
             Applied::Orphan
@@ -283,6 +317,8 @@ pub async fn record(pool: &PgPool, transaction: &Transaction) -> Result<Recorded
 struct AddressState {
     applied_slot: Option<i64>,
     dirty: bool,
+    /// Events the last rebuild found no raffle for.
+    orphans: i32,
     /// An event was applied, so `applied_slot` moved.
     advanced: bool,
 }
@@ -299,8 +335,8 @@ async fn lock(
             .execute(&mut *conn)
             .await?;
     }
-    let rows: Vec<(String, Option<i64>, bool)> = sqlx::query_as(
-        "SELECT address, applied_slot, dirty FROM raffle_addresses \
+    let rows: Vec<(String, Option<i64>, bool, i32)> = sqlx::query_as(
+        "SELECT address, applied_slot, dirty, orphan_events FROM raffle_addresses \
           WHERE address = ANY($1::text[]) ORDER BY address FOR UPDATE",
     )
     .bind(addresses)
@@ -308,10 +344,11 @@ async fn lock(
     .await?;
     Ok(rows
         .into_iter()
-        .map(|(address, applied_slot, dirty)| {
+        .map(|(address, applied_slot, dirty, orphans)| {
             let state = AddressState {
                 applied_slot,
                 dirty,
+                orphans,
                 advanced: false,
             };
             (address, state)
@@ -376,21 +413,30 @@ pub async fn rebuild(pool: &PgPool, address: &str) -> Result<Rebuilt, RecordErro
     }
 
     let mut instances = Vec::new();
-    let mut created = Vec::new();
+    // The creates replayed, by their events: what the raffles kept are.
+    let mut created_signatures = Vec::new();
+    let mut created_indexes = Vec::new();
     let mut orphans = 0;
     for (at, event) in &events {
         if let Applied::Orphan = fold::apply(&mut tx, address, at, event, &mut instances).await? {
             orphans += 1;
         }
         if let Event::RaffleCreated(_) = event {
-            created.push(at.signature.clone());
+            created_signatures.push(at.signature.clone());
+            created_indexes.push(at.event_index);
         }
     }
-    sqlx::query("DELETE FROM raffles WHERE address = $1 AND created_signature <> ALL($2::text[])")
-        .bind(address)
-        .bind(&created)
-        .execute(&mut *tx)
-        .await?;
+    sqlx::query(
+        "DELETE FROM raffles r WHERE address = $1 \
+            AND NOT EXISTS (SELECT 1 FROM unnest($2::text[], $3::integer[]) AS c (signature, index) \
+                             WHERE c.signature = r.created_signature \
+                               AND c.index = r.created_event_index)",
+    )
+    .bind(address)
+    .bind(&created_signatures)
+    .bind(&created_indexes)
+    .execute(&mut *tx)
+    .await?;
 
     let newest = events.iter().map(|(at, _)| at.slot).max();
     sqlx::query(

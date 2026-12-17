@@ -43,8 +43,13 @@ fn rules() -> [MembershipRule; 3] {
 }
 
 fn created(title: &str) -> Event {
+    created_for(RAFFLE, title)
+}
+
+/// A raffle created at `raffle`'s address.
+fn created_for(raffle: u8, title: &str) -> Event {
     Event::RaffleCreated(RaffleCreated {
-        raffle: pk(RAFFLE),
+        raffle: pk(raffle),
         creator: pk(CREATOR),
         nonce: 7,
         created_by_authority: false,
@@ -216,22 +221,23 @@ async fn snapshot(pool: &PgPool, with_times: bool) -> Vec<String> {
     let queries = [
         format!(
             "SELECT 'raffle ' || (to_jsonb(r) - ARRAY[{drop}])::text \
-               FROM raffles r ORDER BY created_signature"
+               FROM raffles r ORDER BY created_signature, created_event_index"
         ),
-        "SELECT 'position ' || r.created_signature || ' ' || (to_jsonb(p) - 'raffle_id')::text \
+        "SELECT 'position ' || r.created_signature || '#' || r.created_event_index || ' ' || (to_jsonb(p) - 'raffle_id')::text \
            FROM entry_positions p JOIN raffles r ON r.id = p.raffle_id \
-          ORDER BY r.created_signature, p.wallet"
+          ORDER BY r.created_signature, r.created_event_index, p.wallet"
             .into(),
-        "SELECT 'range ' || r.created_signature || ' ' || (to_jsonb(g) - 'raffle_id')::text \
+        "SELECT 'range ' || r.created_signature || '#' || r.created_event_index || ' ' || (to_jsonb(g) - 'raffle_id')::text \
            FROM entry_ranges g JOIN raffles r ON r.id = g.raffle_id \
-          ORDER BY r.created_signature, g.range_start"
+          ORDER BY r.created_signature, r.created_event_index, g.range_start"
             .into(),
-        "SELECT 'receipt ' || r.created_signature || ' ' || (to_jsonb(t) - 'raffle_id')::text \
+        "SELECT 'receipt ' || r.created_signature || '#' || r.created_event_index || ' ' || (to_jsonb(t) - 'raffle_id')::text \
            FROM entry_receipts t JOIN raffles r ON r.id = t.raffle_id \
-          ORDER BY r.created_signature, t.nft"
+          ORDER BY r.created_signature, r.created_event_index, t.nft"
             .into(),
-        "SELECT 'winner ' || r.created_signature || ' ' || (to_jsonb(w) - 'raffle_id')::text \
-           FROM winners w JOIN raffles r ON r.id = w.raffle_id ORDER BY r.created_signature"
+        "SELECT 'winner ' || r.created_signature || '#' || r.created_event_index || ' ' || (to_jsonb(w) - 'raffle_id')::text \
+           FROM winners w JOIN raffles r ON r.id = w.raffle_id \
+          ORDER BY r.created_signature, r.created_event_index"
             .into(),
     ];
     let mut rows = Vec::new();
@@ -247,7 +253,7 @@ async fn snapshot(pool: &PgPool, with_times: bool) -> Vec<String> {
 async fn raffles_at(pool: &PgPool) -> Vec<(String, i64, bool)> {
     sqlx::query_as(
         "SELECT state, total_entries, closed_signature IS NOT NULL FROM raffles \
-          WHERE address = $1 ORDER BY created_slot, created_signature",
+          WHERE address = $1 ORDER BY created_slot, created_signature, created_event_index",
     )
     .bind(pk(RAFFLE))
     .fetch_all(pool)
@@ -420,14 +426,16 @@ async fn events_of_one_slot_commute(pool: PgPool) {
         tx(9, 30, vec![entries_closed(&[20], &[30])]),
         tx(10, 30, vec![closed()]),
     ];
-    for life in [&cancelling[..], &drawing[..]] {
+    // Every event of the cancelling group is in one slot, so all of it turns
+    // around; the drawing group's claim is a slot earlier and stays first.
+    for (life, fixed) in [(&cancelling[..], 0), (&drawing[..], 1)] {
         let mut snapshots = Vec::new();
         for reversed in [false, true] {
             clear(&pool).await;
             record(&pool, &create).await;
             let mut arrivals: Vec<&Transaction> = life.iter().collect();
             if reversed {
-                arrivals[1..].reverse();
+                arrivals[fixed..].reverse();
             }
             let recorded = record_all(&pool, &arrivals).await;
             assert!(recorded.iter().all(|r| r.deferred == 0 && r.applied == 1));
@@ -455,9 +463,9 @@ async fn a_reused_address_is_another_raffle(pool: PgPool) {
         tx(4, 13, vec![reclaimed(RaffleState::Cancelled)]),
         tx(5, 14, vec![entries_closed(&[20], &[30])]),
         tx(6, 15, vec![closed()]),
-        // The second raffle, created in the slot the first one closed in.
-        tx(7, 15, vec![created("second")]),
-        tx(8, 16, vec![claimed(21, 0, 3, 30)]),
+        // The second raffle, at the address the first one freed.
+        tx(7, 17, vec![created("second")]),
+        tx(8, 18, vec![claimed(21, 0, 3, 30)]),
     ];
     let in_order: Vec<&Transaction> = life.iter().collect();
     let recorded = record_all(&pool, &in_order).await;
@@ -490,20 +498,198 @@ async fn a_reused_address_is_another_raffle(pool: PgPool) {
     assert_eq!(after, ids);
     assert_eq!(snapshot(&pool, false).await, expected_rows);
 
-    // The second create before the first close, in their shared slot.
-    clear(&pool).await;
-    let mut arrivals = in_order.clone();
-    arrivals.swap(5, 6);
-    let recorded = record_all(&pool, &arrivals).await;
-    assert!(recorded.iter().all(|r| r.deferred == 0));
-    assert_eq!(raffles_at(&pool).await, expected);
-    assert_eq!(snapshot(&pool, false).await, expected_rows);
-
     // Backwards, then rebuilt.
     clear(&pool).await;
     record_all(&pool, &in_order.iter().rev().copied().collect::<Vec<_>>()).await;
     settle(&pool).await;
     assert_eq!(snapshot(&pool, false).await, expected_rows);
+}
+
+/// One slot closes a raffle and creates the next at its address, and their
+/// order in it is unknown. Whatever order the slot's events arrive in, the
+/// result is the rebuild's: a create that would move events already folded
+/// waits for it.
+#[sqlx::test]
+#[ignore = "needs DATABASE_URL"]
+async fn a_slot_that_closes_a_raffle_and_creates_the_next_folds_one_way(pool: PgPool) {
+    let before = [
+        tx(1, 10, vec![created("first")]),
+        tx(2, 11, vec![claimed(20, 0, 1, 30)]),
+        tx(3, 12, vec![cancelled()]),
+        tx(4, 13, vec![reclaimed(RaffleState::Cancelled)]),
+    ];
+    let slot = [
+        tx(5, 20, vec![entries_closed(&[20], &[30])]),
+        tx(6, 20, vec![closed()]),
+        tx(7, 20, vec![created("second")]),
+        tx(8, 20, vec![claimed(21, 0, 3, 31)]),
+    ];
+    let mut orders = Vec::new();
+    for a in 0..4 {
+        for b in 0..4 {
+            for c in 0..4 {
+                for d in 0..4 {
+                    let order = [a, b, c, d];
+                    if (0..4).all(|i| order.contains(&i)) {
+                        orders.push(order);
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(orders.len(), 24);
+    let mut expected = None;
+    for order in orders {
+        clear(&pool).await;
+        record_all(&pool, &before.iter().collect::<Vec<_>>()).await;
+        record_all(&pool, &order.map(|i| &slot[i])).await;
+        settle(&pool).await;
+        let rows = snapshot(&pool, false).await;
+        let raffles = raffles_at(&pool).await;
+        assert_eq!(raffles.len(), 2, "{order:?}");
+        assert_eq!(raffles[0], ("cancelled".into(), 1, true), "{order:?}");
+        match &expected {
+            None => expected = Some(rows),
+            Some(expected) => assert_eq!(&rows, expected, "{order:?}"),
+        }
+    }
+}
+
+/// A claim that arrived before its create, with a rebuild between the two:
+/// the create, in the claim's slot, still places it.
+#[sqlx::test]
+#[ignore = "needs DATABASE_URL"]
+async fn a_create_arriving_after_a_rebuild_places_its_orphans(pool: PgPool) {
+    let recorded = record(&pool, &tx(2, 100, vec![claimed(20, 0, 2, 30)])).await;
+    assert_eq!((recorded.deferred, recorded.flagged.len()), (1, 1));
+    settle(&pool).await;
+    let orphans: i32 = sqlx::query_scalar("SELECT orphan_events FROM raffle_addresses")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(orphans, 1);
+
+    let recorded = record(&pool, &tx(1, 100, vec![created("late")])).await;
+    assert_eq!(recorded.deferred, 1);
+    assert_eq!(recorded.flagged, [pk(RAFFLE)]);
+    settle(&pool).await;
+    assert_eq!(raffles_at(&pool).await, [("active".into(), 2, false)]);
+    let orphans: i32 = sqlx::query_scalar("SELECT orphan_events FROM raffle_addresses")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(orphans, 0);
+
+    // With nothing left over, a create folds as it arrives.
+    let other = created_for(5, "elsewhere");
+    let recorded = record(&pool, &tx(3, 101, vec![other])).await;
+    assert_eq!((recorded.applied, recorded.deferred), (1, 0));
+}
+
+/// A transaction may create more than one raffle: each is a raffle of its
+/// own, kept apart by its event, and a rebuild of either address keeps both.
+#[sqlx::test]
+#[ignore = "needs DATABASE_URL"]
+async fn two_creates_in_one_transaction_are_two_raffles(pool: PgPool) {
+    let claim_at = |raffle: u8, wallet: u8| {
+        let Event::EntriesClaimed(mut claim) = claimed(wallet, 0, 1, wallet + 10) else {
+            unreachable!()
+        };
+        claim.raffle = pk(raffle);
+        Event::EntriesClaimed(claim)
+    };
+    let both = tx(1, 10, vec![created_for(5, "five"), created_for(6, "six")]);
+    let recorded = record(&pool, &both).await;
+    assert_eq!((recorded.inserted, recorded.applied), (2, 2));
+    record(&pool, &tx(2, 11, vec![claim_at(5, 20)])).await;
+    record(&pool, &tx(3, 11, vec![claim_at(6, 21)])).await;
+
+    let rows: Vec<(String, i32, i64)> = sqlx::query_as(
+        "SELECT address, created_event_index, total_entries FROM raffles ORDER BY address",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    let mut expected = vec![(pk(5), 0, 1), (pk(6), 1, 1)];
+    expected.sort();
+    assert_eq!(rows, expected);
+    let ids: Vec<i64> = sqlx::query_scalar("SELECT id FROM raffles ORDER BY id")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    let before = snapshot(&pool, false).await;
+
+    for raffle in [5, 6] {
+        let rebuilt = raffles::rebuild(&pool, &pk(raffle)).await.unwrap();
+        assert_eq!((rebuilt.raffles, rebuilt.orphans), (1, 0));
+    }
+    let after: Vec<i64> = sqlx::query_scalar("SELECT id FROM raffles ORDER BY id")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert_eq!(after, ids);
+    assert_eq!(snapshot(&pool, false).await, before);
+    // And delivering it again is still a redelivery of both.
+    let recorded = record(&pool, &both).await;
+    assert_eq!((recorded.redelivered, recorded.inserted), (2, 0));
+}
+
+/// Two writers of one signature that share no raffle: the second reads the
+/// log before the first commits, and its insert waits for that commit. A
+/// different event there is still a contradiction, and nothing of the
+/// second reading is written; the same event is a redelivery.
+#[sqlx::test]
+#[ignore = "needs DATABASE_URL"]
+async fn a_reading_racing_another_is_held_to_it(pool: PgPool) {
+    for (seed, same) in [(1u8, false), (2, true)] {
+        let first = tx(seed, 50, vec![creator_added(40)]);
+        let mut held = pool.begin().await.unwrap();
+        sqlx::query(
+            "INSERT INTO raffle_events \
+                (signature, event_index, slot, block_time, name, data, source) \
+             VALUES ($1, 0, 50, $2, $3, $4, 'live')",
+        )
+        .bind(sig(seed))
+        .bind(at(50))
+        .bind(first.events[0].event.name())
+        .bind(first.events[0].event.data())
+        .execute(&mut *held)
+        .await
+        .unwrap();
+
+        let index_0 = if same { 40 } else { 41 };
+        let second = tx(seed, 50, vec![creator_added(index_0), creator_added(42)]);
+        let racing = tokio::spawn({
+            let pool = pool.clone();
+            async move { raffles::record(&pool, &second).await }
+        });
+        // Long enough for the second writer to read the log and reach its
+        // insert; if it is slower, it reads the committed row instead, and
+        // the outcome is the same.
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        held.commit().await.unwrap();
+        let recorded = racing.await.unwrap().unwrap();
+
+        let stored: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM raffle_events WHERE signature = $1")
+                .bind(sig(seed))
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        if same {
+            assert_eq!((recorded.redelivered, recorded.inserted), (1, 1));
+            assert_eq!(stored, 2);
+        } else {
+            assert_eq!(
+                recorded,
+                Recorded {
+                    contradicted: Some(0),
+                    ..Recorded::default()
+                }
+            );
+            assert_eq!(stored, 1);
+        }
+    }
 }
 
 /// A raffle's state only moves forward, and the once-only events keep the

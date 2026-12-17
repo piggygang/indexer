@@ -349,7 +349,10 @@ impl Event {
                 check.pubkey("old_authority", &e.old_authority);
                 check.pubkey("new_authority", &e.new_authority);
             }
-            Event::CreatorAdded(e) => check.pubkey("wallet", &e.wallet),
+            Event::CreatorAdded(e) => {
+                check.pubkey("wallet", &e.wallet);
+                check.text("label", e.label.as_deref());
+            }
             Event::CreatorRemoved(e) => check.pubkey("wallet", &e.wallet),
             Event::PrizeAllowlisted(e) | Event::PrizeDelisted(e) => {
                 check.pubkey("address", &e.address)
@@ -364,6 +367,9 @@ impl Event {
                 check.bigint("draw_fee_lamports", e.draw_fee_lamports);
                 check.rules(&e.membership_rules);
                 check.bytes("rules_hash", &e.rules_hash, 32);
+                check.text("rules_uri", Some(&e.rules_uri));
+                check.text("title", Some(&e.title));
+                check.text("description", Some(&e.description));
             }
             Event::EntriesClaimed(e) => {
                 check.pubkey("raffle", &e.raffle);
@@ -477,6 +483,17 @@ impl Check {
         for rule in rules {
             self.pubkey("membership_rules.address", &rule.address);
             self.pubkey("membership_rules.update_authority", &rule.update_authority);
+            self.text("membership_rules.symbol", rule.symbol.as_deref());
+        }
+    }
+
+    /// Text Postgres can store: no U+0000, which neither `text` nor `jsonb`
+    /// takes, escaped or not.
+    fn text(&mut self, field: &str, value: Option<&str>) {
+        if value.is_some_and(|text| text.contains('\0')) {
+            self.fail(format!(
+                "{field} holds a U+0000, which Postgres cannot store"
+            ));
         }
     }
 }
@@ -610,6 +627,59 @@ mod tests {
             amount: 1,
         };
         assert!(Event::PrizeReclaimed(reclaim).validate().is_err());
+    }
+
+    #[test]
+    fn text_postgres_cannot_store_is_refused() {
+        let mut title = created();
+        title.title = "a\0b".into();
+        let error = Event::RaffleCreated(title).validate().unwrap_err();
+        assert_eq!(
+            error.0,
+            "RaffleCreated: title holds a U+0000, which Postgres cannot store"
+        );
+        for field in ["rules_uri", "description"] {
+            let mut event = created();
+            match field {
+                "rules_uri" => event.rules_uri.push('\0'),
+                _ => event.description.push('\0'),
+            }
+            let error = Event::RaffleCreated(event).validate().unwrap_err();
+            assert!(error.0.contains(field), "{error}");
+        }
+        let mut symbol = created();
+        symbol.membership_rules[2].symbol = Some("P\0G".into());
+        assert!(Event::RaffleCreated(symbol).validate().is_err());
+        let settings = |symbol: Option<&str>| {
+            let mut rules = created().membership_rules;
+            rules[0].symbol = symbol.map(str::to_owned);
+            Event::ConfigUpdated(ConfigSettings {
+                authority: key(9),
+                paused: false,
+                membership_rules: rules,
+                entry_cap: 5,
+                full_gang_bonus: 1,
+                min_duration: 60,
+                max_duration: 86_400,
+            })
+        };
+        assert!(settings(Some("\0")).validate().is_err());
+        let label = |label: Option<&str>| {
+            Event::CreatorAdded(CreatorAdded {
+                wallet: key(9),
+                label: label.map(str::to_owned),
+            })
+        };
+        assert!(label(Some("x\0")).validate().is_err());
+
+        // Ordinary text, empty text and no text at all are fine.
+        assert_eq!(settings(None).validate(), Ok(()));
+        assert_eq!(settings(Some("PSG")).validate(), Ok(()));
+        assert_eq!(label(None).validate(), Ok(()));
+        assert_eq!(label(Some("Piggy ✨")).validate(), Ok(()));
+        let mut empty = created();
+        empty.description = String::new();
+        assert_eq!(Event::RaffleCreated(empty).validate(), Ok(()));
     }
 
     #[test]

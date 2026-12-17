@@ -220,6 +220,25 @@ async fn scalar_i64(pool: &PgPool, query: &str, address: &str) -> i64 {
         .unwrap_or_else(|e| panic!("{query}: {e}"))
 }
 
+/// The program reads no text, so a title can hold what Postgres can't store:
+/// the raffle is kept, with the character replaced, rather than refused.
+#[test]
+fn a_create_with_a_nul_in_its_text_is_kept() {
+    let fixtures = Fixtures::load();
+    let Event::RaffleCreated(mut created) = fixtures.event("create_raffle") else {
+        panic!("create_raffle emits RaffleCreated");
+    };
+    created.title.push('\0');
+    created.description = "\0".into();
+    let stored = projection::event(&Event::RaffleCreated(created)).unwrap();
+    assert_eq!(stored.validate(), Ok(()));
+    let indexer_data_model::raffles::Event::RaffleCreated(stored) = stored else {
+        panic!("a create");
+    };
+    assert!(stored.title.ends_with('\u{FFFD}'), "{:?}", stored.title);
+    assert_eq!(stored.description, "\u{FFFD}");
+}
+
 /// The scenario, in the order it ran: every raffle where it should be, and
 /// the draw verifiable from the rows alone.
 #[sqlx::test(migrations = "../data-model/migrations")]
@@ -287,16 +306,26 @@ async fn the_recordings_in_order_project_the_scenario(pool: PgPool) {
             1
         )
     );
-    // The ranges cover every entry once, and the winning entry is in one of
-    // the winner's: the draw, checked from the projection.
-    let covered = scalar_i64(
-        &pool,
-        "SELECT sum(range_count)::bigint FROM entry_ranges g JOIN raffles r ON r.id = g.raffle_id \
-          WHERE r.address = $1",
-        &token,
+    // The ranges cover every entry once, end to end from 0, and the winning
+    // entry is in one of the winner's: the draw, checked from the projection.
+    let ranges: Vec<(i64, i16)> = sqlx::query_as(
+        "SELECT g.range_start, g.range_count FROM entry_ranges g \
+           JOIN raffles r ON r.id = g.raffle_id \
+          WHERE r.address = $1 ORDER BY g.range_start",
     )
-    .await;
-    assert_eq!(covered, i64::from(drawn.total_entries));
+    .bind(&token)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert!(ranges.len() > 1, "{ranges:?}");
+    let end = ranges.iter().fold(0, |next, &(start, count)| {
+        assert_eq!(
+            start, next,
+            "a gap or an overlap before {start}: {ranges:?}"
+        );
+        start + i64::from(count)
+    });
+    assert_eq!(end, i64::from(drawn.total_entries));
     let holder: String = sqlx::query_scalar(
         "SELECT g.wallet FROM entry_ranges g JOIN raffles r ON r.id = g.raffle_id \
           WHERE r.address = $1 AND g.range_start <= $2 AND $2 < g.range_start + g.range_count",

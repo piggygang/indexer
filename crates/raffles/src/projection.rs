@@ -4,7 +4,10 @@
 //!
 //! The mapping is the one place the two models meet: addresses become
 //! base58, byte arrays stay bytes, the program's `u8` kinds become their
-//! names, and a label or a symbol becomes its text. **What it can't map it
+//! names, and a label or a symbol becomes its text. The program reads no
+//! text, so a title, a description or a rules URI can hold a U+0000, which
+//! Postgres can't store: it becomes U+FFFD, so the raffle is kept, and the
+//! rules hash still pins the document. **What it can't map it
 //! skips, logs and reports, like the decoder**: a kind, state or reason this
 //! release has no name for (a later release added it), or a value the schema
 //! can't hold. Leaving the event out keeps its index free, so the release
@@ -282,10 +285,15 @@ fn created(e: &events::RaffleCreated) -> Result<stored::RaffleCreated, String> {
         min_duration: e.min_duration,
         max_duration: e.max_duration,
         rules_hash: e.rules_hash.to_vec(),
-        rules_uri: e.rules_uri.clone(),
-        title: e.title.clone(),
-        description: e.description.clone(),
+        rules_uri: storable(&e.rules_uri),
+        title: storable(&e.title),
+        description: storable(&e.description),
     })
+}
+
+/// Free text as Postgres can store it: each U+0000 as U+FFFD.
+fn storable(text: &str) -> String {
+    text.replace('\0', "\u{FFFD}")
 }
 
 fn config(
@@ -434,6 +442,13 @@ mod tests {
         let mut broken = rule(0);
         broken.symbol = *b"P\0G\0\0\0\0\0\0\0";
         assert_eq!(super::rule(&broken).unwrap().symbol, None);
+    }
+
+    #[test]
+    fn a_nul_in_free_text_becomes_a_replacement_character() {
+        assert_eq!(storable("a\0b\0"), "a\u{FFFD}b\u{FFFD}");
+        assert_eq!(storable("Piggy ✨"), "Piggy ✨");
+        assert_eq!(storable(""), "");
     }
 
     #[test]
