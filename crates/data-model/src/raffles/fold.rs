@@ -1667,3 +1667,229 @@ fn time(secs: i64) -> DateTime<Utc> {
 fn bigint(value: u64) -> i64 {
     i64::try_from(value).expect("a validated bigint")
 }
+
+#[cfg(test)]
+mod tests {
+    //! The reuse slot's placement over random histories the program can
+    //! run: the raffle before, live as the slot began, claims, is cancelled,
+    //! cleans up and closes there; the newest is created there, claims, and
+    //! may be cancelled and clean up. Transactions are signed in random order.
+
+    use super::*;
+    use crate::raffles::event::{EntryRange, RaffleCancelled, RaffleClosed};
+
+    /// xorshift64: the same histories on every run.
+    struct Rng(u64);
+
+    impl Rng {
+        fn below(&mut self, n: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 % n as u64) as usize
+        }
+    }
+
+    fn claim(start: u32, wallet: &str, nft: &str) -> Event {
+        Event::EntriesClaimed(EntriesClaimed {
+            raffle: "r".into(),
+            wallet: wallet.into(),
+            range: EntryRange { start, count: 1 },
+            bonus_entries: 0,
+            entries_claimed: 1,
+            collections_seen: 0,
+            bonus_awarded: false,
+            total_entries: start + 1,
+            nfts: vec![nft.into()],
+        })
+    }
+
+    fn cleanup(accounts: &[String]) -> Event {
+        let of = |kind: char| {
+            accounts
+                .iter()
+                .filter(move |a| a.starts_with(kind))
+                .cloned()
+        };
+        Event::EntryAccountsClosed(EntryAccountsClosed {
+            raffle: "r".into(),
+            open_entry_accounts: 0,
+            wallets: of('w').collect(),
+            nfts: of('n').collect(),
+        })
+    }
+
+    fn cancel() -> Event {
+        Event::RaffleCancelled(RaffleCancelled {
+            raffle: "r".into(),
+            authority: "a".into(),
+            cancel_reason: CancelReason::Other,
+        })
+    }
+
+    /// Up to two claims of one raffle from `from`, each NFT entered once,
+    /// and the entry accounts they open.
+    fn claims(rng: &mut Rng, from: u32) -> (Vec<Event>, Vec<String>) {
+        let mut nfts = vec!["n1", "n2", "n3", "n4"];
+        let (mut events, mut accounts) = (Vec::new(), Vec::<String>::new());
+        for start in from..from + rng.below(3) as u32 {
+            let wallet = ["w1", "w2", "w3"][rng.below(3)];
+            let nft = nfts.remove(rng.below(nfts.len()));
+            events.push(claim(start, wallet, nft));
+            for account in [wallet, nft] {
+                if !accounts.iter().any(|a| a == account) {
+                    accounts.push(account.into());
+                }
+            }
+        }
+        (events, accounts)
+    }
+
+    /// `accounts` closed by one cleanup or two.
+    fn cleanups(rng: &mut Rng, accounts: &[String]) -> Vec<Event> {
+        match accounts.len() {
+            0 => vec![],
+            1 => vec![cleanup(accounts)],
+            n => match rng.below(n) {
+                0 => vec![cleanup(accounts)],
+                cut => vec![cleanup(&accounts[..cut]), cleanup(&accounts[cut..])],
+            },
+        }
+    }
+
+    /// One history: the slot as it began, and every event with the raffle
+    /// it was, in signature order.
+    fn history(rng: &mut Rng) -> (ReuseSlot, Vec<(Key, Event, Owner)>) {
+        let total = rng.below(2) as u32;
+        let open: Vec<String> = match total {
+            0 => vec![],
+            _ => vec!["w9".into(), "n9".into()],
+        };
+        let (before_claims, mut before_accounts) = claims(rng, total);
+        before_accounts.extend(open.iter().cloned());
+        let mut before_cleanups = cleanups(rng, &before_accounts);
+        let (newest_claims, newest_accounts) = claims(rng, 0);
+        let newest_cancelled = rng.below(2) == 0;
+        let newest_cleanups = match newest_cancelled && rng.below(2) == 0 {
+            true => {
+                let some: Vec<String> = newest_accounts
+                    .into_iter()
+                    .filter(|_| rng.below(2) == 0)
+                    .collect();
+                cleanups(rng, &some)
+            }
+            false => vec![],
+        };
+
+        let mut signed = HashSet::new();
+        let mut sign = |rng: &mut Rng| loop {
+            let signature = format!("s{:06}", rng.below(1_000_000));
+            if signed.insert(signature.clone()) {
+                return signature;
+            }
+        };
+        // The newest's create carries the raffle before's cancel, maybe a
+        // cleanup of its, and its close.
+        let created = sign(rng);
+        let mut events = vec![((created.clone(), 0), cancel(), Owner::Before)];
+        if !before_cleanups.is_empty() && rng.below(2) == 0 {
+            let first = before_cleanups.remove(0);
+            events.push(((created.clone(), 1), first, Owner::Before));
+        }
+        let close = Event::RaffleClosed(RaffleClosed {
+            raffle: "r".into(),
+            creator: "c".into(),
+        });
+        events.push(((created.clone(), 2), close, Owner::Before));
+        let mut newest_events = newest_claims;
+        if newest_cancelled {
+            newest_events.push(cancel());
+        }
+        newest_events.extend(newest_cleanups);
+        for (owner, mut raffle_events) in [
+            (Owner::Before, [before_claims, before_cleanups].concat()),
+            (Owner::Newest, newest_events),
+        ] {
+            while !raffle_events.is_empty() {
+                // Sometimes a transaction of two claims.
+                let two = raffle_events.len() > 1
+                    && raffle_events[..2]
+                        .iter()
+                        .all(|e| matches!(e, Event::EntriesClaimed(_)))
+                    && rng.below(3) == 0;
+                let signature = sign(rng);
+                for index in 0..if two { 2 } else { 1 } {
+                    events.push(((signature.clone(), index), raffle_events.remove(0), owner));
+                }
+            }
+        }
+        events.sort_by(|a, b| a.0.cmp(&b.0));
+        let slot = ReuseSlot {
+            before_mint: "m1".into(),
+            before_amount: 1,
+            newest_mint: "m2".into(),
+            newest_amount: 1,
+            before_live: true,
+            before_prize: true,
+            before_total: total,
+            before_accounts: open.into_iter().collect(),
+            created: (created, 3),
+        };
+        (slot, events)
+    }
+
+    /// Whether two of one raffle's ranges start at one start, as placed.
+    fn doubled(events: &[(Key, Event, Owner)], placed: &HashMap<Key, (Owner, bool)>) -> bool {
+        let mut starts = HashSet::new();
+        events.iter().any(|(key, event, _)| match event {
+            Event::EntriesClaimed(e) => !starts.insert((placed[key].0, e.range.start)),
+            _ => false,
+        })
+    }
+
+    /// On a complete log, what is not marked is placed as it happened, and
+    /// no raffle has two ranges at one start. With an event missing, two
+    /// ranges at one start are marked.
+    #[test]
+    fn the_reuse_slot_is_placed_as_it_happened_or_marked() {
+        let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+        for run in 0..20_000 {
+            let (slot, mut events) = history(&mut rng);
+            let logged: Vec<(Key, Event)> = events
+                .iter()
+                .map(|(k, e, _)| (k.clone(), e.clone()))
+                .collect();
+            let placed = owners(&slot, &logged);
+            let marked = placed.values().any(|(_, guess)| *guess);
+            for (key, event, owner) in &events {
+                assert!(
+                    marked || placed[key].0 == *owner,
+                    "run {run}: {key:?} {event:?} placed {:?}, was {owner:?}",
+                    placed[key]
+                );
+            }
+            assert!(
+                !doubled(&events, &placed),
+                "run {run}: two ranges at one start"
+            );
+
+            let missing: Vec<usize> = (0..events.len())
+                .filter(|&i| events[i].0 .0 != slot.created.0)
+                .collect();
+            if missing.is_empty() {
+                continue;
+            }
+            events.remove(missing[rng.below(missing.len())]);
+            let logged: Vec<(Key, Event)> = events
+                .iter()
+                .map(|(k, e, _)| (k.clone(), e.clone()))
+                .collect();
+            let placed = owners(&slot, &logged);
+            let marked = placed.values().any(|(_, guess)| *guess);
+            assert!(
+                marked || !doubled(&events, &placed),
+                "run {run}, one event missing: two ranges at one start, unmarked"
+            );
+        }
+    }
+}
