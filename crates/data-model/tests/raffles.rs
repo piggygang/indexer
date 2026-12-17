@@ -2176,7 +2176,7 @@ async fn the_reuse_slots_entries_go_by_their_ranges_and_accounts(pool: PgPool) {
             vec![("second".into(), pk(21), false)],
         ),
         (
-            "nothing tells two closes of the same entry accounts apart",
+            "two closes of the same entry accounts are one of each raffle's",
             entered(),
             vec![
                 tx(3, 25, vec![other()]),
@@ -2207,7 +2207,7 @@ async fn the_reuse_slots_entries_go_by_their_ranges_and_accounts(pool: PgPool) {
             ],
             vec![
                 ("first".into(), pk(20), true),
-                ("second".into(), pk(20), false),
+                ("second".into(), pk(20), true),
             ],
         ),
         (
@@ -2362,6 +2362,35 @@ async fn the_reuse_slots_entries_go_by_their_ranges_and_accounts(pool: PgPool) {
             ],
         ),
         (
+            "a claim the new raffle's claims cannot reach is the old raffle's",
+            unentered(),
+            vec![
+                tx(3, 25, vec![claimed(22, 0, 1, 32)]),
+                tx(4, 25, vec![claimed(23, 1, 1, 33)]),
+                tx(
+                    5,
+                    25,
+                    vec![
+                        other(),
+                        reclaimed(RaffleState::Cancelled),
+                        entries_closed(&[22, 23], &[32, 33]),
+                        closed(),
+                        second(4, 2),
+                    ],
+                ),
+                tx(6, 25, vec![claimed(21, 0, 2, 31)]),
+            ],
+            vec![
+                first(false),
+                end("second", "active", None, None, false, false),
+            ],
+            vec![
+                ("first".into(), pk(22), true),
+                ("first".into(), pk(23), true),
+                ("second".into(), pk(21), false),
+            ],
+        ),
+        (
             "accounts the old raffle closed before the slot are not its own there",
             [
                 entered(),
@@ -2449,6 +2478,159 @@ async fn the_reuse_slots_entries_go_by_their_ranges_and_accounts(pool: PgPool) {
                 None => expected = Some(rows),
                 Some(expected) => assert_eq!(&rows, expected, "{case} {order:?}"),
             }
+        }
+    }
+}
+
+/// A guess that would leave another claim of the slot that reused the
+/// address to neither raffle goes the other way: the new raffle's second
+/// claim follows on only from its first, so the claim at that start is the
+/// old raffle's, and both raffles keep a continuous run of ranges.
+#[sqlx::test]
+#[ignore = "needs DATABASE_URL"]
+async fn a_guess_that_leaves_a_claim_to_neither_raffle_goes_the_other_way(pool: PgPool) {
+    let slot = [
+        tx(3, 25, vec![claimed(22, 0, 2, 32)]),
+        tx(
+            4,
+            25,
+            vec![
+                other(),
+                reclaimed(RaffleState::Cancelled),
+                entries_closed(&[22], &[32]),
+                closed(),
+                second(4, 2),
+            ],
+        ),
+        // The same wallet and NFT again, now the new raffle's: the old
+        // raffle's claim above or this one could each be the new raffle's
+        // first, but only this one is followed by the claim at 1.
+        tx(6, 25, vec![claimed(22, 0, 1, 32)]),
+        tx(7, 25, vec![claimed(21, 1, 1, 31)]),
+    ];
+    for order in permutations(slot.len()) {
+        clear(&pool).await;
+        record_all(&pool, &unentered().iter().collect::<Vec<_>>()).await;
+        record_all(&pool, &order.iter().map(|&i| &slot[i]).collect::<Vec<_>>()).await;
+        settle(&pool).await;
+        let ranges: Vec<(String, i64, i16)> = sqlx::query_as(
+            "SELECT r.title, g.range_start, g.range_count \
+               FROM entry_ranges g JOIN raffles r ON r.id = g.raffle_id \
+              ORDER BY r.created_slot, r.created_signature, g.range_start",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            ranges,
+            [
+                ("first".into(), 0, 2),
+                ("second".into(), 0, 1),
+                ("second".into(), 1, 1),
+            ],
+            "{order:?}"
+        );
+        assert_eq!(
+            ends(&pool).await,
+            [
+                end(
+                    "first",
+                    "cancelled",
+                    Some(("other", 51)),
+                    Some(1),
+                    true,
+                    true
+                ),
+                end("second", "active", None, None, false, true),
+            ],
+            "{order:?}"
+        );
+        let rows = snapshot(&pool, false).await;
+        raffles::rebuild(&pool, &pk(RAFFLE)).await.unwrap();
+        assert_eq!(snapshot(&pool, false).await, rows, "{order:?}");
+    }
+}
+
+/// An entry account the old raffle closed in an earlier slot is not its
+/// own in the slot that reuses its address, a position and a receipt each
+/// on their own: the new raffle's close of it there is the new raffle's, and
+/// the old raffle keeps its earlier close.
+#[sqlx::test]
+#[ignore = "needs DATABASE_URL"]
+async fn an_entry_account_closed_before_the_reuse_slot_is_not_the_old_raffles_there(pool: PgPool) {
+    let before = [
+        entered(),
+        vec![
+            tx(3, 20, vec![other()]),
+            tx(4, 24, vec![entries_closed(&[20], &[30])]),
+        ],
+    ]
+    .concat();
+    let reuse = |claim: Event, close: Event| {
+        vec![
+            tx(
+                5,
+                25,
+                vec![reclaimed(RaffleState::Cancelled), closed(), second(4, 2)],
+            ),
+            tx(6, 25, vec![claim]),
+            tx(7, 25, vec![other()]),
+            tx(8, 25, vec![close]),
+        ]
+    };
+    let cases = [
+        (
+            "a position",
+            reuse(claimed(20, 0, 1, 31), entries_closed(&[20], &[])),
+            [("position".to_string(), Some(25)), ("receipt".into(), None)],
+        ),
+        (
+            "a receipt",
+            reuse(claimed(21, 0, 1, 30), entries_closed(&[], &[30])),
+            [("position".to_string(), None), ("receipt".into(), Some(25))],
+        ),
+    ];
+    for (case, slot, second) in cases {
+        for order in permutations(slot.len()) {
+            clear(&pool).await;
+            record_all(&pool, &before.iter().collect::<Vec<_>>()).await;
+            record_all(&pool, &order.iter().map(|&i| &slot[i]).collect::<Vec<_>>()).await;
+            settle(&pool).await;
+            assert_eq!(
+                entry_closes(&pool, "first").await,
+                [("position".into(), Some(24)), ("receipt".into(), Some(24))],
+                "{case} {order:?}"
+            );
+            assert_eq!(
+                entry_closes(&pool, "second").await,
+                second,
+                "{case} {order:?}"
+            );
+            assert_eq!(
+                ends(&pool).await,
+                [
+                    end(
+                        "first",
+                        "cancelled",
+                        Some(("other", 51)),
+                        Some(1),
+                        true,
+                        false
+                    ),
+                    end(
+                        "second",
+                        "cancelled",
+                        Some(("other", 51)),
+                        None,
+                        false,
+                        false
+                    ),
+                ],
+                "{case} {order:?}"
+            );
+            let rows = snapshot(&pool, false).await;
+            raffles::rebuild(&pool, &pk(RAFFLE)).await.unwrap();
+            assert_eq!(snapshot(&pool, false).await, rows, "{case} {order:?}");
         }
     }
 }

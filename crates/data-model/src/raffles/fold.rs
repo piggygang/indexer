@@ -604,14 +604,22 @@ fn owners(slot: &ReuseSlot, events: &[(Key, Event)]) -> HashMap<Key, (Owner, boo
 ///
 /// A raffle's claims follow one another, each starting at the total the one
 /// before left: the raffle before's from its total as the slot began, the
-/// newest's from 0, and no two of one raffle's ranges at one start. The
-/// raffle before closed in this slot, and a raffle closes only once every
-/// entry account it opened is closed, so a claim of its here has its
-/// accounts closed here too. A close of entry accounts closes one raffle's:
-/// the raffle before's still open as the slot began or opened by a claim it
-/// could have made, the newest's by a claim it could have made, and the
-/// newest closes them only once cancelled. The raffle before, live as the
-/// slot began, needed a cancel of the slot's unless it settled.
+/// newest's from 0, and no two of one raffle's ranges at one start. So a
+/// claim can be a raffle's only if that raffle's own claims reach its start,
+/// and every claim placed narrows what the others can be. The raffle before
+/// closed in this slot, and a raffle closes only once every entry account it
+/// opened is closed, so a claim of its here has its accounts closed here too.
+/// A close of entry accounts closes one raffle's: the raffle before's still
+/// open as the slot began or opened by a claim it could have made, the
+/// newest's by a claim it could have made, and the newest closes them only
+/// once cancelled. An entry account is opened once by a raffle and closed
+/// once, so no raffle closes one account twice. The raffle before, live as
+/// the slot began, needed a cancel of the slot's unless it settled.
+///
+/// What all of that leaves open is guessed one event at a time, each guess
+/// narrowing the rest: a claim the newest's, which is open, unless that
+/// leaves another claim to neither, and a close the raffle before's, which
+/// had to close here.
 fn entries<'a>(
     slot: &ReuseSlot,
     events: &'a [(Key, Event)],
@@ -639,133 +647,220 @@ fn entries<'a>(
         .collect();
     let cleans =
         |e: &'a EntriesClaimed| opened(e).all(|account| cleaned.contains(account.as_str()));
-    let reach = |from: u32, can: &dyn Fn(&'a EntriesClaimed) -> bool| {
-        let mut starts = HashSet::from([from]);
-        loop {
-            let known = starts.len();
-            for (_, e) in &claims {
-                if can(e) && starts.contains(&e.range.start) {
-                    starts.insert(e.total_entries);
-                }
-            }
-            if starts.len() == known {
-                return starts;
-            }
-        }
-    };
-    let before_starts = if slot.before_live {
-        reach(slot.before_total, &cleans)
-    } else {
-        HashSet::new()
-    };
-    let newest_starts = reach(0, &|_| true);
-    let mut could: Vec<(bool, bool)> = claims
+
+    let given: Vec<bool> = claims
+        .iter()
+        .map(|(key, _)| fixed.contains_key(key))
+        .collect();
+    let mut could: Vec<Could> = claims
         .iter()
         .map(|(key, e)| match fixed.get(key) {
-            Some(owner) => (*owner == Owner::Before, *owner == Owner::Newest),
-            None => (
-                slot.before_live && before_starts.contains(&e.range.start) && cleans(e),
-                newest_starts.contains(&e.range.start),
-            ),
+            Some(owner) => only(*owner),
+            None => (slot.before_live && cleans(e), true),
         })
         .collect();
-    // A raffle's ranges never share a start, so a start one raffle's claim
-    // takes is the other raffle's in a claim either could have made. (A
-    // claim of no entries takes no range.)
-    let takes = |e: &EntriesClaimed| e.range.count > 0;
-    loop {
-        let taken = |by: (bool, bool)| -> HashSet<u32> {
-            claims
+    follow_on(slot, &claims, &given, &mut could);
+    let shown = could.clone();
+    while let Some(i) = could.iter().position(|c| *c == BOTH) {
+        let tries = [Owner::Newest, Owner::Before].map(|owner| {
+            let mut tried = could.clone();
+            tried[i] = only(owner);
+            follow_on(slot, &claims, &given, &mut tried);
+            tried
+        });
+        // A guess that leaves a claim to neither raffle contradicts the
+        // entries, and the other one is taken if it does not.
+        let keeps = |tried: &[Could]| {
+            tried
                 .iter()
                 .zip(&could)
-                .filter(|((_, e), c)| takes(e) && **c == by)
-                .map(|((_, e), _)| e.range.start)
-                .collect()
+                .all(|(after, before)| *after != NEITHER || *before == NEITHER)
         };
-        let (before_taken, newest_taken) = (taken((true, false)), taken((false, true)));
-        let mut changed = false;
-        for ((_, e), c) in claims.iter().zip(could.iter_mut()) {
-            if *c != (true, true) || !takes(e) {
-                continue;
-            }
-            if newest_taken.contains(&e.range.start) {
-                c.1 = false;
-                changed = true;
-            } else if before_taken.contains(&e.range.start) {
-                c.0 = false;
-                changed = true;
-            }
-        }
-        if !changed {
-            break;
-        }
+        let [newest, before] = tries;
+        could = if keeps(&newest) || !keeps(&before) {
+            newest
+        } else {
+            before
+        };
     }
+
     let mut placed = HashMap::new();
     let mut before_accounts: HashSet<&str> =
         slot.before_accounts.iter().map(String::as_str).collect();
     let mut newest_accounts = HashSet::new();
-    // A claim either raffle could have made is the newest's, which is open,
-    // unless the newest already took its start: a guess, and never two
-    // ranges at one start.
-    let mut guessed: HashMap<Owner, HashSet<u32>> = HashMap::new();
-    for ((key, e), &(before, newest)) in claims.iter().zip(&could) {
-        if before {
+    for (((key, e), shown), guessed) in claims.iter().zip(&shown).zip(&could) {
+        if shown.0 {
             before_accounts.extend(opened(e).map(String::as_str));
         }
-        if newest {
+        if shown.1 {
             newest_accounts.extend(opened(e).map(String::as_str));
         }
-        let at = match (before, newest) {
-            (true, false) => Placed::Shown(Owner::Before),
-            (false, true) => Placed::Shown(Owner::Newest),
-            (true, true) => {
-                let start = e.range.start;
-                let newest_has = could.iter().zip(&claims).any(|(c, (_, other))| {
-                    *c == (false, true) && takes(other) && other.range.start == start
-                }) || guessed
-                    .get(&Owner::Newest)
-                    .is_some_and(|starts| starts.contains(&start));
-                let owner = if takes(e) && newest_has {
-                    Owner::Before
-                } else {
-                    Owner::Newest
-                };
-                if takes(e) {
-                    guessed.entry(owner).or_default().insert(start);
-                }
-                Placed::Guessed(owner)
-            }
-            (false, false) => Placed::Unknown,
-        };
-        placed.insert(*key, at);
+        placed.insert(*key, placement(*shown, *guessed, Owner::Newest));
     }
+
     let cancels = events
         .iter()
         .filter(|(_, event)| matches!(event, Event::RaffleCancelled(_)))
         .count();
     let settled = events.iter().any(|(_, event)| settles(event));
     let newest_cancelled = cancels > usize::from(slot.before_live && !settled);
-    // A close of entry accounts either raffle could have made is the raffle
-    // before's, which had to close here: a guess.
-    for (key, e) in &closes {
-        if let Some(owner) = fixed.get(key) {
-            placed.insert(*key, Placed::Shown(*owner));
-            continue;
-        }
-        let mut closed = e.wallets.iter().chain(&e.nfts).map(String::as_str);
-        let before = closed
-            .clone()
-            .all(|account| before_accounts.contains(account));
-        let newest = newest_cancelled && closed.all(|account| newest_accounts.contains(account));
-        let at = match (before, newest) {
-            (true, false) => Placed::Shown(Owner::Before),
-            (false, true) => Placed::Shown(Owner::Newest),
-            (true, true) => Placed::Guessed(Owner::Before),
-            (false, false) => Placed::Unknown,
-        };
-        placed.insert(*key, at);
+    let given: Vec<bool> = closes
+        .iter()
+        .map(|(key, _)| fixed.contains_key(key))
+        .collect();
+    let mut could: Vec<Could> = closes
+        .iter()
+        .map(|(key, e)| match fixed.get(key) {
+            Some(owner) => only(*owner),
+            None => {
+                let mut closed = e.wallets.iter().chain(&e.nfts).map(String::as_str);
+                (
+                    closed
+                        .clone()
+                        .all(|account| before_accounts.contains(account)),
+                    newest_cancelled && closed.all(|account| newest_accounts.contains(account)),
+                )
+            }
+        })
+        .collect();
+    once_each(&closes, &given, &mut could);
+    let shown = could.clone();
+    while let Some(i) = could.iter().position(|c| *c == BOTH) {
+        could[i] = only(Owner::Before);
+        once_each(&closes, &given, &mut could);
+    }
+    for (((key, _), shown), guessed) in closes.iter().zip(&shown).zip(&could) {
+        placed.insert(*key, placement(*shown, *guessed, Owner::Before));
     }
     placed
+}
+
+/// Whether an event can be the raffle before's, and whether the newest's.
+type Could = (bool, bool);
+const BOTH: Could = (true, true);
+const NEITHER: Could = (false, false);
+
+fn only(owner: Owner) -> Could {
+    (owner == Owner::Before, owner == Owner::Newest)
+}
+
+/// Where an event goes: `shown` is what the entries alone allow, `guessed`
+/// what is left once the guesses are made, and `default` the owner of a
+/// guess that found no consistent choice.
+fn placement(shown: Could, guessed: Could, default: Owner) -> Placed {
+    let owner = |could: Could| match could {
+        (true, false) => Some(Owner::Before),
+        (false, true) => Some(Owner::Newest),
+        _ => None,
+    };
+    match shown {
+        NEITHER => Placed::Unknown,
+        BOTH => Placed::Guessed(owner(guessed).unwrap_or(default)),
+        _ => Placed::Shown(owner(shown).expect("one owner")),
+    }
+}
+
+/// Narrows what each claim not `given` can be until nothing changes: a raffle
+/// takes a claim only at a start its own possible claims reach from where its
+/// entries stood, and a start one raffle's placed claim takes is the other's
+/// in a claim either could have made. (A claim of no entries takes no
+/// range.)
+fn follow_on(
+    slot: &ReuseSlot,
+    claims: &[(&Key, &EntriesClaimed)],
+    given: &[bool],
+    could: &mut [Could],
+) {
+    let takes = |e: &EntriesClaimed| e.range.count > 0;
+    loop {
+        let reach = |from: u32, side: fn(&Could) -> bool| {
+            let mut starts = HashSet::from([from]);
+            loop {
+                let known = starts.len();
+                for ((_, e), c) in claims.iter().zip(could.iter()) {
+                    if side(c) && starts.contains(&e.range.start) {
+                        starts.insert(e.total_entries);
+                    }
+                }
+                if starts.len() == known {
+                    return starts;
+                }
+            }
+        };
+        let before_starts = if slot.before_live {
+            reach(slot.before_total, |c| c.0)
+        } else {
+            HashSet::new()
+        };
+        let newest_starts = reach(0, |c| c.1);
+        let taken = |by: Could| -> HashSet<u32> {
+            claims
+                .iter()
+                .zip(could.iter())
+                .filter(|((_, e), c)| takes(e) && **c == by)
+                .map(|((_, e), _)| e.range.start)
+                .collect()
+        };
+        let before_taken = taken(only(Owner::Before));
+        let newest_taken = taken(only(Owner::Newest));
+        let mut changed = false;
+        for (((_, e), c), given) in claims.iter().zip(could.iter_mut()).zip(given) {
+            if *given {
+                continue;
+            }
+            let was = *c;
+            c.0 &= before_starts.contains(&e.range.start);
+            c.1 &= newest_starts.contains(&e.range.start);
+            if *c == BOTH && takes(e) {
+                if newest_taken.contains(&e.range.start) {
+                    c.1 = false;
+                } else if before_taken.contains(&e.range.start) {
+                    c.0 = false;
+                }
+            }
+            changed |= *c != was;
+        }
+        if !changed {
+            return;
+        }
+    }
+}
+
+/// Narrows what each close not `given` can be until nothing changes: a close
+/// that shares an account with one placed for a raffle is not that raffle's,
+/// since a raffle closes each of its entry accounts once.
+fn once_each(closes: &[(&Key, &EntryAccountsClosed)], given: &[bool], could: &mut [Could]) {
+    fn accounts(e: &EntryAccountsClosed) -> HashSet<&str> {
+        e.wallets
+            .iter()
+            .chain(&e.nfts)
+            .map(String::as_str)
+            .collect()
+    }
+    loop {
+        let mut changed = false;
+        for i in 0..closes.len() {
+            if given[i] || could[i] != BOTH {
+                continue;
+            }
+            let mine = accounts(closes[i].1);
+            for j in (0..closes.len()).filter(|&j| j != i) {
+                if accounts(closes[j].1).is_disjoint(&mine) {
+                    continue;
+                }
+                match could[j] {
+                    (true, false) => could[i].0 = false,
+                    (false, true) => could[i].1 = false,
+                    _ => continue,
+                }
+                changed = true;
+                break;
+            }
+        }
+        if !changed {
+            return;
+        }
+    }
 }
 
 /// Where the entries put a claim or a close of entry accounts.
