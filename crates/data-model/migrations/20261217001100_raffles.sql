@@ -12,7 +12,11 @@
 --     addresses (`raffle_addresses`, in address order), inserts its events with
 --     `ON CONFLICT DO NOTHING ... RETURNING`, and applies to the projections
 --     only the events that came back, so a transaction delivered twice, by
---     either lane, is a no-op the second time.
+--     either lane, is a no-op the second time. A reading may only add to what
+--     the log holds of its signature, at the slot it holds it there: another
+--     event at a stored index, or the signature at another slot (another
+--     execution, on a fork), writes nothing and is reported, and replacing a
+--     signature's events is the signature sweep's (PIG-120).
 --   * An event is applied only in order: its address is not waiting for a
 --     rebuild, it is no older than the newest slot applied there, and it has a
 --     raffle to belong to (its create was applied). Anything else is stored

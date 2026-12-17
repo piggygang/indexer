@@ -74,10 +74,12 @@ pub struct Recorded {
     pub flagged: Vec<String>,
     /// A config or registry event flagged the mirror.
     pub mirror_flagged: bool,
-    /// The log holds another event at this index of the signature: a
-    /// different execution, or a decoder that disagrees with the one that
-    /// stored it. Nothing was written. Replacing a signature's events is the
-    /// signature sweep's call (PIG-120), never a delivery's.
+    /// The log holds another event at this index of the signature, or
+    /// holds the signature at another slot (this index is then the first
+    /// stored one): a different execution, on a fork that did not last, or
+    /// a decoder that disagrees with the one that stored it. Nothing was
+    /// written. Replacing a signature's events is the signature sweep's call
+    /// (PIG-120), never a delivery's.
     pub contradicted: Option<u32>,
 }
 
@@ -156,15 +158,23 @@ pub async fn record(pool: &PgPool, transaction: &Transaction) -> Result<Recorded
     addresses.dedup();
     let mut states = lock(&mut tx, &addresses).await?;
 
-    // The new reading may only add to what the log holds.
-    let stored: Vec<(i32, String, Value)> =
-        sqlx::query_as("SELECT event_index, name, data FROM raffle_events WHERE signature = $1")
-            .bind(&transaction.signature)
-            .fetch_all(&mut *tx)
-            .await?;
+    // The new reading may only add to what the log holds, at the slot the
+    // log holds it: the same signature in another slot is another execution,
+    // and its events would sort into another place.
+    let mut stored: Vec<(i32, String, Value, i64)> = sqlx::query_as(
+        "SELECT event_index, name, data, slot FROM raffle_events WHERE signature = $1",
+    )
+    .bind(&transaction.signature)
+    .fetch_all(&mut *tx)
+    .await?;
+    stored.sort_by_key(|(index, ..)| *index);
+    if let Some((index, ..)) = stored.iter().find(|(.., slot)| *slot != transaction.slot) {
+        recorded.contradicted = Some(*index as u32);
+        return Ok(recorded);
+    }
     let stored: HashMap<i32, (String, Value)> = stored
         .into_iter()
-        .map(|(index, name, data)| (index, (name, data)))
+        .map(|(index, name, data, _)| (index, (name, data)))
         .collect();
     for logged in &events {
         if let Some((name, data)) = stored.get(&(logged.index as i32)) {
@@ -206,19 +216,22 @@ pub async fn record(pool: &PgPool, transaction: &Transaction) -> Result<Recorded
         .await?;
         if inserted.is_none() {
             // Not in the read above: a writer of the same signature stored it
-            // since, and the insert waited for it to commit. The same event is
-            // a redelivery; another is a contradiction, and nothing of this
-            // reading is written.
+            // since, and the insert waited for it to commit. The same event at
+            // the same slot is a redelivery; anything else is a
+            // contradiction, and nothing of this reading is written.
             if !stored.contains_key(&(logged.index as i32)) {
-                let (name, data): (String, Value) = sqlx::query_as(
-                    "SELECT name, data FROM raffle_events \
+                let (name, data, slot): (String, Value, i64) = sqlx::query_as(
+                    "SELECT name, data, slot FROM raffle_events \
                       WHERE signature = $1 AND event_index = $2",
                 )
                 .bind(&transaction.signature)
                 .bind(logged.index as i32)
                 .fetch_one(&mut *tx)
                 .await?;
-                if name != logged.event.name() || data != logged.event.data() {
+                if name != logged.event.name()
+                    || data != logged.event.data()
+                    || slot != transaction.slot
+                {
                     return Ok(Recorded {
                         contradicted: Some(logged.index),
                         ..Recorded::default()

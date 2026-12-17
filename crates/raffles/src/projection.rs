@@ -81,8 +81,8 @@ pub async fn record(
     let recorded = store::record(pool, &transaction).await?;
     if let Some(index) = recorded.contradicted {
         log::warn!(
-            "raffles: {}, event {index}: the log holds another event at this index; \
-             nothing written",
+            "raffles: {}, event {index}: the log holds another event at this index, \
+             or this signature at another slot; nothing written",
             update.signature
         );
     }

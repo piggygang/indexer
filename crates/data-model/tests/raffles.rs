@@ -2789,12 +2789,14 @@ async fn two_creates_in_one_transaction_are_two_raffles(pool: PgPool) {
 
 /// Two writers of one signature that share no raffle: the second reads the
 /// log before the first commits, and its insert waits for that commit. A
-/// different event there is still a contradiction, and nothing of the
-/// second reading is written; the same event is a redelivery.
+/// different event there, or the same one at another slot, is still a
+/// contradiction, and nothing of the second reading is written; the same
+/// event at the same slot is a redelivery.
 #[sqlx::test]
 #[ignore = "needs DATABASE_URL"]
 async fn a_reading_racing_another_is_held_to_it(pool: PgPool) {
-    for (seed, same) in [(1u8, false), (2, true)] {
+    for (seed, event, slot) in [(1u8, false, 50), (2, true, 50), (3, true, 51)] {
+        let same = event && slot == 50;
         let first = tx(seed, 50, vec![creator_added(40)]);
         let mut held = pool.begin().await.unwrap();
         sqlx::query(
@@ -2810,8 +2812,8 @@ async fn a_reading_racing_another_is_held_to_it(pool: PgPool) {
         .await
         .unwrap();
 
-        let index_0 = if same { 40 } else { 41 };
-        let second = tx(seed, 50, vec![creator_added(index_0), creator_added(42)]);
+        let index_0 = if event { 40 } else { 41 };
+        let second = tx(seed, slot, vec![creator_added(index_0), creator_added(42)]);
         let racing = tokio::spawn({
             let pool = pool.clone();
             async move { raffles::record(&pool, &second).await }
@@ -2906,6 +2908,36 @@ async fn the_log_only_grows(pool: PgPool) {
     let more = tx(2, 11, vec![claimed(20, 0, 2, 30), claimed(22, 2, 1, 31)]);
     let recorded = record(&pool, &more).await;
     assert_eq!((recorded.redelivered, recorded.inserted), (1, 1));
+
+    // The same events in another slot are another execution, and so is one
+    // that only adds an event there: refused whole, never stored beside the
+    // first.
+    let stored = snapshot(&pool, true).await;
+    for events in [
+        vec![claimed(20, 0, 2, 30), claimed(22, 2, 1, 31)],
+        vec![
+            claimed(20, 0, 2, 30),
+            claimed(22, 2, 1, 31),
+            claimed(23, 3, 1, 32),
+        ],
+    ] {
+        let recorded = record(&pool, &tx(2, 12, events)).await;
+        assert_eq!(
+            recorded,
+            Recorded {
+                contradicted: Some(0),
+                ..Recorded::default()
+            }
+        );
+        let count: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM raffle_events WHERE signature = $1")
+                .bind(sig(2))
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(snapshot(&pool, true).await, stored);
+    }
 
     // An event that is not its own layout is refused before anything is
     // written, the valid one beside it included.
