@@ -239,6 +239,41 @@ fn a_create_with_a_nul_in_its_text_is_kept() {
     assert_eq!(stored.description, "\u{FFFD}");
 }
 
+/// A prize event names the prize mint its raffle was created with: the
+/// writer tells the two raffles of the slot that reuses an address apart by
+/// it.
+#[test]
+fn a_prize_event_names_its_raffles_prize_mint() {
+    let fixtures = Fixtures::load();
+    let unentered = fixtures.raffle("close_raffle-unentered");
+    let mut prizes = std::collections::HashMap::new();
+    let mut checked = Vec::new();
+    for recording in fixtures.parsed() {
+        for logged in fixtures.decoder.decode(&recording.update).events {
+            let (raffle, mint) = match logged.event {
+                Event::RaffleCreated(e) => {
+                    prizes.insert(e.raffle, e.prize_mint);
+                    continue;
+                }
+                Event::PrizeClaimed(e) => (e.raffle, e.prize_mint),
+                Event::PrizeReclaimed(e) => (e.raffle, e.prize_mint),
+                _ => continue,
+            };
+            // The raffle nobody entered: its create was not recorded.
+            if raffle.to_string() == unentered {
+                continue;
+            }
+            assert_eq!(prizes.get(&raffle), Some(&mint), "{}", recording.name);
+            checked.push(recording.name.as_str());
+        }
+    }
+    // A token prize and a Core asset claimed, and a Core asset reclaimed.
+    assert_eq!(
+        checked,
+        ["reclaim_core_prize", "claim_prize", "claim_core_prize"]
+    );
+}
+
 /// The scenario, in the order it ran: every raffle where it should be, and
 /// the draw verifiable from the rows alone.
 #[sqlx::test(migrations = "../data-model/migrations")]

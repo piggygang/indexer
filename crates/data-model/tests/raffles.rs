@@ -140,6 +140,32 @@ fn reclaimed(state: RaffleState) -> Event {
     })
 }
 
+fn cancelled_because(cancel_reason: CancelReason) -> Event {
+    Event::RaffleCancelled(RaffleCancelled {
+        raffle: pk(RAFFLE),
+        authority: pk(51),
+        cancel_reason,
+    })
+}
+
+/// `event` with another prize: its `mint`, and `amount` of it.
+fn with_prize(event: Event, mint: u8, amount: u64) -> Event {
+    match event {
+        Event::RaffleCreated(mut e) => {
+            e.prize_mint = pk(mint);
+            e.allowlist_address = pk(mint);
+            e.prize_amount = amount;
+            Event::RaffleCreated(e)
+        }
+        Event::PrizeReclaimed(mut e) => {
+            e.prize_mint = pk(mint);
+            e.amount = amount;
+            Event::PrizeReclaimed(e)
+        }
+        other => panic!("no prize: {other:?}"),
+    }
+}
+
 fn entries_closed(wallets: &[u8], nfts: &[u8]) -> Event {
     Event::EntryAccountsClosed(EntryAccountsClosed {
         raffle: pk(RAFFLE),
@@ -1313,6 +1339,69 @@ async fn the_reuse_slots_end_of_the_old_raffle_is_its_own(pool: PgPool) {
                 None => expected = Some(rows),
                 Some(expected) => assert_eq!(&rows, expected, "{case} {order:?}"),
             }
+        }
+    }
+}
+
+/// Both raffles of the slot that reuses an address can end in it: the old
+/// one before it closed, the new one after it was created. Each takes one
+/// cancel, since a raffle is cancelled once, and its own prize back, told
+/// apart by the mint. The two cancels, which nothing tells apart, are dealt
+/// in the rebuild's order, so every order of arrival gives the same rows.
+#[sqlx::test]
+#[ignore = "needs DATABASE_URL"]
+async fn both_raffles_ending_in_the_reuse_slot_keep_one_end_each(pool: PgPool) {
+    let before = [
+        tx(1, 10, vec![created("first")]),
+        tx(2, 11, vec![claimed(20, 0, 1, 30)]),
+    ];
+    // The new raffle's end sorts first in the rebuild, so only the mint keeps
+    // its prize off the old raffle.
+    let slot = [
+        tx(
+            3,
+            25,
+            vec![
+                cancelled_because(CancelReason::Other),
+                with_prize(reclaimed(RaffleState::Cancelled), 4, 2),
+            ],
+        ),
+        tx(4, 25, vec![cancelled()]),
+        tx(5, 25, vec![reclaimed(RaffleState::Cancelled)]),
+        tx(6, 25, vec![closed()]),
+        tx(7, 25, vec![with_prize(created("second"), 4, 2)]),
+    ];
+    let ends = || async {
+        let rows: Vec<(String, String, bool, Option<i64>, bool)> = sqlx::query_as(
+            "SELECT title, state, cancel_reason IS NOT NULL, prize_out_amount::bigint, \
+                    closed_signature IS NOT NULL \
+               FROM raffles ORDER BY created_slot, created_signature, created_event_index",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        rows
+    };
+    let mut expected = None;
+    for order in permutations(slot.len()) {
+        clear(&pool).await;
+        record_all(&pool, &before.iter().collect::<Vec<_>>()).await;
+        record_all(&pool, &order.iter().map(|&i| &slot[i]).collect::<Vec<_>>()).await;
+        settle(&pool).await;
+        assert_eq!(
+            ends().await,
+            [
+                ("first".into(), "cancelled".into(), true, Some(1), true),
+                ("second".into(), "cancelled".into(), true, Some(2), false),
+            ],
+            "{order:?}"
+        );
+        let rows = snapshot(&pool, false).await;
+        raffles::rebuild(&pool, &pk(RAFFLE)).await.unwrap();
+        assert_eq!(snapshot(&pool, false).await, rows, "{order:?}");
+        match &expected {
+            None => expected = Some(rows),
+            Some(expected) => assert_eq!(&rows, expected, "{order:?}"),
         }
     }
 }
