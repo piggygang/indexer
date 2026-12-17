@@ -1600,14 +1600,18 @@ name = "indexer-raffles"
 version = "0.1.0"
 dependencies = [
  "bs58",
+ "chrono",
  "curve25519-dalek",
+ "indexer-data-model",
  "indexer-ingest",
  "log",
  "raffles-client",
  "serde",
  "serde_json",
  "sha2",
+ "sqlx",
  "thiserror",
+ "tokio",
  "toml",
 ]
 

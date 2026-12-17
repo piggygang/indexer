@@ -11,8 +11,9 @@
 //! The decoder takes a transaction as `indexer_ingest::decode::invocations`
 //! hands it over and never opens the payload. The program's address comes
 //! from `config/<cluster>/raffles.toml` (`indexer_data_model::raffles_program`)
-//! and nowhere else. No SQL lives here: the projection (PIG-78) writes
-//! through `indexer-data-model`.
+//! and nowhere else. No SQL lives here: [`projection`] (PIG-78) maps the
+//! decoded events to what `indexer-data-model` stores, and that crate
+//! writes them.
 
 #[cfg(test)]
 mod conformance;
@@ -22,6 +23,7 @@ pub mod idl;
 pub mod instructions;
 mod model;
 pub mod pda;
+pub mod projection;
 mod pubkey;
 mod value;
 
