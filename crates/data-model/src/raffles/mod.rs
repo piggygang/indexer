@@ -115,6 +115,11 @@ pub enum RecordError {
     Database(#[from] sqlx::Error),
 }
 
+/// The advisory-lock class of a signature's writers (PIG-78), its key the
+/// signature's `hashtext`: a collision only makes two signatures take turns.
+/// Transaction-scoped, so it cannot leak across a pooled connection.
+pub const SIGNATURE_LOCK_CLASS: i32 = 78;
+
 /// Writes `transaction`'s events and applies the new ones that are in order.
 pub async fn record(pool: &PgPool, transaction: &Transaction) -> Result<Recorded, RecordError> {
     let mut events: Vec<&LoggedEvent> = transaction.events.iter().collect();
@@ -157,6 +162,16 @@ pub async fn record(pool: &PgPool, transaction: &Transaction) -> Result<Recorded
     addresses.sort_unstable();
     addresses.dedup();
     let mut states = lock(&mut tx, &addresses).await?;
+    // Then the signature, so that readings of one transaction take turns even
+    // when they share no raffle (a config or registry event has none): each
+    // reads what the one before it wrote, and one at another slot is refused
+    // rather than stored beside it. Taken after the addresses by every
+    // writer, it adds no cycle to their order.
+    sqlx::query("SELECT pg_advisory_xact_lock($1, hashtext($2))")
+        .bind(SIGNATURE_LOCK_CLASS)
+        .bind(&transaction.signature)
+        .execute(&mut *tx)
+        .await?;
 
     // The new reading may only add to what the log holds, at the slot the
     // log holds it: the same signature in another slot is another execution,

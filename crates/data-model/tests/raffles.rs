@@ -3100,6 +3100,62 @@ async fn a_reading_racing_another_is_held_to_it(pool: PgPool) {
     }
 }
 
+/// Two readings of one signature that share no raffle and no event index
+/// take turns on the signature: the second waits for the first to commit,
+/// reads what it stored and, at another slot, is refused instead of stored
+/// beside it.
+#[sqlx::test]
+#[ignore = "needs DATABASE_URL"]
+async fn readings_of_one_signature_take_turns(pool: PgPool) {
+    let seed = 9u8;
+    let first = tx(seed, 50, vec![creator_added(40)]);
+    // A writer of the first reading, between its lock and its commit.
+    let mut held = pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock($1, hashtext($2))")
+        .bind(raffles::SIGNATURE_LOCK_CLASS)
+        .bind(sig(seed))
+        .execute(&mut *held)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO raffle_events \
+            (signature, event_index, slot, block_time, name, data, source) \
+         VALUES ($1, 0, 50, $2, $3, $4, 'live')",
+    )
+    .bind(sig(seed))
+    .bind(at(50))
+    .bind(first.events[0].event.name())
+    .bind(first.events[0].event.data())
+    .execute(&mut *held)
+    .await
+    .unwrap();
+
+    // Another execution, at another slot, holding only the event at 1.
+    let mut second = tx(seed, 51, vec![creator_added(41), creator_added(42)]);
+    second.events.remove(0);
+    let racing = tokio::spawn({
+        let pool = pool.clone();
+        async move { raffles::record(&pool, &second).await }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    held.commit().await.unwrap();
+    let recorded = racing.await.unwrap().unwrap();
+    assert_eq!(
+        recorded,
+        Recorded {
+            contradicted: Some(0),
+            ..Recorded::default()
+        }
+    );
+    let slots: Vec<i64> =
+        sqlx::query_scalar("SELECT slot FROM raffle_events WHERE signature = $1 ORDER BY slot")
+            .bind(sig(seed))
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(slots, [50]);
+}
+
 /// A raffle's state only moves forward, and the once-only events keep the
 /// first: an event the program would refuse to emit twice changes nothing
 /// the second time, even under another signature.
