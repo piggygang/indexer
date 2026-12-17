@@ -44,17 +44,20 @@
 --     apart are dealt in signature order and mark both raffles
 --     `end_ambiguous`. A claim goes by its range (a raffle's claims follow on
 --     from its entries, the previous raffle's from its total as the slot began
---     and the new one's from 0, and the previous raffle closes the accounts a
---     claim of its opened before its close), a close of entry accounts by
---     whose accounts it closes (the new raffle's only once it is cancelled),
---     and one either raffle could have made marks both, a claim going to the
---     new raffle and a close to the previous one. A transaction that does none
---     of these is the new raffle's. A slot that reused the address twice (a
---     raffle can be cancelled in the slot that created it, give its prize back
---     and close) is placed between its last two raffles, never ends the newest
---     there, so its later events still count, and marks all of its raffles
---     `end_ambiguous`. A raffle that ended (cancelled, or its prize gone) in
---     an earlier slot takes no claim, draw, cancel or prize event either: that
+--     and the new one's from 0, never two of one raffle's ranges at one start,
+--     and the previous raffle closes the accounts a claim of its opened before
+--     its close), a close of entry accounts by whose accounts it closes (the
+--     previous raffle's still open as the slot began, the new raffle's only
+--     once it is cancelled), and one either raffle could have made marks both,
+--     a claim going to the new raffle and a close to the previous one. A
+--     transaction that does none of these is the new raffle's. A slot that
+--     reused the address twice (a raffle can be cancelled in the slot that
+--     created it, give its prize back and close) is placed between its last
+--     two raffles, never ends the newest there, so its later events still
+--     count, and marks all of its raffles `end_ambiguous`; a raffle created
+--     later is marked too when the one before it is, since that one may have
+--     ended before. A raffle that ended (cancelled, or its prize gone) in an
+--     earlier slot takes no claim, draw, cancel or prize event either: that
 --     event is an orphan, a later raffle's whose create has not arrived, and
 --     so is every event of a later slot than that orphan, until a create is
 --     folded. So a close or a create that never arrives takes nothing from the
@@ -262,7 +265,7 @@ CREATE TABLE raffles (
     -- rules, the entries nor the order inside a transaction tell apart (see
     -- the writer contract above). Also set on every raffle of a slot that
     -- reused its address twice, which the writer places between that slot's
-    -- last two raffles.
+    -- last two raffles, and on a raffle created after one that is set.
     end_ambiguous        boolean NOT NULL DEFAULT false,
     updated_at           timestamptz NOT NULL DEFAULT now(),
 
