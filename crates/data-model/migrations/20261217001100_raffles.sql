@@ -78,14 +78,17 @@
 --     no claim, draw, cancel or prize event either: that event is an orphan, a
 --     later raffle's whose create has not arrived, and so is every event of a
 --     later slot than that orphan, until a create is folded. So a close or a
---     create that never arrives takes nothing from the next raffle. A cleanup
---     or a close that a raffle that ended could take is its until an older
---     event of the next raffle's arrives, which flags the address: nothing in
---     either tells the two apart. A create that would change where stored
---     events belong (orphans at its address, or another raffle's events applied
---     in its slot) is left to the rebuild, and so is every event of the slot
---     that reused the address, so the result never depends on the order of
---     arrival.
+--     create that never arrives takes nothing from the next raffle, but for a
+--     close missing from a slot that reused the address twice: the newest kept
+--     open there takes the close of the next slot that reuses the address, as
+--     the same log read complete has it, until the missing close arrives and
+--     the rebuild places it again. A cleanup or a close that a raffle that
+--     ended could take is its until an older event of the next raffle's
+--     arrives, which flags the address: nothing in either tells the two apart.
+--     A create that would change where stored events belong (orphans at its
+--     address, or another raffle's events applied in its slot) is left to the
+--     rebuild, and so is every event of the slot that reused the address, so
+--     the result never depends on the order of arrival.
 --   * The config and the two registries are NOT folded: their state moves both
 --     ways, and two changes in one slot do not commute. Their events flag the
 --     mirror (`raffle_mirror`), and a read of the accounts replaces it.

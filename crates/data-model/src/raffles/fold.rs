@@ -43,23 +43,28 @@
 //! no close in that later slot the newest closed earlier, with its entry
 //! accounts, and takes nothing of it. A close that never arrives therefore
 //! leaves its raffle open and takes nothing from the next one, whatever order
-//! the next one's events arrive in. Nor does a raffle that ended in an
-//! earlier slot take what needs it live: once cancelled or once its prize has
-//! left, no claim, draw, cancel or prize claim, and once its prize has left,
-//! no reclaim. On the chain those are the next raffle's, whose create has not
-//! arrived. (A cleanup or a close it takes, as it would its own late one:
-//! nothing in either tells the two raffles apart without refusing some of its
-//! own, and the next raffle's older events, arriving after it, flag the
-//! address, so the rebuild gives it back.) An event the newest raffle cannot
-//! take (it closed or ended in an earlier slot, or there is none) is an
-//! orphan: the caller flags the address, and the rebuild that follows places
-//! it once its create is in the log. An orphan also shows that a raffle not
-//! yet seen was live in its slot, so every event of a later slot is an orphan
-//! too until a create is folded: the next raffle's cleanup and close do not
-//! go to the one before it either. (The writer leaves every event of the slot
-//! that reused an address to the rebuild, as it does a create there and a
-//! create at an address holding orphans, so that the answer never depends on
-//! the order the events arrived in.)
+//! the next one's events arrive in, but for one: a close missing from a slot
+//! that reused the address twice leaves the newest kept open there to take
+//! the close of the next slot that reuses the address, which may have been
+//! the next raffle's. The same log is also a complete one in which that close
+//! was the newest's, so a rebuild of it gives the same answer; the missing
+//! close, once it arrives, places it again. Nor does a raffle that ended in
+//! an earlier slot take what needs it live: once cancelled or once its prize
+//! has left, no claim, draw, cancel or prize claim, and once its prize has
+//! left, no reclaim. On the chain those are the next raffle's, whose create
+//! has not arrived. (A cleanup or a close it takes, as it would its own late
+//! one: nothing in either tells the two raffles apart without refusing some
+//! of its own, and the next raffle's older events, arriving after it, flag
+//! the address, so the rebuild gives it back.) An event the newest raffle
+//! cannot take (it closed or ended in an earlier slot, or there is none) is
+//! an orphan: the caller flags the address, and the rebuild that follows
+//! places it once its create is in the log. An orphan also shows that a
+//! raffle not yet seen was live in its slot, so every event of a later slot
+//! is an orphan too until a create is folded: the next raffle's cleanup and
+//! close do not go to the one before it either. (The writer leaves every
+//! event of the slot that reused an address to the rebuild, as it does a
+//! create there and a create at an address holding orphans, so that the
+//! answer never depends on the order the events arrived in.)
 
 use std::collections::{HashMap, HashSet};
 
