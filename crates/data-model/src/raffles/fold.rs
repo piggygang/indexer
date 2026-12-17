@@ -28,8 +28,14 @@
 //! splits at the create; what the new raffle cannot do yet, the prize mint
 //! and amount, and that a raffle is cancelled, lets its prize go and closes
 //! once decide the rest. Transactions none of it tells apart go to the raffle
-//! before first, in signature order, and mark both raffles `end_ambiguous`;
-//! one that does none of those things is the new raffle's. A close that never
+//! before first, in signature order, and mark both raffles `end_ambiguous`. A
+//! claim goes by its range, which follows on from its raffle's entries, and a
+//! close of entry accounts by whose accounts it closes ([`entries`]); one
+//! either raffle could have made marks both, a claim going to the new raffle
+//! and a close to the one before. A transaction that does none of these
+//! things is the new raffle's. A slot that reused the address twice is placed
+//! between its last two raffles and marks all of them, and the newest never
+//! ends there, so that its later events still count. A close that never
 //! arrives therefore leaves its raffle open and takes nothing from the next
 //! one, whatever order the next one's events arrive in. Nor does a raffle
 //! that ended in an earlier slot take what needs it live: once cancelled or
@@ -49,13 +55,13 @@
 //! create there and a create at an address holding orphans, so that the
 //! answer never depends on the order the events arrived in.)
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 use sqlx::PgConnection;
 
-use super::event::{to_time, Event};
+use super::event::{to_time, EntriesClaimed, EntryAccountsClosed, Event};
 use crate::types::{CancelReason, RaffleState};
 
 /// Where an event sits on the chain.
@@ -181,14 +187,16 @@ async fn place(
     };
     // An address reused twice in one slot had three raffles there, and the
     // slot is placed between its last two only: every one of them is marked,
-    // since nothing here decides how each ended.
-    if let Some(crowded) = crowded(instances, at.slot) {
-        let ids: Vec<i64> = crowded.iter().map(|instance| instance.id).collect();
-        sqlx::query("UPDATE raffles SET end_ambiguous = true WHERE id = ANY($1)")
-            .bind(&ids)
-            .execute(&mut *conn)
-            .await?;
-    }
+    // since nothing here decides how each ended. Nor does the newest end
+    // there: an end it took would refuse its later events.
+    let crowded = match crowded(instances, at.slot) {
+        Some(lived) => {
+            let ids: Vec<i64> = lived.iter().map(|instance| instance.id).collect();
+            mark(conn, &ids).await?;
+            true
+        }
+        None => false,
+    };
     // Only one raffle exists at an address at a time, so an older one still
     // open has a close that is missing, or that is in the newest one's
     // creating slot. There the raffle before had to end, give its prize back
@@ -201,7 +209,9 @@ async fn place(
     } else {
         None
     };
-    let ends_the_one_before = matches!(reuse, Some((Owner::Before, _)));
+    let ends_the_one_before =
+        matches!(reuse, Some((Owner::Before, _))) || (crowded && once(event).is_some());
+    let pair = reuse.map(|_| [instances[newest - 1].id, instances[newest].id]);
     let index = match event {
         _ if ends_the_one_before => Some(newest - 1),
         Event::RaffleClosed(_) if !open(newest) => None,
@@ -227,13 +237,20 @@ async fn place(
         }
     }
     apply_to(conn, id, at, event).await?;
-    if let Some((_, true)) = reuse {
-        sqlx::query("UPDATE raffles SET end_ambiguous = true WHERE id = $1")
-            .bind(id)
-            .execute(&mut *conn)
-            .await?;
+    // A guess leaves either raffle possibly wrong: both are marked.
+    if let (Some((_, true)), Some(pair)) = (reuse, pair) {
+        mark(conn, &pair).await?;
     }
     Ok(Applied::Applied)
+}
+
+/// Marks raffles `ids` `end_ambiguous`.
+async fn mark(conn: &mut PgConnection, ids: &[i64]) -> sqlx::Result<()> {
+    sqlx::query("UPDATE raffles SET end_ambiguous = true WHERE id = ANY($1)")
+        .bind(ids)
+        .execute(conn)
+        .await?;
+    Ok(())
 }
 
 /// What a raffle must be to take an event that needs it.
@@ -304,6 +321,10 @@ struct ReuseSlot {
     before_live: bool,
     /// Whether its prize was still in escrow when the slot began.
     before_prize: bool,
+    /// Its entries when the slot began: where its next claim starts.
+    before_total: u32,
+    /// The entry accounts it opened before the slot: wallets and NFTs.
+    before_accounts: HashSet<String>,
     /// The newest's create.
     created: Key,
 }
@@ -349,6 +370,23 @@ async fn reuse_owner(
         text.parse::<u64>()
             .map_err(|e| sqlx::Error::Decode(Box::new(e)))
     };
+    // Ranges follow one another from 0, so the last one's end is the total.
+    let (before_total,): (i64,) = sqlx::query_as(
+        "SELECT COALESCE(MAX(range_start + range_count), 0) FROM entry_ranges \
+          WHERE raffle_id = $1 AND slot < $2",
+    )
+    .bind(before.id)
+    .bind(at.slot)
+    .fetch_one(&mut *conn)
+    .await?;
+    let before_accounts: Vec<(String,)> = sqlx::query_as(
+        "SELECT wallet FROM entry_positions WHERE raffle_id = $1 AND first_claim_slot < $2 \
+         UNION SELECT nft FROM entry_receipts WHERE raffle_id = $1 AND claim_slot < $2",
+    )
+    .bind(before.id)
+    .bind(at.slot)
+    .fetch_all(&mut *conn)
+    .await?;
     let rows: Vec<(String, i32, String, Value)> = sqlx::query_as(
         "SELECT signature, event_index, name, data FROM raffle_events \
           WHERE raffle = $1 AND slot = $2 ORDER BY signature, event_index",
@@ -375,6 +413,11 @@ async fn reuse_owner(
         newest_amount: amount(newest_amount)?,
         before_live: before_ended.is_none_or(|ended| ended >= at.slot),
         before_prize: before_prize_out.is_none_or(|out| out >= at.slot),
+        before_total: u32::try_from(before_total).map_err(|e| sqlx::Error::Decode(Box::new(e)))?,
+        before_accounts: before_accounts
+            .into_iter()
+            .map(|(account,)| account)
+            .collect(),
         created: (created_signature, created_index),
     };
     Ok(owners(&slot, &events)
@@ -448,9 +491,12 @@ impl Group<'_> {
 /// raffle put in. A raffle is cancelled, lets its prize go and closes once
 /// each, and one that settles is never cancelled; the raffle before closes
 /// here, after its prize left, and a newest that closes or lets its prize go
-/// was cancelled.
+/// was cancelled. A claim and a close of entry accounts go by their entries
+/// ([`entries`]).
 /// What none of it decides goes to the raffle before first, in signature
 /// order, and is marked when another transaction could have been it; a
+/// claim or a close of entry accounts either raffle could have made is
+/// marked too, a claim the newest's and a close the raffle before's. A
 /// transaction that does none of these is the newest's.
 fn owners(slot: &ReuseSlot, events: &[(Key, Event)]) -> HashMap<Key, (Owner, bool)> {
     let mut groups: Vec<Group> = Vec::new();
@@ -474,8 +520,17 @@ fn owners(slot: &ReuseSlot, events: &[(Key, Event)]) -> HashMap<Key, (Owner, boo
         });
         groups[i].events.push((key, event));
     }
+    let entries = entries(slot, events);
+    let shown = |key: &Key| match entries.get(key) {
+        Some((true, false)) => Some(Owner::Before),
+        Some((false, true)) => Some(Owner::Newest),
+        _ => None,
+    };
     for group in groups.iter_mut().filter(|g| g.owner.is_none()) {
-        group.owner = group.events.iter().find_map(|(_, event)| pin(slot, event));
+        group.owner = group
+            .events
+            .iter()
+            .find_map(|(key, event)| pin(slot, event).or_else(|| shown(key)));
     }
     while let Some((i, owner, rivals)) = next(slot, &groups) {
         groups[i].owner = Some(owner);
@@ -486,6 +541,23 @@ fn owners(slot: &ReuseSlot, events: &[(Key, Event)]) -> HashMap<Key, (Owner, boo
             }
         }
     }
+    // A claim or a close of entry accounts either raffle could have made:
+    // a claim is the newest's, which is open, and a close the raffle
+    // before's, which had to close here. A guess.
+    for group in groups.iter_mut().filter(|g| g.owner.is_none()) {
+        let either = group
+            .events
+            .iter()
+            .find_map(|(key, event)| match (entries.get(key), event) {
+                (Some((true, true)), Event::EntriesClaimed(_)) => Some(Owner::Newest),
+                (Some((true, true)), _) => Some(Owner::Before),
+                _ => None,
+            });
+        if either.is_some() {
+            group.owner = either;
+            group.guess = true;
+        }
+    }
     let mut owners = HashMap::new();
     for group in &groups {
         let owner = group.owner.unwrap_or(Owner::Newest);
@@ -494,6 +566,93 @@ fn owners(slot: &ReuseSlot, events: &[(Key, Event)]) -> HashMap<Key, (Owner, boo
         }
     }
     owners
+}
+
+/// Which of the two raffles could have made each claim and each close of
+/// entry accounts in the slot that reused an address: `(before, newest)`.
+///
+/// A raffle's claims follow one another, each starting at the total the one
+/// before left: the raffle before's from its total as the slot began, the
+/// newest's from 0. The raffle before closed in this slot, and a raffle
+/// closes only once every entry account it opened is closed, so a claim of
+/// its here has its accounts closed here too. A close of entry accounts
+/// closes one raffle's: the raffle before's opened before the slot or by a
+/// claim it could have made, the newest's by a claim it could have made, and
+/// the newest closes them only once cancelled. The raffle before, live as
+/// the slot began, needed a cancel of the slot's unless it settled.
+fn entries<'a>(slot: &ReuseSlot, events: &'a [(Key, Event)]) -> HashMap<&'a Key, (bool, bool)> {
+    let claims: Vec<(&Key, &EntriesClaimed)> = events
+        .iter()
+        .filter_map(|(key, event)| match event {
+            Event::EntriesClaimed(e) => Some((key, e)),
+            _ => None,
+        })
+        .collect();
+    let closes: Vec<(&Key, &EntryAccountsClosed)> = events
+        .iter()
+        .filter_map(|(key, event)| match event {
+            Event::EntryAccountsClosed(e) => Some((key, e)),
+            _ => None,
+        })
+        .collect();
+    let opened = |e: &'a EntriesClaimed| std::iter::once(&e.wallet).chain(&e.nfts);
+    let cleaned: HashSet<&str> = closes
+        .iter()
+        .flat_map(|(_, e)| e.wallets.iter().chain(&e.nfts))
+        .map(String::as_str)
+        .collect();
+    let cleans =
+        |e: &'a EntriesClaimed| opened(e).all(|account| cleaned.contains(account.as_str()));
+    let reach = |from: u32, can: &dyn Fn(&'a EntriesClaimed) -> bool| {
+        let mut starts = HashSet::from([from]);
+        loop {
+            let known = starts.len();
+            for (_, e) in &claims {
+                if can(e) && starts.contains(&e.range.start) {
+                    starts.insert(e.total_entries);
+                }
+            }
+            if starts.len() == known {
+                return starts;
+            }
+        }
+    };
+    let before_starts = if slot.before_live {
+        reach(slot.before_total, &cleans)
+    } else {
+        HashSet::new()
+    };
+    let newest_starts = reach(0, &|_| true);
+    let mut could = HashMap::new();
+    let mut before_accounts: HashSet<&str> =
+        slot.before_accounts.iter().map(String::as_str).collect();
+    let mut newest_accounts = HashSet::new();
+    for (key, e) in &claims {
+        let before = slot.before_live && before_starts.contains(&e.range.start) && cleans(e);
+        let newest = newest_starts.contains(&e.range.start);
+        if before {
+            before_accounts.extend(opened(e).map(String::as_str));
+        }
+        if newest {
+            newest_accounts.extend(opened(e).map(String::as_str));
+        }
+        could.insert(*key, (before, newest));
+    }
+    let cancels = events
+        .iter()
+        .filter(|(_, event)| matches!(event, Event::RaffleCancelled(_)))
+        .count();
+    let settled = events.iter().any(|(_, event)| settles(event));
+    let newest_cancelled = cancels > usize::from(slot.before_live && !settled);
+    for (key, e) in &closes {
+        let mut closed = e.wallets.iter().chain(&e.nfts).map(String::as_str);
+        let before = closed
+            .clone()
+            .all(|account| before_accounts.contains(account));
+        let newest = newest_cancelled && closed.all(|account| newest_accounts.contains(account));
+        could.insert(*key, (before, newest));
+    }
+    could
 }
 
 /// The raffle one event alone shows its transaction is: a draw, a prize
