@@ -28,11 +28,12 @@
 --   * A raffle's address names a new raffle once the old one is closed, so a
 --     raffle is identified by the event that created it (signature and event
 --     index: one transaction can create several), never by its address
---     alone. A close closes the newest open raffle at its address (the older
---     one's when the newest was created in the close's own slot), so a close
---     that never arrives takes nothing from the next raffle; every other
---     event belongs to the newest open one, or to the newest if it closed in
---     the event's own slot (the event ran before that close). A
+--     alone. The raffles at an address follow one another, so an event
+--     belongs to the newest one there if it is open or closed in the event's
+--     own slot (the event ran before that close), and is an orphan otherwise;
+--     a close in the newest one's creating slot is the previous raffle's if
+--     that one is open. A close that never arrives takes nothing from the next
+--     raffle. A
 --     create that would change where stored events belong (orphans at its
 --     address, or another raffle's events applied in its slot) is left to the
 --     rebuild, so the result never depends on the order of arrival.

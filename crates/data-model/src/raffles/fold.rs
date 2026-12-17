@@ -15,15 +15,16 @@
 //!
 //! What does not commute is the boundary between two raffles at one
 //! address. A raffle's create is placed before the rest of its slot and its
-//! close after (the rebuild's order). A close closes the newest raffle open
-//! there, unless that one was created in the close's own slot and an older
-//! one is open too: then the close is the older one's, which had to be gone
-//! before the newer could be created. Every other event belongs to the
-//! newest open one, or, when none is, to the newest if it closed in the
-//! event's own slot: the event ran before that close. (So a close that never
-//! arrives leaves its raffle open, and takes nothing from the next one.) An event with no raffle to belong to is an
-//! orphan: the caller flags the address, and the rebuild that follows places
-//! it once its create is in the log. (A raffle closed and another created at
+//! close after (the rebuild's order). On the chain the raffles at an address
+//! follow one another, so an event belongs to the newest one there: if it is
+//! open, or closed in the event's own slot (the event ran before that close).
+//! A close is the exception in the slot that created the newest: the raffle
+//! before it had to be gone first, so the close is that one's if it is still
+//! open. A close that never arrives therefore leaves its raffle open and
+//! takes nothing from the next one, whatever order the next one's events
+//! arrive in. An event the newest raffle cannot take (it closed in an earlier
+//! slot, or there is none) is an orphan: the caller flags the address, and
+//! the rebuild that follows places it once its create is in the log. (A raffle closed and another created at
 //! its address in one slot leave that slot's other events ambiguous: they go
 //! to the new one. The program allows it; nothing in the events orders it.
 //! The writer leaves such a create to the rebuild, and so a create at an
@@ -103,28 +104,28 @@ pub(crate) async fn apply(
         });
         return Ok(Applied::Applied);
     }
-    // Two open raffles at one address mean the older one's close is missing,
-    // or is in the newer one's creating slot, sorted after that create: on
-    // the chain only one exists at a time.
-    let target = match event {
-        Event::RaffleClosed(_) => {
-            let open: Vec<usize> = (0..instances.len())
-                .filter(|&i| instances[i].closed_slot.is_none())
-                .collect();
-            match open[..] {
-                [] => None,
-                [.., previous, newest] if instances[newest].created_slot == at.slot => {
-                    instances.get_mut(previous)
+    // Only one raffle exists at an address at a time, so an older one still
+    // open has a close that is missing, or that is in the newest one's
+    // creating slot, sorted after that create.
+    let target = match instances.len().checked_sub(1) {
+        None => None,
+        Some(newest) => {
+            let open = |i: usize| instances[i].closed_slot.is_none();
+            let index = match event {
+                Event::RaffleClosed(_) if !open(newest) => None,
+                Event::RaffleClosed(_)
+                    if instances[newest].created_slot == at.slot
+                        && newest > 0
+                        && open(newest - 1) =>
+                {
+                    Some(newest - 1)
                 }
-                [.., newest] => instances.get_mut(newest),
-            }
+                Event::RaffleClosed(_) => Some(newest),
+                _ if open(newest) || instances[newest].closed_slot == Some(at.slot) => Some(newest),
+                _ => None,
+            };
+            index.map(|i| &mut instances[i])
         }
-        _ => match instances.iter().rposition(|i| i.closed_slot.is_none()) {
-            Some(newest_open) => instances.get_mut(newest_open),
-            None => instances
-                .last_mut()
-                .filter(|newest| newest.closed_slot == Some(at.slot)),
-        },
     };
     let Some(target) = target else {
         return Ok(Applied::Orphan);
