@@ -251,10 +251,10 @@ pub async fn record(pool: &PgPool, transaction: &Transaction) -> Result<Recorded
             // A create the rebuild has to place, because it changes where
             // events already stored belong: the address holds orphans it may
             // be theirs, or another raffle there has events applied in this
-            // slot, whose order against the create is unknown. And so an end
-            // in the slot that reused the address, which of the two raffles
-            // it ends can turn on the rest of the slot. Folding either here
-            // would make the result depend on the order of arrival.
+            // slot, whose order against the create is unknown. And so every
+            // event of the slot that reused the address: which raffle it is
+            // turns on the rest of the slot. Folding either here would make
+            // the result depend on the order of arrival.
             let create_moves = matches!(logged.event, Event::RaffleCreated(_))
                 && (state.orphans > 0
                     || (!known.instances.is_empty()
