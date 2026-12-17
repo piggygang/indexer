@@ -1406,6 +1406,25 @@ fn entered() -> Vec<Transaction> {
     ]
 }
 
+/// The old raffle, nobody entered.
+fn unentered() -> Vec<Transaction> {
+    vec![tx(1, 10, vec![created("first")])]
+}
+
+/// The old raffle, cancelled before the slot that reuses its address.
+fn cancelled_before() -> Vec<Transaction> {
+    vec![
+        tx(1, 10, vec![created("first")]),
+        tx(2, 20, vec![cancelled()]),
+    ]
+}
+
+/// The old raffle, entered and drawing when the slot that reuses its
+/// address begins.
+fn drawing() -> Vec<Transaction> {
+    [entered(), vec![tx(9, 12, vec![draw_requested(1)])]].concat()
+}
+
 fn second(mint: u8, amount: u64) -> Event {
     with_prize(created("second"), mint, amount)
 }
@@ -1423,18 +1442,20 @@ fn other() -> Event {
 /// one raffle's, except the new raffle's create, which splits its own; what
 /// a raffle cannot do in the slot that created it, the prize mint and amount
 /// and that a raffle ends and closes once decide the rest, so the old
-/// raffle's cleanup, cancel and prize stay its own. Only transactions none of
-/// it tells apart are a guess, dealt in signature order and marked on both
-/// raffles. In every case the transaction that would mislead sorts first,
-/// and every order of arrival gives the same rows.
+/// raffle's draw, cleanup, cancel and prize stay its own. Only transactions
+/// none of it tells apart are a guess, dealt in signature order and marked
+/// on both raffles. Every history is one the program can run (a raffle
+/// returns its prize between its cancel and its close, and closes its entry
+/// accounts before itself); in every case the transaction that would mislead
+/// sorts first, and every order of arrival gives the same rows.
 #[sqlx::test]
 #[ignore = "needs DATABASE_URL"]
 async fn both_raffles_ending_in_the_reuse_slot_keep_their_own_ends(pool: PgPool) {
-    let first_entered = || vec![(String::from("first"), pk(20), false)];
+    let cleaned = || vec![(String::from("first"), pk(20), true)];
     let cases = [
         (
             "the new raffle's cancel follows its create",
-            entered(),
+            unentered(),
             vec![
                 tx(3, 25, vec![second(4, 2), other()]),
                 tx(4, 25, vec![cancelled()]),
@@ -1459,11 +1480,11 @@ async fn both_raffles_ending_in_the_reuse_slot_keep_their_own_ends(pool: PgPool)
                     false,
                 ),
             ],
-            first_entered(),
+            Vec::new(),
         ),
         (
             "one transaction ends the old raffle and starts the new one",
-            entered(),
+            unentered(),
             vec![tx(
                 3,
                 25,
@@ -1494,11 +1515,11 @@ async fn both_raffles_ending_in_the_reuse_slot_keep_their_own_ends(pool: PgPool)
                     false,
                 ),
             ],
-            first_entered(),
+            Vec::new(),
         ),
         (
             "the old raffle's cancel precedes its close",
-            entered(),
+            unentered(),
             vec![
                 tx(3, 25, vec![other(), returned(4, 2)]),
                 tx(
@@ -1526,11 +1547,11 @@ async fn both_raffles_ending_in_the_reuse_slot_keep_their_own_ends(pool: PgPool)
                     false,
                 ),
             ],
-            first_entered(),
+            Vec::new(),
         ),
         (
             "a cancel goes with the prize of its transaction",
-            entered(),
+            unentered(),
             vec![
                 tx(3, 25, vec![other(), returned(4, 2)]),
                 tx(4, 25, vec![cancelled(), reclaimed(RaffleState::Cancelled)]),
@@ -1555,16 +1576,16 @@ async fn both_raffles_ending_in_the_reuse_slot_keep_their_own_ends(pool: PgPool)
                     false,
                 ),
             ],
-            first_entered(),
+            Vec::new(),
         ),
         (
             "nothing orders the two cancels",
-            entered(),
+            unentered(),
             vec![
                 tx(3, 25, vec![other()]),
                 tx(4, 25, vec![cancelled()]),
                 tx(5, 25, vec![reclaimed(RaffleState::Cancelled), closed()]),
-                tx(6, 25, vec![second(4, 2), returned(4, 2)]),
+                tx(6, 25, vec![second(4, 2)]),
             ],
             [
                 end(
@@ -1579,16 +1600,16 @@ async fn both_raffles_ending_in_the_reuse_slot_keep_their_own_ends(pool: PgPool)
                     "second",
                     "cancelled",
                     Some(("prize_defect", 50)),
-                    Some(2),
+                    None,
                     false,
                     true,
                 ),
             ],
-            first_entered(),
+            Vec::new(),
         ),
         (
             "a raffle that settles takes no cancel",
-            vec![tx(1, 10, vec![created("first")])],
+            unentered(),
             vec![
                 tx(3, 25, vec![other()]),
                 tx(4, 25, vec![reclaimed(RaffleState::Settled), closed()]),
@@ -1609,7 +1630,7 @@ async fn both_raffles_ending_in_the_reuse_slot_keep_their_own_ends(pool: PgPool)
         ),
         (
             "a raffle that settles takes no prize of its mint back",
-            vec![tx(1, 10, vec![created("first")])],
+            unentered(),
             vec![
                 tx(3, 25, vec![other()]),
                 tx(4, 25, vec![returned(3, 3)]),
@@ -1631,12 +1652,12 @@ async fn both_raffles_ending_in_the_reuse_slot_keep_their_own_ends(pool: PgPool)
         ),
         (
             "the amount tells two prizes of one mint apart",
-            entered(),
+            cancelled_before(),
             vec![
                 tx(3, 25, vec![second(3, 2), other()]),
                 tx(4, 25, vec![returned(3, 2)]),
-                tx(5, 25, vec![cancelled(), closed()]),
-                tx(6, 25, vec![reclaimed(RaffleState::Cancelled)]),
+                tx(5, 25, vec![reclaimed(RaffleState::Cancelled)]),
+                tx(6, 25, vec![closed()]),
             ],
             [
                 end(
@@ -1656,16 +1677,16 @@ async fn both_raffles_ending_in_the_reuse_slot_keep_their_own_ends(pool: PgPool)
                     false,
                 ),
             ],
-            first_entered(),
+            Vec::new(),
         ),
         (
             "nothing orders two prizes of one mint going back",
-            entered(),
+            cancelled_before(),
             vec![
                 tx(3, 25, vec![second(3, 1), other()]),
                 tx(4, 25, vec![returned(3, 2)]),
-                tx(5, 25, vec![cancelled(), closed()]),
-                tx(6, 25, vec![reclaimed(RaffleState::Cancelled)]),
+                tx(5, 25, vec![reclaimed(RaffleState::Cancelled)]),
+                tx(6, 25, vec![closed()]),
             ],
             [
                 end(
@@ -1685,15 +1706,23 @@ async fn both_raffles_ending_in_the_reuse_slot_keep_their_own_ends(pool: PgPool)
                     true,
                 ),
             ],
-            first_entered(),
+            Vec::new(),
         ),
         (
             "the new raffle's own close marks nothing of the old one's",
-            [entered(), vec![tx(9, 12, vec![draw_requested(1)])]].concat(),
+            drawing(),
             vec![
                 tx(3, 25, vec![cancelled(), returned(4, 2), closed()]),
                 tx(4, 25, vec![cancelled_because(CancelReason::DrawStuck)]),
-                tx(5, 25, vec![reclaimed(RaffleState::Cancelled), closed()]),
+                tx(
+                    5,
+                    25,
+                    vec![
+                        reclaimed(RaffleState::Cancelled),
+                        entries_closed(&[20], &[30]),
+                        closed(),
+                    ],
+                ),
                 tx(6, 25, vec![second(4, 2)]),
             ],
             [
@@ -1714,7 +1743,22 @@ async fn both_raffles_ending_in_the_reuse_slot_keep_their_own_ends(pool: PgPool)
                     false,
                 ),
             ],
-            first_entered(),
+            cleaned(),
+        ),
+        (
+            "the old raffle's draw is its own",
+            drawing(),
+            vec![
+                tx(3, 25, vec![winner_drawn(20, 0, 1)]),
+                tx(4, 25, vec![prize_claimed(20)]),
+                tx(5, 25, vec![entries_closed(&[20], &[30]), closed()]),
+                tx(6, 25, vec![second(4, 2)]),
+            ],
+            [
+                end("first", "settled", None, Some(1), true, false),
+                end("second", "active", None, None, false, false),
+            ],
+            cleaned(),
         ),
         (
             "the old raffle's cleanup before its close is its own",
@@ -1778,19 +1822,18 @@ async fn both_raffles_ending_in_the_reuse_slot_keep_their_own_ends(pool: PgPool)
 #[ignore = "needs DATABASE_URL"]
 async fn a_close_read_late_in_the_reuse_slot_places_the_slot_again(pool: PgPool) {
     let slot = |closes: bool| {
-        let fourth = if closes {
-            vec![cancelled(), closed()]
+        let fifth = if closes {
+            vec![reclaimed(RaffleState::Cancelled), closed()]
         } else {
-            vec![cancelled()]
+            vec![reclaimed(RaffleState::Cancelled)]
         };
         vec![
-            tx(3, 25, vec![other()]),
-            tx(4, 25, fourth),
-            tx(5, 25, vec![reclaimed(RaffleState::Cancelled)]),
-            tx(6, 25, vec![second(4, 2), returned(4, 2)]),
+            tx(3, 25, vec![second(3, 1), other()]),
+            tx(4, 25, vec![returned(3, 2)]),
+            tx(5, 25, fifth),
         ]
     };
-    let before = entered();
+    let before = cancelled_before();
     record_all(&pool, &before.iter().collect::<Vec<_>>()).await;
     record_all(&pool, &slot(false).iter().collect::<Vec<_>>()).await;
     settle(&pool).await;
@@ -1800,23 +1843,23 @@ async fn a_close_read_late_in_the_reuse_slot_places_the_slot_again(pool: PgPool)
             end(
                 "first",
                 "cancelled",
-                Some(("other", 51)),
-                Some(1),
+                Some(("prize_defect", 50)),
+                Some(2),
                 false,
                 true
             ),
             end(
                 "second",
                 "cancelled",
-                Some(("prize_defect", 50)),
-                Some(2),
+                Some(("other", 51)),
+                Some(1),
                 false,
                 true
             ),
         ]
     );
 
-    let recorded = record(&pool, &slot(true)[1]).await;
+    let recorded = record(&pool, &slot(true)[2]).await;
     assert_eq!(
         (recorded.inserted, recorded.applied, recorded.deferred),
         (1, 0, 1)

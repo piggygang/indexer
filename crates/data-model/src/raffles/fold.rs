@@ -416,13 +416,14 @@ impl Group<'_> {
 /// raffle's, except in the newest's create, where those before it are the
 /// raffle before's and those after it the newest's. A raffle created in
 /// this slot ends before its `end_ts`, which is at least `min_duration`
-/// (never 0) away: it cannot be drawn or settle here, so a prize claimed, a
-/// prize reclaimed from a settled raffle and a cancel for a stuck draw are
-/// the raffle before's. A prize goes back to the raffle that escrowed its
-/// mint, with all the escrow held, so never less than that raffle put in. A
-/// raffle is cancelled, lets its prize go and closes once each, and one that
-/// settles is never cancelled; the raffle before closes here, after its
-/// prize left, and a newest that closes or lets its prize go was cancelled.
+/// (never 0) away: it cannot be drawn or settle here, so a draw, a prize
+/// claimed, a prize reclaimed from a settled raffle and a cancel for a stuck
+/// draw are the raffle before's. A prize goes back to the raffle that
+/// escrowed its mint, with all the escrow held, so never less than that
+/// raffle put in. A raffle is cancelled, lets its prize go and closes once
+/// each, and one that settles is never cancelled; the raffle before closes
+/// here, after its prize left, and a newest that closes or lets its prize go
+/// was cancelled.
 /// What none of it decides goes to the raffle before first, in signature
 /// order, and is marked when another transaction could have been it; a
 /// transaction that does none of these is the newest's.
@@ -470,13 +471,13 @@ fn owners(slot: &ReuseSlot, events: &[(Key, Event)]) -> HashMap<Key, (Owner, boo
     owners
 }
 
-/// The raffle one event alone shows its transaction is: a prize claimed, a
-/// prize reclaimed from a settled raffle and a cancel for a stuck draw are
-/// the raffle before's, and a prize going back is the one whose escrow could
-/// hold it. One the raffle before cannot take is the newest's.
+/// The raffle one event alone shows its transaction is: a draw, a prize
+/// claimed, a prize reclaimed from a settled raffle and a cancel for a stuck
+/// draw are the raffle before's, and a prize going back is the one whose
+/// escrow could hold it. One the raffle before cannot take is the newest's.
 fn pin(slot: &ReuseSlot, event: &Event) -> Option<Owner> {
     let owner = match event {
-        Event::PrizeClaimed(_) => Owner::Before,
+        Event::DrawRequested(_) | Event::WinnerDrawn(_) | Event::PrizeClaimed(_) => Owner::Before,
         Event::PrizeReclaimed(e) if e.state != RaffleState::Cancelled => Owner::Before,
         Event::RaffleCancelled(e) if e.cancel_reason == CancelReason::DrawStuck => Owner::Before,
         Event::PrizeReclaimed(e) => {
@@ -503,9 +504,11 @@ fn pin(slot: &ReuseSlot, event: &Event) -> Option<Owner> {
 fn before_takes(slot: &ReuseSlot, event: &Event) -> bool {
     match event {
         Event::PrizeReclaimed(e) if e.state == RaffleState::Cancelled => slot.before_prize,
-        Event::RaffleCancelled(_) | Event::PrizeClaimed(_) | Event::PrizeReclaimed(_) => {
-            slot.before_live
-        }
+        Event::RaffleCancelled(_)
+        | Event::DrawRequested(_)
+        | Event::WinnerDrawn(_)
+        | Event::PrizeClaimed(_)
+        | Event::PrizeReclaimed(_) => slot.before_live,
         _ => true,
     }
 }
