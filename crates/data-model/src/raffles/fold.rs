@@ -15,10 +15,13 @@
 //!
 //! What does not commute is the boundary between two raffles at one
 //! address. A raffle's create is placed before the rest of its slot and its
-//! close after (the rebuild's order), a close closes the oldest raffle still
-//! open there, and every other event belongs to the newest open one, or,
-//! when none is, to the newest if it closed in the event's own slot: the
-//! event ran before that close. An event with no raffle to belong to is an
+//! close after (the rebuild's order). A close closes the newest raffle open
+//! there, unless that one was created in the close's own slot and an older
+//! one is open too: then the close is the older one's, which had to be gone
+//! before the newer could be created. Every other event belongs to the
+//! newest open one, or, when none is, to the newest if it closed in the
+//! event's own slot: the event ran before that close. (So a close that never
+//! arrives leaves its raffle open, and takes nothing from the next one.) An event with no raffle to belong to is an
 //! orphan: the caller flags the address, and the rebuild that follows places
 //! it once its create is in the log. (A raffle closed and another created at
 //! its address in one slot leave that slot's other events ambiguous: they go
@@ -46,6 +49,7 @@ pub(crate) struct At {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Instance {
     pub id: i64,
+    pub created_slot: i64,
     /// The slot of its close, once applied.
     pub closed_slot: Option<i64>,
 }
@@ -62,8 +66,8 @@ pub(crate) async fn instances(
     conn: &mut PgConnection,
     address: &str,
 ) -> sqlx::Result<Vec<Instance>> {
-    let rows: Vec<(i64, Option<i64>)> = sqlx::query_as(
-        "SELECT id, closed_slot \
+    let rows: Vec<(i64, i64, Option<i64>)> = sqlx::query_as(
+        "SELECT id, created_slot, closed_slot \
            FROM raffles WHERE address = $1 \
           ORDER BY created_slot, created_signature, created_event_index",
     )
@@ -72,7 +76,11 @@ pub(crate) async fn instances(
     .await?;
     Ok(rows
         .into_iter()
-        .map(|(id, closed_slot)| Instance { id, closed_slot })
+        .map(|(id, created_slot, closed_slot)| Instance {
+            id,
+            created_slot,
+            closed_slot,
+        })
         .collect())
 }
 
@@ -90,15 +98,27 @@ pub(crate) async fn apply(
         let id = create(conn, address, at, created).await?;
         instances.push(Instance {
             id,
+            created_slot: at.slot,
             closed_slot: None,
         });
         return Ok(Applied::Applied);
     }
     // Two open raffles at one address mean the older one's close is missing,
-    // or is in this slot and sorted after the newer one's create: on the
-    // chain only one exists at a time, so a close is the older one's.
+    // or is in the newer one's creating slot, sorted after that create: on
+    // the chain only one exists at a time.
     let target = match event {
-        Event::RaffleClosed(_) => instances.iter_mut().find(|i| i.closed_slot.is_none()),
+        Event::RaffleClosed(_) => {
+            let open: Vec<usize> = (0..instances.len())
+                .filter(|&i| instances[i].closed_slot.is_none())
+                .collect();
+            match open[..] {
+                [] => None,
+                [.., previous, newest] if instances[newest].created_slot == at.slot => {
+                    instances.get_mut(previous)
+                }
+                [.., newest] => instances.get_mut(newest),
+            }
+        }
         _ => match instances.iter().rposition(|i| i.closed_slot.is_none()) {
             Some(newest_open) => instances.get_mut(newest_open),
             None => instances

@@ -555,6 +555,71 @@ async fn a_slot_that_closes_a_raffle_and_creates_the_next_folds_one_way(pool: Pg
     }
 }
 
+/// A raffle whose close never arrived is still open in the projection, but
+/// its successor's close is the successor's: a close belongs to the newest
+/// raffle, and a missing one takes nothing from the next. When it does
+/// arrive, the rebuild puts it where the chain did.
+#[sqlx::test]
+#[ignore = "needs DATABASE_URL"]
+async fn a_missing_close_takes_nothing_from_the_next_raffle(pool: PgPool) {
+    let first_close = tx(6, 15, vec![closed()]);
+    let life = [
+        tx(1, 10, vec![created("first")]),
+        tx(2, 11, vec![claimed(20, 0, 1, 30)]),
+        tx(3, 12, vec![cancelled()]),
+        tx(4, 13, vec![reclaimed(RaffleState::Cancelled)]),
+        tx(5, 14, vec![entries_closed(&[20], &[30])]),
+        // The second raffle, after a close (slot 15) that is not delivered.
+        tx(7, 20, vec![created("second")]),
+        tx(8, 21, vec![claimed(21, 0, 3, 31)]),
+        tx(9, 22, vec![cancelled()]),
+        tx(10, 23, vec![reclaimed(RaffleState::Cancelled)]),
+        tx(11, 24, vec![entries_closed(&[21], &[31])]),
+        tx(12, 25, vec![closed()]),
+    ];
+    let recorded = record_all(&pool, &life.iter().collect::<Vec<_>>()).await;
+    assert!(recorded.iter().all(|r| r.applied == 1 && r.deferred == 0));
+    let closes: Vec<(String, Option<i64>)> =
+        sqlx::query_as("SELECT title, closed_slot FROM raffles ORDER BY created_slot")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        closes,
+        [("first".into(), None), ("second".into(), Some(25))]
+    );
+    // The rebuild agrees.
+    let rebuilt = raffles::rebuild(&pool, &pk(RAFFLE)).await.unwrap();
+    assert_eq!((rebuilt.raffles, rebuilt.orphans), (2, 0));
+    let after: Vec<(String, Option<i64>)> =
+        sqlx::query_as("SELECT title, closed_slot FROM raffles ORDER BY created_slot")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(after, closes);
+
+    // The missing close, delivered late, is the first raffle's.
+    let recorded = record(&pool, &first_close).await;
+    assert_eq!(recorded.deferred, 1);
+    settle(&pool).await;
+    let settled = snapshot(&pool, false).await;
+    let closes: Vec<(String, Option<i64>)> =
+        sqlx::query_as("SELECT title, closed_slot FROM raffles ORDER BY created_slot")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        closes,
+        [("first".into(), Some(15)), ("second".into(), Some(25))]
+    );
+    // And that is what the whole history, in order, gives.
+    clear(&pool).await;
+    let mut whole: Vec<&Transaction> = life.iter().collect();
+    whole.insert(5, &first_close);
+    record_all(&pool, &whole).await;
+    assert_eq!(snapshot(&pool, false).await, settled);
+}
+
 /// A claim that arrived before its create, with a rebuild between the two:
 /// the create, in the claim's slot, still places it.
 #[sqlx::test]
