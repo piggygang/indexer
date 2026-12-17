@@ -477,8 +477,10 @@ async fn reuse_owner(
         before_live: !closed_earlier && before_ended.is_none_or(|ended| ended >= at.slot),
         before_prize: !closed_earlier && before_prize_out.is_none_or(|out| out >= at.slot),
         before_total: u32::try_from(before_total).map_err(|e| sqlx::Error::Decode(Box::new(e)))?,
+        // A raffle before that closed earlier closed its accounts there.
         before_accounts: before_accounts
             .into_iter()
+            .filter(|_| !closed_earlier)
             .map(|(account,)| account)
             .collect(),
         created: (created_signature, created_index),

@@ -2804,6 +2804,68 @@ async fn a_guess_that_leaves_a_claim_to_neither_raffle_goes_the_other_way(pool: 
     }
 }
 
+/// A raffle kept open by a slot that reused its address twice, with no
+/// close in the slot that reuses it again, closed earlier, and its entry
+/// accounts with it: a cleanup there of an account it held open in the log
+/// is the new raffle's, which claimed that account again.
+#[sqlx::test]
+#[ignore = "needs DATABASE_URL"]
+async fn a_raffle_that_closed_earlier_keeps_no_entry_account_open_after(pool: PgPool) {
+    let crowded = [
+        tx(
+            3,
+            25,
+            vec![
+                other(),
+                reclaimed(RaffleState::Cancelled),
+                closed(),
+                second(4, 2),
+            ],
+        ),
+        tx(
+            4,
+            25,
+            vec![
+                other(),
+                returned(4, 2),
+                closed(),
+                with_prize(created("third"), 5, 1),
+            ],
+        ),
+        tx(5, 25, vec![other(), returned(5, 1)]),
+        // The third raffle's claim; its cleanup and close are not in the log.
+        tx(11, 27, vec![claimed(22, 0, 1, 32)]),
+    ];
+    let later = [
+        tx(6, 30, vec![with_prize(created("fourth"), 6, 1)]),
+        tx(7, 30, vec![claimed(22, 0, 1, 32), other()]),
+        tx(8, 30, vec![entries_closed(&[22], &[32])]),
+    ];
+    let mut expected = None;
+    for order in permutations(later.len()) {
+        clear(&pool).await;
+        record_all(&pool, &unentered().iter().collect::<Vec<_>>()).await;
+        record_all(&pool, &crowded.iter().collect::<Vec<_>>()).await;
+        record_all(&pool, &order.iter().map(|&i| &later[i]).collect::<Vec<_>>()).await;
+        settle(&pool).await;
+        assert_eq!(
+            positions(&pool).await,
+            [
+                ("third".into(), pk(22), false),
+                ("fourth".into(), pk(22), true),
+            ],
+            "{order:?}"
+        );
+        let rows = snapshot(&pool, false).await;
+        raffles::rebuild(&pool, &pk(RAFFLE)).await.unwrap();
+        assert_eq!(snapshot(&pool, false).await, rows, "{order:?}");
+        match &expected {
+            None => expected = Some(rows),
+            Some(expected) => assert_eq!(&rows, expected, "{order:?}"),
+        }
+    }
+}
+
 /// An entry account the old raffle closed in an earlier slot is not its
 /// own in the slot that reuses its address, a position and a receipt each
 /// on their own: the new raffle's close of it there is the new raffle's, and
