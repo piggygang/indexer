@@ -235,7 +235,7 @@ fn a_create_with_a_nul_in_its_text_is_kept() {
     let indexer_data_model::raffles::Event::RaffleCreated(stored) = stored else {
         panic!("a create");
     };
-    assert!(stored.title.ends_with('\u{FFFD}'), "{:?}", stored.title);
+    assert_eq!(stored.title.chars().last(), Some('\u{FFFD}'));
     assert_eq!(stored.description, "\u{FFFD}");
 }
 
