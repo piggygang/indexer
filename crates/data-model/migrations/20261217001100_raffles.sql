@@ -42,7 +42,10 @@
 --     cancelled, lets its prize go and closes once, and one that settles is
 --     never cancelled. Transactions that none of it tells apart are dealt in
 --     signature order and mark both raffles `end_ambiguous`; one that is no
---     cancel, prize or close is the new raffle's. A raffle that ended
+--     cancel, prize or close is the new raffle's. A slot that reused the
+--     address twice (a raffle can be cancelled in the slot that created it,
+--     give its prize back and close) is placed between its last two raffles
+--     and marks all of its raffles `end_ambiguous`. A raffle that ended
 --     (cancelled, or its prize gone) in an earlier slot takes no claim, draw,
 --     cancel or prize event either: that event is an orphan, a later raffle's
 --     whose create has not arrived, and so is every event of a later slot than
@@ -249,7 +252,8 @@ CREATE TABLE raffles (
     -- slot that reused its address, could as well be the other raffle's
     -- there: transactions that neither the program's rules nor their own
     -- order tell apart, dealt in signature order (see the writer contract
-    -- above).
+    -- above). Also set on every raffle of a slot that reused its address
+    -- twice, which the writer places between that slot's last two raffles.
     end_ambiguous        boolean NOT NULL DEFAULT false,
     updated_at           timestamptz NOT NULL DEFAULT now(),
 

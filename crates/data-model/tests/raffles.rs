@@ -1893,6 +1893,74 @@ async fn a_close_read_late_in_the_reuse_slot_places_the_slot_again(pool: PgPool)
     assert_eq!(snapshot(&pool, false).await, rows);
 }
 
+/// A raffle can be cancelled in the slot that created it, give its prize
+/// back and close, and its address take a third raffle in that slot. The
+/// slot is placed between its last two raffles only, so all three are
+/// marked, in every order of arrival.
+#[sqlx::test]
+#[ignore = "needs DATABASE_URL"]
+async fn an_address_reused_twice_in_a_slot_marks_all_its_raffles(pool: PgPool) {
+    let third = || with_prize(created("third"), 5, 1);
+    let cases = [
+        (
+            "each create in the transaction that closes the raffle before",
+            vec![
+                tx(
+                    3,
+                    25,
+                    vec![
+                        other(),
+                        reclaimed(RaffleState::Cancelled),
+                        closed(),
+                        second(4, 2),
+                    ],
+                ),
+                tx(4, 25, vec![other(), returned(4, 2), closed(), third()]),
+            ],
+        ),
+        (
+            "every cancel in a transaction of its own",
+            vec![
+                tx(3, 25, vec![other()]),
+                tx(
+                    4,
+                    25,
+                    vec![reclaimed(RaffleState::Cancelled), closed(), second(4, 2)],
+                ),
+                tx(5, 25, vec![other(), returned(4, 2)]),
+                tx(6, 25, vec![closed(), third()]),
+            ],
+        ),
+    ];
+    let marked = |all: Vec<End>| {
+        let mut marked: Vec<(String, bool)> = all.into_iter().map(|e| (e.0, e.6)).collect();
+        marked.sort();
+        marked
+    };
+    let all = [
+        ("first".to_owned(), true),
+        ("second".to_owned(), true),
+        ("third".to_owned(), true),
+    ];
+    for (case, slot) in cases {
+        let mut expected = None;
+        for order in permutations(slot.len()) {
+            clear(&pool).await;
+            record_all(&pool, &unentered().iter().collect::<Vec<_>>()).await;
+            record_all(&pool, &order.iter().map(|&i| &slot[i]).collect::<Vec<_>>()).await;
+            settle(&pool).await;
+            assert_eq!(marked(ends(&pool).await), all, "{case} {order:?}");
+            let rows = snapshot(&pool, false).await;
+            raffles::rebuild(&pool, &pk(RAFFLE)).await.unwrap();
+            assert_eq!(snapshot(&pool, false).await, rows, "{case} {order:?}");
+            match &expected {
+                None => expected = Some(rows),
+                Some(expected) => assert_eq!(&rows, expected, "{case} {order:?}"),
+            }
+        }
+    }
+}
+
 /// A raffle that ended in an earlier slot, by its cancel or by its prize
 /// leaving, takes nothing that needs it live, even while its close is
 /// missing: a claim, draw, cancel or reclaim after it is the next raffle's,

@@ -179,6 +179,16 @@ async fn place(
     let Some(newest) = instances.len().checked_sub(1) else {
         return Ok(Applied::Orphan);
     };
+    // An address reused twice in one slot had three raffles there, and the
+    // slot is placed between its last two only: every one of them is marked,
+    // since nothing here decides how each ended.
+    if let Some(crowded) = crowded(instances, at.slot) {
+        let ids: Vec<i64> = crowded.iter().map(|instance| instance.id).collect();
+        sqlx::query("UPDATE raffles SET end_ambiguous = true WHERE id = ANY($1)")
+            .bind(&ids)
+            .execute(&mut *conn)
+            .await?;
+    }
     // Only one raffle exists at an address at a time, so an older one still
     // open has a close that is missing, or that is in the newest one's
     // creating slot. There the raffle before had to end, give its prize back
@@ -244,6 +254,21 @@ fn reuse_slot(instances: &[Instance], slot: i64) -> bool {
         }
         _ => false,
     }
+}
+
+/// The raffles of `instances` that lived in `slot`, when they are more than
+/// two: those created there and the one open when it began. The program
+/// allows it (a raffle can be cancelled in the slot that created it, give
+/// its prize back and close), and `reuse_owner` places a slot between two.
+fn crowded(instances: &[Instance], slot: i64) -> Option<&[Instance]> {
+    let first = instances.iter().position(|i| i.created_slot == slot)?;
+    let last = instances.iter().rposition(|i| i.created_slot == slot)?;
+    let start = match first.checked_sub(1) {
+        Some(before) if instances[before].closed_slot.is_none_or(|c| c == slot) => before,
+        _ => first,
+    };
+    let lived = &instances[start..=last];
+    (lived.len() > 2).then_some(lived)
 }
 
 /// Whether `event` is left to the rebuild: an event of the slot that reused
