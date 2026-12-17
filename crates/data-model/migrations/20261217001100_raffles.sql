@@ -32,14 +32,19 @@
 --     The raffles at an address follow one another, so an event belongs to the
 --     newest one there if it is open or closed in the event's own slot (the
 --     event ran before that close), and is an orphan otherwise; a close in the
---     newest one's creating slot is the previous raffle's if that one is open,
---     and so are the first cancel there and the first prize event naming its
---     prize mint, if it can take them (it had to end before it closed; a
---     second of either is the new raffle's). A raffle that ended (cancelled,
---     or its prize gone) in an earlier slot takes no claim, draw, cancel or
---     prize event either: that event is an orphan, a later raffle's whose
---     create has not arrived, and so is every event of a later slot than that
---     orphan, until a create is folded. So a close or a create that never
+--     newest one's creating slot is the previous raffle's if that one is open.
+--     Which of the two a cancel or a prize event there ends, the whole slot
+--     decides: the order inside a transaction (before the new raffle's create
+--     or the old one's close is the old raffle's, after either the new one's),
+--     what a raffle cannot do in the slot that created it (be drawn, settle,
+--     have its draw stuck), the prize mint, and that a raffle ends once and
+--     one that settles is never cancelled. Two cancels, or two prizes of one
+--     mint going back, that none of it tells apart are dealt in signature
+--     order and mark both raffles `end_ambiguous`. A raffle that ended
+--     (cancelled, or its prize gone) in an earlier slot takes no claim, draw,
+--     cancel or prize event either: that event is an orphan, a later raffle's
+--     whose create has not arrived, and so is every event of a later slot than
+--     that orphan, until a create is folded. So a close or a create that never
 --     arrives takes nothing from the next raffle. A cleanup or a close that a
 --     raffle that ended could take is its until an older event of the next
 --     raffle's arrives, which flags the address: nothing in either tells the
@@ -239,6 +244,12 @@ CREATE TABLE raffles (
     closed_signature     text COLLATE "C" CHECK (is_signature(closed_signature)),
     closed_slot          bigint CHECK (closed_slot >= 0),
     closed_at            timestamptz,
+    -- Set when this raffle's cancel, or its prize leaving, in the slot that
+    -- reused its address could as well be the other raffle's there: two of a
+    -- kind, from separate transactions, that neither the program's rules nor
+    -- the order inside a transaction tell apart. They are dealt in signature
+    -- order (see the writer contract above).
+    end_ambiguous        boolean NOT NULL DEFAULT false,
     updated_at           timestamptz NOT NULL DEFAULT now(),
 
     -- Only shapes that hold whatever order a slot's events arrive in.
