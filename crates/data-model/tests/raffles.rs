@@ -3268,6 +3268,88 @@ async fn two_ranges_of_one_raffle_at_one_start_are_never_unmarked(pool: PgPool) 
     }
 }
 
+/// The cleanup missing from the log above, delivered late, gives the old
+/// raffle back the range its absence left doubled: the rebuild places both
+/// claims as the complete log has them, and nothing stays marked for it.
+#[sqlx::test]
+#[ignore = "needs DATABASE_URL"]
+async fn a_late_cleanup_gives_back_the_range_its_absence_doubled(pool: PgPool) {
+    let slot = [
+        tx(
+            3,
+            25,
+            vec![
+                other(),
+                reclaimed(RaffleState::Cancelled),
+                closed(),
+                second(4, 2),
+            ],
+        ),
+        tx(4, 25, vec![claimed(21, 0, 1, 31)]),
+        tx(5, 25, vec![claimed(22, 0, 1, 32)]),
+    ];
+    let cleanup = tx(6, 25, vec![entries_closed(&[21], &[31])]);
+    clear(&pool).await;
+    record_all(&pool, &unentered().iter().collect::<Vec<_>>()).await;
+    record_all(&pool, &[&slot[0], &slot[1], &slot[2], &cleanup]).await;
+    settle(&pool).await;
+    let complete = snapshot(&pool, false).await;
+    for order in rotations(slot.len()) {
+        clear(&pool).await;
+        record_all(&pool, &unentered().iter().collect::<Vec<_>>()).await;
+        record_all(&pool, &order.iter().map(|&i| &slot[i]).collect::<Vec<_>>()).await;
+        settle(&pool).await;
+        assert!(ends(&pool).await.iter().all(|end| end.6), "{order:?}");
+        record(&pool, &cleanup).await;
+        settle(&pool).await;
+        let stored: Vec<(String, i64, i16)> = sqlx::query_as(
+            "SELECT r.title, g.range_start, g.range_count \
+               FROM entry_ranges g JOIN raffles r ON r.id = g.raffle_id \
+              ORDER BY r.created_slot, r.created_signature, g.range_start",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            stored,
+            [("first".to_string(), 0, 1), ("second".into(), 0, 1)],
+            "{order:?}"
+        );
+        assert_eq!(
+            positions(&pool).await,
+            [
+                ("first".to_string(), pk(21), true),
+                ("second".into(), pk(22), false),
+            ],
+            "{order:?}"
+        );
+        assert_eq!(
+            receipts(&pool).await,
+            [
+                ("first".to_string(), pk(31), true),
+                ("second".into(), pk(32), false),
+            ],
+            "{order:?}"
+        );
+        assert_eq!(
+            ends(&pool).await,
+            [
+                end(
+                    "first",
+                    "cancelled",
+                    Some(("other", 51)),
+                    Some(1),
+                    true,
+                    false,
+                ),
+                end("second", "active", None, None, false, false),
+            ],
+            "{order:?}"
+        );
+        assert_eq!(snapshot(&pool, false).await, complete, "{order:?}");
+    }
+}
+
 /// A raffle kept open by a slot that reused its address twice, with no
 /// close in the slot that reuses it again, closed earlier, and its entry
 /// accounts with it: a cleanup there of an account it held open in the log
