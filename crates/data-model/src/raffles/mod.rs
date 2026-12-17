@@ -28,7 +28,7 @@ use sqlx::{PgConnection, PgPool};
 pub use event::{Event, InvalidEvent};
 
 use crate::types::RaffleState;
-use fold::{Applied, At, Instance};
+use fold::{Applied, At, Known};
 
 /// One transaction's events, ready to write.
 #[derive(Debug, Clone)]
@@ -182,7 +182,7 @@ pub async fn record(pool: &PgPool, transaction: &Transaction) -> Result<Recorded
         block_time: transaction.block_time,
     };
     // The raffles at each address, read once its first event is applied.
-    let mut raffles: HashMap<&str, Vec<Instance>> = HashMap::new();
+    let mut raffles: HashMap<&str, Known> = HashMap::new();
     for logged in &events {
         let inserted: Option<i32> = sqlx::query_scalar(
             "INSERT INTO raffle_events \
@@ -241,7 +241,10 @@ pub async fn record(pool: &PgPool, transaction: &Transaction) -> Result<Recorded
         let in_order = !state.dirty && state.applied_slot.is_none_or(|s| transaction.slot >= s);
         let applied = if in_order {
             if !raffles.contains_key(address) {
-                let known = fold::instances(&mut tx, address).await?;
+                let known = Known {
+                    instances: fold::instances(&mut tx, address).await?,
+                    unseen_since: state.unseen_since,
+                };
                 raffles.insert(address, known);
             }
             let known = raffles.get_mut(address).expect("just read");
@@ -252,7 +255,8 @@ pub async fn record(pool: &PgPool, transaction: &Transaction) -> Result<Recorded
             // would make the result depend on the order of arrival.
             let replaces = matches!(logged.event, Event::RaffleCreated(_))
                 && (state.orphans > 0
-                    || (!known.is_empty() && state.applied_slot == Some(transaction.slot)));
+                    || (!known.instances.is_empty()
+                        && state.applied_slot == Some(transaction.slot)));
             if replaces {
                 Applied::Orphan
             } else {
@@ -319,6 +323,8 @@ struct AddressState {
     dirty: bool,
     /// Events the last rebuild found no raffle for.
     orphans: i32,
+    /// The slot from which the last rebuild saw a raffle not yet created.
+    unseen_since: Option<i64>,
     /// An event was applied, so `applied_slot` moved.
     advanced: bool,
 }
@@ -335,8 +341,9 @@ async fn lock(
             .execute(&mut *conn)
             .await?;
     }
-    let rows: Vec<(String, Option<i64>, bool, i32)> = sqlx::query_as(
-        "SELECT address, applied_slot, dirty, orphan_events FROM raffle_addresses \
+    let rows: Vec<AddressRow> = sqlx::query_as(
+        "SELECT address, applied_slot, dirty, orphan_events, unseen_raffle_slot \
+           FROM raffle_addresses \
           WHERE address = ANY($1::text[]) ORDER BY address FOR UPDATE",
     )
     .bind(addresses)
@@ -344,16 +351,26 @@ async fn lock(
     .await?;
     Ok(rows
         .into_iter()
-        .map(|(address, applied_slot, dirty, orphans)| {
+        .map(|row| {
             let state = AddressState {
-                applied_slot,
-                dirty,
-                orphans,
+                applied_slot: row.applied_slot,
+                dirty: row.dirty,
+                orphans: row.orphan_events,
+                unseen_since: row.unseen_raffle_slot,
                 advanced: false,
             };
-            (address, state)
+            (row.address, state)
         })
         .collect())
+}
+
+#[derive(sqlx::FromRow)]
+struct AddressRow {
+    address: String,
+    applied_slot: Option<i64>,
+    dirty: bool,
+    orphan_events: i32,
+    unseen_raffle_slot: Option<i64>,
 }
 
 /// Folds every event of `address` again, in one transaction: its projection
@@ -412,13 +429,13 @@ pub async fn rebuild(pool: &PgPool, address: &str) -> Result<Rebuilt, RecordErro
         .await?;
     }
 
-    let mut instances = Vec::new();
+    let mut known = Known::default();
     // The creates replayed, by their events: what the raffles kept are.
     let mut created_signatures = Vec::new();
     let mut created_indexes = Vec::new();
     let mut orphans = 0;
     for (at, event) in &events {
-        if let Applied::Orphan = fold::apply(&mut tx, address, at, event, &mut instances).await? {
+        if let Applied::Orphan = fold::apply(&mut tx, address, at, event, &mut known).await? {
             orphans += 1;
         }
         if let Event::RaffleCreated(_) = event {
@@ -442,12 +459,13 @@ pub async fn rebuild(pool: &PgPool, address: &str) -> Result<Rebuilt, RecordErro
     sqlx::query(
         "UPDATE raffle_addresses SET \
             applied_slot = GREATEST(applied_slot, $2), dirty = false, \
-            orphan_events = $3, rebuilt_at = now() \
+            orphan_events = $3, unseen_raffle_slot = $4, rebuilt_at = now() \
           WHERE address = $1",
     )
     .bind(address)
     .bind(newest)
     .bind(i32::try_from(orphans).unwrap_or(i32::MAX))
+    .bind(known.unseen_since)
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -455,7 +473,7 @@ pub async fn rebuild(pool: &PgPool, address: &str) -> Result<Rebuilt, RecordErro
     Ok(Rebuilt {
         address: address.to_owned(),
         events: events.len(),
-        raffles: instances.len(),
+        raffles: known.instances.len(),
         orphans,
     })
 }

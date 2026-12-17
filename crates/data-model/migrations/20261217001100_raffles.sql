@@ -22,7 +22,8 @@
 --     the block), so every step of the fold commutes with the others of its
 --     slot: counts that only grow take the greatest, bit sets OR, the state
 --     only moves forward, and a claim and the close of its entry accounts
---     write disjoint columns of one row. The rebuild puts a slot's creates
+--     write disjoint columns of one row, which keeps the newest close no
+--     older than its last claim. The rebuild puts a slot's creates
 --     first and its closes last, and sorts the rest by signature and
 --     event_index only to be deterministic.
 --   * A raffle's address names a new raffle once the old one is closed, so a
@@ -34,9 +35,10 @@
 --     a close in the newest one's creating slot is the previous raffle's if
 --     that one is open. A raffle that ended (cancelled, or its prize gone) in
 --     an earlier slot takes no claim, draw, cancel or prize event either: that
---     event is an orphan, a later raffle's whose create has not arrived. So a
---     close or a create that never arrives takes nothing from the next
---     raffle. A
+--     event is an orphan, a later raffle's whose create has not arrived, and
+--     so is every event of a later slot than that orphan, until a create is
+--     folded. So a close or a create that never arrives takes nothing from
+--     the next raffle. A
 --     create that would change where stored events belong (orphans at its
 --     address, or another raffle's events applied in its slot) is left to the
 --     rebuild, so the result never depends on the order of arrival.
@@ -77,7 +79,14 @@ CREATE TABLE raffle_addresses (
     -- Events the last rebuild found no raffle for: a claim whose create was
     -- never delivered, for one. The sweep (PIG-120) brings the create, and
     -- the rebuild that follows places them.
-    orphan_events integer NOT NULL DEFAULT 0 CHECK (orphan_events >= 0)
+    orphan_events integer NOT NULL DEFAULT 0 CHECK (orphan_events >= 0),
+    -- The slot of the first of them that no raffle created here could take,
+    -- after the newest was created: a raffle whose create is not in the log
+    -- was live there, so every event of a later slot is an orphan too, until
+    -- a create is folded. Set by the rebuild, read by the writer.
+    unseen_raffle_slot bigint CHECK (unseen_raffle_slot >= 0),
+    CONSTRAINT raffle_addresses_unseen_has_orphans
+        CHECK (unseen_raffle_slot IS NULL OR orphan_events > 0)
 );
 CREATE INDEX raffle_addresses_dirty ON raffle_addresses (address) WHERE dirty;
 

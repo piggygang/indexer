@@ -9,8 +9,10 @@
 //!   prize applied before the draw it follows still leaves the raffle
 //!   Settled;
 //! - a claim and the close of its entry accounts write disjoint columns of
-//!   one row, whichever creates it, and only a claim from a later slot than
-//!   the close clears it (the accounts were opened again);
+//!   one row, whichever creates it. The row keeps the newest close no older
+//!   than its last claim: the program closes a raffle's entry accounts only
+//!   once it has ended, so in a claim's own slot the close came after it,
+//!   and a claim from a later slot opened them again;
 //! - what happens once (the draw, the prize leaving, the cancel, the close)
 //!   keeps the first that is applied, and on the chain there is only one.
 //!
@@ -29,8 +31,11 @@
 //! those are the next raffle's, whose create has not arrived. An event the
 //! newest raffle cannot take (it closed or ended in an earlier slot, or there
 //! is none) is an orphan: the caller flags the address, and the rebuild that
-//! follows places it once its create is in the log. (A raffle closed and
-//! another created at its address in one slot leave that slot's other events
+//! follows places it once its create is in the log. An orphan also shows that
+//! a raffle not yet seen was live in its slot, so every event of a later slot
+//! is an orphan too until a create is folded: the next raffle's cleanup and
+//! close do not go to the one before it either. (A raffle closed and another
+//! created at its address in one slot leave that slot's other events
 //! ambiguous: they go to the new one. The program allows it; nothing in the
 //! events orders it. The writer leaves such a create to the rebuild, and so a
 //! create at an address holding orphans, so that the answer never depends on
@@ -90,25 +95,57 @@ pub(crate) async fn instances(
         .collect())
 }
 
-/// Applies `event`, at `address`, to the raffle it belongs to among
-/// `instances`, which it keeps up to date: a create adds one, a close closes
-/// one.
+/// What the fold knows of one address.
+#[derive(Debug, Default)]
+pub(crate) struct Known {
+    /// Its raffles, oldest first.
+    pub instances: Vec<Instance>,
+    /// The slot of the first event none of them could take since the newest
+    /// was created: a raffle whose create is not in the log was live there.
+    pub unseen_since: Option<i64>,
+}
+
+/// Applies `event`, at `address`, to the raffle it belongs to, and keeps
+/// `known` up to date: a create adds a raffle, a close closes one, and an
+/// orphan shows a raffle not yet seen.
 pub(crate) async fn apply(
     conn: &mut PgConnection,
     address: &str,
     at: &At,
     event: &Event,
-    instances: &mut Vec<Instance>,
+    known: &mut Known,
 ) -> sqlx::Result<Applied> {
     if let Event::RaffleCreated(created) = event {
         let id = create(conn, address, at, created).await?;
-        instances.push(Instance {
+        known.instances.push(Instance {
             id,
             created_slot: at.slot,
             closed_slot: None,
         });
+        // The unseen raffle, live in an earlier slot, was gone by this one.
+        known.unseen_since = None;
         return Ok(Applied::Applied);
     }
+    // A raffle whose create is missing was live in an earlier slot, so this
+    // event is that one's or a later one's: never one created before it.
+    if known.unseen_since.is_some_and(|slot| slot < at.slot) {
+        return Ok(Applied::Orphan);
+    }
+    let applied = place(conn, at, event, &mut known.instances).await?;
+    if let Applied::Orphan = applied {
+        known.unseen_since.get_or_insert(at.slot);
+    }
+    Ok(applied)
+}
+
+/// Applies a non-create `event` to the newest of `instances` that can take
+/// it, if one can.
+async fn place(
+    conn: &mut PgConnection,
+    at: &At,
+    event: &Event,
+    instances: &mut [Instance],
+) -> sqlx::Result<Applied> {
     // Only one raffle exists at an address at a time, so an older one still
     // open has a close that is missing, or that is in the newest one's
     // creating slot, sorted after that create.
@@ -147,8 +184,9 @@ pub(crate) async fn apply(
         | Event::PrizeClaimed(_)
         | Event::RaffleCancelled(_) => true,
         // A cancelled raffle's prize goes back after the cancel, so only the
-        // prize leaving ends a reclaim's raffle.
-        Event::PrizeReclaimed(_) => false,
+        // prize leaving ends that reclaim's raffle. A reclaim that settles
+        // its raffle is a live one's.
+        Event::PrizeReclaimed(e) => e.state != RaffleState::Cancelled,
         _ => {
             if let Event::RaffleClosed(_) = event {
                 target.closed_slot = Some(at.slot);
@@ -361,7 +399,11 @@ async fn apply_to(conn: &mut PgConnection, id: i64, at: &At, event: &Event) -> s
                     closed_signature = EXCLUDED.closed_signature, \
                     closed_slot = EXCLUDED.closed_slot, \
                     closed_at = EXCLUDED.closed_at \
-                  WHERE entry_positions.closed_signature IS NULL",
+                  WHERE (entry_positions.closed_slot IS NULL \
+                         OR (entry_positions.closed_slot, entry_positions.closed_signature) \
+                          < (EXCLUDED.closed_slot, EXCLUDED.closed_signature)) \
+                    AND (entry_positions.last_claim_slot IS NULL \
+                         OR entry_positions.last_claim_slot <= EXCLUDED.closed_slot)",
             )
             .bind(id)
             .bind(&at.signature)
@@ -378,7 +420,11 @@ async fn apply_to(conn: &mut PgConnection, id: i64, at: &At, event: &Event) -> s
                     closed_signature = EXCLUDED.closed_signature, \
                     closed_slot = EXCLUDED.closed_slot, \
                     closed_at = EXCLUDED.closed_at \
-                  WHERE entry_receipts.closed_signature IS NULL",
+                  WHERE (entry_receipts.closed_slot IS NULL \
+                         OR (entry_receipts.closed_slot, entry_receipts.closed_signature) \
+                          < (EXCLUDED.closed_slot, EXCLUDED.closed_signature)) \
+                    AND (entry_receipts.claim_slot IS NULL \
+                         OR entry_receipts.claim_slot <= EXCLUDED.closed_slot)",
             )
             .bind(id)
             .bind(&at.signature)
