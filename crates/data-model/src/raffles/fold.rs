@@ -34,30 +34,31 @@
 //! either raffle could have made marks both, a claim going to the new raffle
 //! and a close to the one before. A transaction that does none of these
 //! things is the new raffle's. A slot that reused the address twice is placed
-//! between its last two raffles and marks all of them, and the newest never
-//! ends there, so that its later events still count; the next raffle created
-//! there is marked too, since that newest may have ended before it, and that
-//! newest closed earlier, and takes nothing of it, not even a close, when its
-//! own slot holds a close for each raffle that lived there or the later one
-//! holds none. A close that never arrives therefore leaves its raffle open
-//! and takes nothing from the next one, whatever order the next one's events
-//! arrive in. Nor does a raffle that ended in an earlier slot take what needs
-//! it live: once cancelled or once its prize has left, no claim, draw, cancel
-//! or prize claim, and once its prize has left, no reclaim. On the chain
-//! those are the next raffle's, whose create has not arrived. (A cleanup or a
-//! close it takes, as it would its own late one: nothing in either tells the
-//! two raffles apart without refusing some of its own, and the next raffle's
-//! older events, arriving after it, flag the address, so the rebuild gives it
-//! back.) An event the newest raffle cannot take (it closed or ended in an
-//! earlier slot, or there is none) is an orphan: the caller flags the
-//! address, and the rebuild that follows places it once its create is in the
-//! log. An orphan also shows that a raffle not yet seen was live in its slot,
-//! so every event of a later slot is an orphan too until a create is folded:
-//! the next raffle's cleanup and close do not go to the one before it either.
-//! (The writer leaves every event of the slot that reused an address to the
-//! rebuild, as it does a create there and a create at an address holding
-//! orphans, so that the answer never depends on the order the events arrived
-//! in.)
+//! between its last two raffles and marks all of them. The newest ends there
+//! only when the slot holds a close for every raffle that lived in it, with
+//! the slot's last cancel, prize going back and close (created there, it
+//! cannot settle); otherwise it is kept open, so that its later events still
+//! count, the next raffle created there is marked too, since that newest may
+//! have ended before it, and with no close in that later slot the newest
+//! closed earlier and takes nothing of it. A close that never arrives
+//! therefore leaves its raffle open and takes nothing from the next one,
+//! whatever order the next one's events arrive in. Nor does a raffle that
+//! ended in an earlier slot take what needs it live: once cancelled or once
+//! its prize has left, no claim, draw, cancel or prize claim, and once its
+//! prize has left, no reclaim. On the chain those are the next raffle's,
+//! whose create has not arrived. (A cleanup or a close it takes, as it would
+//! its own late one: nothing in either tells the two raffles apart without
+//! refusing some of its own, and the next raffle's older events, arriving
+//! after it, flag the address, so the rebuild gives it back.) An event the
+//! newest raffle cannot take (it closed or ended in an earlier slot, or there
+//! is none) is an orphan: the caller flags the address, and the rebuild that
+//! follows places it once its create is in the log. An orphan also shows that
+//! a raffle not yet seen was live in its slot, so every event of a later slot
+//! is an orphan too until a create is folded: the next raffle's cleanup and
+//! close do not go to the one before it either. (The writer leaves every
+//! event of the slot that reused an address to the rebuild, as it does a
+//! create there and a create at an address holding orphans, so that the
+//! answer never depends on the order the events arrived in.)
 
 use std::collections::{HashMap, HashSet};
 
@@ -197,9 +198,46 @@ async fn place(
         Some(lived) => {
             let ids: Vec<i64> = lived.iter().map(|instance| instance.id).collect();
             mark(conn, &ids).await?;
-            true
+            Some(lived.len())
         }
-        None => false,
+        None => None,
+    };
+    // Unless the slot holds a close for every raffle that lived in it: then
+    // none outlived it, so nothing of a later slot is taken for the newest.
+    // Created here, it could not settle, so it was cancelled and its prize
+    // went back before it closed: of each of those, the slot's last is its.
+    let ends_the_newest = match twice {
+        Some(lived) if newest_ends(event) => {
+            let rows: Vec<(String, i32, String, Value)> = sqlx::query_as(
+                "SELECT signature, event_index, name, data FROM raffle_events \
+                  WHERE raffle = $1 AND slot = $2 \
+                    AND name IN ('RaffleCancelled', 'PrizeReclaimed', 'RaffleClosed') \
+                  ORDER BY signature DESC, event_index DESC",
+            )
+            .bind(address)
+            .bind(at.slot)
+            .fetch_all(&mut *conn)
+            .await?;
+            let mut ends = Vec::with_capacity(rows.len());
+            for (signature, index, name, data) in rows {
+                let logged = Event::from_stored(&name, data)
+                    .map_err(|e| sqlx::Error::Decode(Box::new(e)))?;
+                if newest_ends(&logged) {
+                    ends.push(((signature, index), logged));
+                }
+            }
+            let closes = ends
+                .iter()
+                .filter(|(_, logged)| matches!(logged, Event::RaffleClosed(_)))
+                .count();
+            let key = (at.signature.clone(), at.event_index);
+            closes >= lived
+                && ends
+                    .iter()
+                    .find(|(_, logged)| once(logged) == once(event))
+                    .is_some_and(|(last, _)| *last == key)
+        }
+        _ => false,
     };
     // Only one raffle exists at an address at a time, so an older one still
     // open has a close that is missing, or that is in the newest one's
@@ -209,19 +247,17 @@ async fn place(
     let open = |i: usize| instances[i].closed_slot.is_none();
     let reuse = if reuse_slot(instances, at.slot) {
         let (before, newest) = (instances[newest - 1], instances[newest]);
-        // The newest of an earlier slot that reused the address twice is
-        // kept open there, though it may have closed: how many raffles lived
-        // in that slot.
-        let kept_open = (before.created_slot < at.slot)
-            .then(|| crowded(instances, before.created_slot))
-            .flatten()
-            .map(<[Instance]>::len);
+        // The newest of a slot that reused the address twice, still open:
+        // kept open there, since that slot did not close every raffle that
+        // lived in it, though it may have closed.
+        let kept_open = crowded(instances, before.created_slot).is_some();
         Some(reuse_owner(conn, address, at, event, before, newest, kept_open).await?)
     } else {
         None
     };
-    let ends_the_one_before =
-        matches!(reuse, Some((Owner::Before, _))) || (twice && once(event).is_some());
+    let ends_the_one_before = !ends_the_newest
+        && (matches!(reuse, Some((Owner::Before, _)))
+            || (twice.is_some() && once(event).is_some()));
     let pair = reuse.map(|_| [instances[newest - 1].id, instances[newest].id]);
     let index = match event {
         _ if ends_the_one_before => Some(newest - 1),
@@ -327,10 +363,6 @@ struct ReuseSlot {
     before_amount: u64,
     newest_mint: String,
     newest_amount: u64,
-    /// Whether the raffle before was still open when the slot began: false
-    /// only for one an earlier slot that reused the address twice kept open
-    /// though it closed there.
-    before_open: bool,
     /// Whether the raffle before was live when the slot began: neither
     /// cancelled nor its prize gone.
     before_live: bool,
@@ -355,7 +387,7 @@ async fn reuse_owner(
     event: &Event,
     before: Instance,
     newest: Instance,
-    kept_open: Option<usize>,
+    kept_open: bool,
 ) -> sqlx::Result<(Owner, bool)> {
     let (before_mint, before_amount, before_ended, before_prize_out, before_unsure): (
         String,
@@ -430,33 +462,18 @@ async fn reuse_owner(
         events.push((key.clone(), event.clone()));
         events.sort_by(|(a, _), (b, _)| a.cmp(b));
     }
-    // The raffle before closed here or earlier. Kept open by a slot that
-    // reused the address twice, it closed in that slot when the slot holds a
-    // close for each raffle that lived in it, or when this one holds none,
-    // and then it takes nothing of this one, not even a close.
-    let closed_earlier = match kept_open {
-        None => false,
-        Some(lived) => {
-            let (closes,): (i64,) = sqlx::query_as(
-                "SELECT count(*) FROM raffle_events \
-                  WHERE raffle = $1 AND slot = $2 AND name = 'RaffleClosed'",
-            )
-            .bind(address)
-            .bind(before.created_slot)
-            .fetch_one(&mut *conn)
-            .await?;
-            usize::try_from(closes).is_ok_and(|closes| closes >= lived)
-                || !events
-                    .iter()
-                    .any(|(_, logged)| matches!(logged, Event::RaffleClosed(_)))
-        }
-    };
+    // The raffle before closed here or earlier: kept open by a slot that
+    // reused the address twice, with no close here, it closed in that slot
+    // and takes nothing of this one.
+    let closed_earlier = kept_open
+        && !events
+            .iter()
+            .any(|(_, logged)| matches!(logged, Event::RaffleClosed(_)));
     let slot = ReuseSlot {
         before_mint,
         before_amount: amount(before_amount)?,
         newest_mint,
         newest_amount: amount(newest_amount)?,
-        before_open: !closed_earlier,
         before_live: !closed_earlier && before_ended.is_none_or(|ended| ended >= at.slot),
         before_prize: !closed_earlier && before_prize_out.is_none_or(|out| out >= at.slot),
         before_total: u32::try_from(before_total).map_err(|e| sqlx::Error::Decode(Box::new(e)))?,
@@ -489,6 +506,18 @@ fn once(event: &Event) -> Option<Once> {
         Event::PrizeClaimed(_) | Event::PrizeReclaimed(_) => Some(Once::Prize),
         Event::RaffleClosed(_) => Some(Once::Close),
         _ => None,
+    }
+}
+
+/// An end the newest raffle of a slot can take there, having been created
+/// in it: a cancel for any reason but a stuck draw, its prize going back from
+/// a cancelled raffle, and its close.
+fn newest_ends(event: &Event) -> bool {
+    match event {
+        Event::RaffleCancelled(e) => e.cancel_reason != CancelReason::DrawStuck,
+        Event::PrizeReclaimed(e) => e.state == RaffleState::Cancelled,
+        Event::RaffleClosed(_) => true,
+        _ => false,
     }
 }
 
@@ -936,7 +965,6 @@ fn before_takes(slot: &ReuseSlot, event: &Event) -> bool {
         | Event::WinnerDrawn(_)
         | Event::PrizeClaimed(_)
         | Event::PrizeReclaimed(_) => slot.before_live,
-        Event::RaffleClosed(_) => slot.before_open,
         _ => true,
     }
 }

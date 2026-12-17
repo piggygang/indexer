@@ -2066,82 +2066,150 @@ async fn a_claim_in_a_slot_that_reused_its_address_twice_is_its_own_raffles(pool
     }
 }
 
-/// The newest raffle of a slot that reused its address twice is kept open,
-/// though it may have closed there. A raffle created at that address later
-/// is marked too. The one kept open closed earlier when its slot holds a
-/// close for each raffle that lived there, or when the later slot holds
-/// none, and then the later slot's cancel, prize and close are the later
-/// raffle's, even with a prize either raffle could have escrowed.
+/// The newest raffle of a slot that reused its address twice ends there
+/// only when the slot holds a close for every raffle that lived in it: then
+/// it takes the slot's last cancel, prize going back and close, and a later
+/// raffle's events are that raffle's own, a close in a transaction of its
+/// own or a prize either could have escrowed included, and nothing of it is
+/// a guess. Otherwise the newest is kept open, and a raffle created after it
+/// is marked too, since it may have ended before; with no close in that
+/// later slot, it did, and takes nothing of it.
 #[sqlx::test]
 #[ignore = "needs DATABASE_URL"]
-async fn a_raffle_after_a_slot_that_reused_its_address_twice_is_marked(pool: PgPool) {
+async fn a_raffle_after_a_slot_that_reused_its_address_twice_takes_its_own_events(pool: PgPool) {
     let third = || with_prize(created("third"), 5, 1);
-    let crowded = [
-        tx(
-            3,
-            25,
-            vec![
-                other(),
-                reclaimed(RaffleState::Cancelled),
-                closed(),
-                second(4, 2),
-            ],
-        ),
-        tx(4, 25, vec![other(), returned(4, 2), closed(), third()]),
-        tx(5, 25, vec![other(), returned(5, 1), closed()]),
-    ];
+    let crowded = |third_closes: bool| {
+        let mut third_ends = vec![other(), returned(5, 1)];
+        if third_closes {
+            third_ends.push(closed());
+        }
+        vec![
+            tx(
+                3,
+                25,
+                vec![
+                    other(),
+                    reclaimed(RaffleState::Cancelled),
+                    closed(),
+                    second(4, 2),
+                ],
+            ),
+            tx(4, 25, vec![other(), returned(4, 2), closed(), third()]),
+            tx(5, 25, third_ends),
+        ]
+    };
+    let fourth = |mint| with_prize(created("fourth"), mint, 1);
+    let ended = end(
+        "third",
+        "cancelled",
+        Some(("other", 51)),
+        Some(1),
+        true,
+        true,
+    );
+    let kept = end("third", "active", None, None, false, true);
+    let cancelled = |marked| {
+        end(
+            "fourth",
+            "cancelled",
+            Some(("other", 51)),
+            None,
+            false,
+            marked,
+        )
+    };
+    let closed_fourth = end(
+        "fourth",
+        "cancelled",
+        Some(("other", 51)),
+        Some(1),
+        true,
+        false,
+    );
     let cases = [
         (
-            "a cancel alone",
-            vec![
-                tx(6, 30, vec![with_prize(created("fourth"), 6, 1)]),
-                tx(7, 30, vec![other()]),
-            ],
-            end(
-                "fourth",
-                "cancelled",
-                Some(("other", 51)),
-                None,
-                false,
-                true,
-            ),
+            "every raffle closes, then a cancel alone",
+            true,
+            vec![tx(6, 30, vec![fourth(6)]), tx(7, 30, vec![other()])],
+            vec![ended.clone(), cancelled(false)],
         ),
         (
-            "a cancel, the third raffle's prize and a close",
+            "every raffle closes, then a cancel, a prize either could hold and a close",
+            true,
             vec![
-                tx(6, 30, vec![with_prize(created("fourth"), 5, 1)]),
+                tx(6, 30, vec![fourth(5)]),
                 tx(7, 30, vec![other(), returned(5, 1), closed()]),
             ],
-            end(
-                "fourth",
-                "cancelled",
-                Some(("other", 51)),
-                Some(1),
-                true,
-                true,
-            ),
+            vec![ended.clone(), closed_fourth.clone()],
         ),
         (
-            "a close in a transaction of its own",
+            "every raffle closes, then a close in a transaction of its own",
+            true,
             vec![
-                tx(6, 30, vec![with_prize(created("fourth"), 5, 1)]),
+                tx(6, 30, vec![fourth(5)]),
                 tx(7, 30, vec![other(), returned(5, 1)]),
                 tx(8, 30, vec![closed()]),
             ],
-            end(
-                "fourth",
-                "cancelled",
-                Some(("other", 51)),
-                Some(1),
-                true,
-                true,
-            ),
+            vec![ended.clone(), closed_fourth.clone()],
+        ),
+        (
+            "every raffle closes, then the next slot reuses the address too",
+            true,
+            vec![
+                tx(6, 30, vec![fourth(6)]),
+                tx(
+                    7,
+                    30,
+                    vec![
+                        other(),
+                        returned(6, 1),
+                        closed(),
+                        with_prize(created("fifth"), 7, 1),
+                    ],
+                ),
+                tx(8, 30, vec![other(), returned(7, 1), closed()]),
+                tx(9, 35, vec![with_prize(created("sixth"), 7, 1)]),
+                tx(10, 35, vec![other(), returned(7, 1), closed()]),
+            ],
+            vec![
+                ended.clone(),
+                closed_fourth.clone(),
+                end(
+                    "fifth",
+                    "cancelled",
+                    Some(("other", 51)),
+                    Some(1),
+                    true,
+                    false,
+                ),
+                end(
+                    "sixth",
+                    "cancelled",
+                    Some(("other", 51)),
+                    Some(1),
+                    true,
+                    false,
+                ),
+            ],
+        ),
+        (
+            "the newest outlives the slot, and the next slot holds no close",
+            false,
+            vec![tx(6, 30, vec![fourth(6)]), tx(7, 30, vec![other()])],
+            vec![kept, cancelled(true)],
         ),
     ];
-    for (case, later, fourth) in cases {
+    for (case, third_closes, later, want) in cases {
+        let crowded = crowded(third_closes);
+        // Every order of each slot; a longer tail in order and reversed.
+        let later_orders = if later.len() <= 3 {
+            permutations(later.len())
+        } else {
+            vec![(0..later.len()).collect(), (0..later.len()).rev().collect()]
+        };
         let mut expected = None;
         for order in permutations(crowded.len()) {
-            for later_order in permutations(later.len()) {
+            for later_order in &later_orders {
                 clear(&pool).await;
                 record_all(&pool, &unentered().iter().collect::<Vec<_>>()).await;
                 record_all(
@@ -2156,22 +2224,9 @@ async fn a_raffle_after_a_slot_that_reused_its_address_twice_is_marked(pool: PgP
                 .await;
                 settle(&pool).await;
                 let ends = ends(&pool).await;
-                let marked: Vec<(String, bool)> = ends.iter().map(|e| (e.0.clone(), e.6)).collect();
-                assert_eq!(
-                    marked,
-                    [
-                        ("first".to_owned(), true),
-                        ("second".to_owned(), true),
-                        ("third".to_owned(), true),
-                        ("fourth".to_owned(), true),
-                    ],
-                    "{case} {order:?} {later_order:?}"
-                );
-                assert_eq!(
-                    ends.last(),
-                    Some(&fourth),
-                    "{case} {order:?} {later_order:?}"
-                );
+                let marked: Vec<bool> = ends[..2].iter().map(|e| e.6).collect();
+                assert_eq!(marked, [true, true], "{case} {order:?} {later_order:?}");
+                assert_eq!(ends[2..], want[..], "{case} {order:?} {later_order:?}");
                 let rows = snapshot(&pool, false).await;
                 raffles::rebuild(&pool, &pk(RAFFLE)).await.unwrap();
                 assert_eq!(
@@ -2188,6 +2243,52 @@ async fn a_raffle_after_a_slot_that_reused_its_address_twice_is_marked(pool: PgP
             }
         }
     }
+}
+
+/// After a slot that reused its address twice and closed every raffle that
+/// lived in it, a claim that arrives before its raffle's create is no
+/// raffle's yet: the newest of that slot closed there, so it waits for the
+/// create instead of landing on it.
+#[sqlx::test]
+#[ignore = "needs DATABASE_URL"]
+async fn a_claim_after_a_slot_that_closed_every_raffle_waits_for_its_create(pool: PgPool) {
+    let crowded = [
+        tx(
+            3,
+            25,
+            vec![
+                other(),
+                reclaimed(RaffleState::Cancelled),
+                closed(),
+                second(4, 2),
+            ],
+        ),
+        tx(
+            4,
+            25,
+            vec![
+                other(),
+                returned(4, 2),
+                closed(),
+                with_prize(created("third"), 5, 1),
+            ],
+        ),
+        tx(5, 25, vec![other(), returned(5, 1), closed()]),
+    ];
+    record_all(&pool, &unentered().iter().collect::<Vec<_>>()).await;
+    record_all(&pool, &crowded.iter().collect::<Vec<_>>()).await;
+    settle(&pool).await;
+
+    let claim = record(&pool, &tx(6, 30, vec![claimed(21, 0, 1, 31)])).await;
+    assert_eq!((claim.applied, claim.deferred), (0, 1));
+    assert_eq!(positions(&pool).await, []);
+
+    record(&pool, &tx(7, 30, vec![created("fourth")])).await;
+    settle(&pool).await;
+    assert_eq!(positions(&pool).await, [("fourth".into(), pk(21), false)]);
+    let rows = snapshot(&pool, false).await;
+    raffles::rebuild(&pool, &pk(RAFFLE)).await.unwrap();
+    assert_eq!(snapshot(&pool, false).await, rows);
 }
 
 /// The claims and the closes of entry accounts in the slot that reused an
