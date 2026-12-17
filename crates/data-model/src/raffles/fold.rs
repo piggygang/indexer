@@ -36,15 +36,16 @@
 //! things is the new raffle's. A slot that reused the address twice is placed
 //! between its last two raffles and marks all of them, and the newest never
 //! ends there, so that its later events still count; the next raffle created
-//! there is marked too, since that newest may have ended before it. A close
-//! that never arrives therefore leaves its raffle open and takes nothing from
-//! the next one, whatever order the next one's events arrive in. Nor does a
-//! raffle that ended in an earlier slot take what needs it live: once
-//! cancelled or once its prize has left, no claim, draw, cancel or prize
-//! claim, and once its prize has left, no reclaim. On the chain those are the
-//! next raffle's, whose create has not arrived. (A cleanup or a close it
-//! takes, as it would its own late one: nothing in either tells the two
-//! raffles apart without refusing some of its own, and the next raffle's
+//! there is marked too, since that newest may have ended before it, and with
+//! no close in its creating slot that newest closed earlier and takes nothing
+//! of it. A close that never arrives therefore leaves its raffle open and
+//! takes nothing from the next one, whatever order the next one's events
+//! arrive in. Nor does a raffle that ended in an earlier slot take what needs
+//! it live: once cancelled or once its prize has left, no claim, draw, cancel
+//! or prize claim, and once its prize has left, no reclaim. On the chain
+//! those are the next raffle's, whose create has not arrived. (A cleanup or a
+//! close it takes, as it would its own late one: nothing in either tells the
+//! two raffles apart without refusing some of its own, and the next raffle's
 //! older events, arriving after it, flag the address, so the rebuild gives it
 //! back.) An event the newest raffle cannot take (it closed or ended in an
 //! earlier slot, or there is none) is an orphan: the caller flags the
@@ -191,7 +192,7 @@ async fn place(
     // slot is placed between its last two only: every one of them is marked,
     // since nothing here decides how each ended. Nor does the newest end
     // there: an end it took would refuse its later events.
-    let crowded = match crowded(instances, at.slot) {
+    let twice = match crowded(instances, at.slot) {
         Some(lived) => {
             let ids: Vec<i64> = lived.iter().map(|instance| instance.id).collect();
             mark(conn, &ids).await?;
@@ -207,12 +208,15 @@ async fn place(
     let open = |i: usize| instances[i].closed_slot.is_none();
     let reuse = if reuse_slot(instances, at.slot) {
         let (before, newest) = (instances[newest - 1], instances[newest]);
-        Some(reuse_owner(conn, address, at, event, before, newest).await?)
+        // The newest of a slot that reused the address twice is kept open
+        // there, though it may have closed.
+        let kept_open = crowded(instances, before.created_slot).is_some();
+        Some(reuse_owner(conn, address, at, event, before, newest, kept_open).await?)
     } else {
         None
     };
     let ends_the_one_before =
-        matches!(reuse, Some((Owner::Before, _))) || (crowded && once(event).is_some());
+        matches!(reuse, Some((Owner::Before, _))) || (twice && once(event).is_some());
     let pair = reuse.map(|_| [instances[newest - 1].id, instances[newest].id]);
     let index = match event {
         _ if ends_the_one_before => Some(newest - 1),
@@ -342,6 +346,7 @@ async fn reuse_owner(
     event: &Event,
     before: Instance,
     newest: Instance,
+    kept_open: bool,
 ) -> sqlx::Result<(Owner, bool)> {
     let (before_mint, before_amount, before_ended, before_prize_out, before_unsure): (
         String,
@@ -416,13 +421,20 @@ async fn reuse_owner(
         events.push((key.clone(), event.clone()));
         events.sort_by(|(a, _), (b, _)| a.cmp(b));
     }
+    // The raffle before closed here or earlier: kept open by a slot that
+    // reused the address twice, with no close here, it closed in that slot
+    // and takes nothing of this one.
+    let closed_earlier = kept_open
+        && !events
+            .iter()
+            .any(|(_, logged)| matches!(logged, Event::RaffleClosed(_)));
     let slot = ReuseSlot {
         before_mint,
         before_amount: amount(before_amount)?,
         newest_mint,
         newest_amount: amount(newest_amount)?,
-        before_live: before_ended.is_none_or(|ended| ended >= at.slot),
-        before_prize: before_prize_out.is_none_or(|out| out >= at.slot),
+        before_live: !closed_earlier && before_ended.is_none_or(|ended| ended >= at.slot),
+        before_prize: !closed_earlier && before_prize_out.is_none_or(|out| out >= at.slot),
         before_total: u32::try_from(before_total).map_err(|e| sqlx::Error::Decode(Box::new(e)))?,
         before_accounts: before_accounts
             .into_iter()
@@ -534,16 +546,24 @@ fn owners(slot: &ReuseSlot, events: &[(Key, Event)]) -> HashMap<Key, (Owner, boo
         });
         groups[i].events.push((key, event));
     }
-    let entries = entries(slot, events);
-    let shown = |key: &Key| match entries.get(key) {
-        Some(Placed::Shown(owner)) => Some(*owner),
-        _ => None,
-    };
+    for group in groups.iter_mut().filter(|g| g.owner.is_none()) {
+        group.owner = group.events.iter().find_map(|(_, event)| pin(slot, event));
+    }
+    // What a transaction is already, the entries take as given.
+    let fixed: HashMap<&Key, Owner> = groups
+        .iter()
+        .filter_map(|g| g.owner.map(|owner| (g, owner)))
+        .flat_map(|(g, owner)| g.events.iter().map(move |(key, _)| (*key, owner)))
+        .collect();
+    let entries = entries(slot, events, &fixed);
     for group in groups.iter_mut().filter(|g| g.owner.is_none()) {
         group.owner = group
             .events
             .iter()
-            .find_map(|(key, event)| pin(slot, event).or_else(|| shown(key)));
+            .find_map(|(key, _)| match entries.get(key) {
+                Some(Placed::Shown(owner)) => Some(*owner),
+                _ => None,
+            });
     }
     while let Some((i, owner, rivals)) = next(slot, &groups) {
         groups[i].owner = Some(owner);
@@ -592,7 +612,11 @@ fn owners(slot: &ReuseSlot, events: &[(Key, Event)]) -> HashMap<Key, (Owner, boo
 /// could have made, the newest's by a claim it could have made, and the
 /// newest closes them only once cancelled. The raffle before, live as the
 /// slot began, needed a cancel of the slot's unless it settled.
-fn entries<'a>(slot: &ReuseSlot, events: &'a [(Key, Event)]) -> HashMap<&'a Key, Placed> {
+fn entries<'a>(
+    slot: &ReuseSlot,
+    events: &'a [(Key, Event)],
+    fixed: &HashMap<&Key, Owner>,
+) -> HashMap<&'a Key, Placed> {
     let claims: Vec<(&Key, &EntriesClaimed)> = events
         .iter()
         .filter_map(|(key, event)| match event {
@@ -637,11 +661,12 @@ fn entries<'a>(slot: &ReuseSlot, events: &'a [(Key, Event)]) -> HashMap<&'a Key,
     let newest_starts = reach(0, &|_| true);
     let mut could: Vec<(bool, bool)> = claims
         .iter()
-        .map(|(_, e)| {
-            (
+        .map(|(key, e)| match fixed.get(key) {
+            Some(owner) => (*owner == Owner::Before, *owner == Owner::Newest),
+            None => (
                 slot.before_live && before_starts.contains(&e.range.start) && cleans(e),
                 newest_starts.contains(&e.range.start),
-            )
+            ),
         })
         .collect();
     // A raffle's ranges never share a start, so a start one raffle's claim
@@ -723,6 +748,10 @@ fn entries<'a>(slot: &ReuseSlot, events: &'a [(Key, Event)]) -> HashMap<&'a Key,
     // A close of entry accounts either raffle could have made is the raffle
     // before's, which had to close here: a guess.
     for (key, e) in &closes {
+        if let Some(owner) = fixed.get(key) {
+            placed.insert(*key, Placed::Shown(*owner));
+            continue;
+        }
         let mut closed = e.wallets.iter().chain(&e.nfts).map(String::as_str);
         let before = closed
             .clone()

@@ -2002,7 +2002,8 @@ async fn an_address_reused_twice_in_a_slot_marks_all_its_raffles(pool: PgPool) {
 
 /// The newest raffle of a slot that reused its address twice is kept open,
 /// though it may have closed there. A raffle created at that address later
-/// cannot be told from it in its own creating slot, so it is marked too.
+/// is marked too; with no close in its creating slot, the one kept open
+/// closed earlier, so that slot's cancel is the later raffle's.
 #[sqlx::test]
 #[ignore = "needs DATABASE_URL"]
 async fn a_raffle_after_a_slot_that_reused_its_address_twice_is_marked(pool: PgPool) {
@@ -2046,6 +2047,18 @@ async fn a_raffle_after_a_slot_that_reused_its_address_twice_is_marked(pool: PgP
                 ("third".to_owned(), true),
                 ("fourth".to_owned(), true),
             ],
+            "{order:?}"
+        );
+        assert_eq!(
+            ends(&pool).await.pop(),
+            Some(end(
+                "fourth",
+                "cancelled",
+                Some(("other", 51)),
+                None,
+                false,
+                true
+            )),
             "{order:?}"
         );
         let rows = snapshot(&pool, false).await;
@@ -2274,6 +2287,41 @@ async fn the_reuse_slots_entries_go_by_their_ranges_and_accounts(pool: PgPool) {
             vec![
                 ("first".into(), pk(22), true),
                 ("second".into(), pk(21), false),
+            ],
+        ),
+        (
+            "a claim in the new raffle's create keeps its start from the other",
+            unentered(),
+            vec![
+                tx(
+                    3,
+                    25,
+                    vec![
+                        claimed(22, 0, 1, 32),
+                        other(),
+                        reclaimed(RaffleState::Cancelled),
+                        entries_closed(&[22], &[32]),
+                        closed(),
+                        second(4, 2),
+                    ],
+                ),
+                tx(5, 25, vec![claimed(21, 0, 1, 31)]),
+                tx(6, 25, vec![other(), entries_closed(&[21], &[31])]),
+            ],
+            vec![
+                first(false),
+                end(
+                    "second",
+                    "cancelled",
+                    Some(("other", 51)),
+                    None,
+                    false,
+                    false,
+                ),
+            ],
+            vec![
+                ("first".into(), pk(22), true),
+                ("second".into(), pk(21), true),
             ],
         ),
         (
