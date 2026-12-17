@@ -3261,10 +3261,27 @@ async fn a_reading_racing_another_is_held_to_it(pool: PgPool) {
             let pool = pool.clone();
             async move { raffles::record(&pool, &second).await }
         });
-        // Long enough for the second writer to read the log and reach its
-        // insert; if it is slower, it reads the committed row instead, and
-        // the outcome is the same.
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        // Until the second writer, having read the log without the row,
+        // waits on its insert for this transaction to end.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                    WHERE datname = current_database() \
+                      AND wait_event_type = 'Lock' AND wait_event = 'transactionid')",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            if waiting {
+                break;
+            }
+            assert!(
+                !racing.is_finished() && tokio::time::Instant::now() < deadline,
+                "the racing writer never reached its insert"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
         held.commit().await.unwrap();
         let recorded = racing.await.unwrap().unwrap();
 
@@ -3327,7 +3344,31 @@ async fn readings_of_one_signature_take_turns(pool: PgPool) {
         let pool = pool.clone();
         async move { raffles::record(&pool, &second).await }
     });
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    // Until that writer waits on the signature's lock, here in this
+    // test's own database.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let waiting: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_locks \
+                WHERE locktype = 'advisory' AND NOT granted \
+                  AND classid = $1::oid AND objid = hashtext($2)::oid AND objsubid = 2 \
+                  AND database = (SELECT oid FROM pg_database \
+                                   WHERE datname = current_database()))",
+        )
+        .bind(raffles::SIGNATURE_LOCK_CLASS)
+        .bind(sig(seed))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        if waiting {
+            break;
+        }
+        assert!(
+            !racing.is_finished() && tokio::time::Instant::now() < deadline,
+            "the racing writer never waited on the signature's lock"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
     held.commit().await.unwrap();
     let recorded = racing.await.unwrap().unwrap();
     assert_eq!(
