@@ -239,31 +239,34 @@ fn a_create_with_a_nul_in_its_text_is_kept() {
     assert_eq!(stored.description, "\u{FFFD}");
 }
 
-/// A prize event names the prize mint its raffle was created with: the
-/// writer tells the two raffles of the slot that reuses an address apart by
-/// it.
+/// A prize event names the prize mint its raffle was created with, and pays
+/// out all its escrow, so never less than the raffle put in: the writer tells
+/// the two raffles of the slot that reuses an address apart by both.
 #[test]
-fn a_prize_event_names_its_raffles_prize_mint() {
+fn a_prize_event_is_its_raffles_prize_and_all_its_escrow() {
     let fixtures = Fixtures::load();
     let unentered = fixtures.raffle("close_raffle-unentered");
     let mut prizes = std::collections::HashMap::new();
     let mut checked = Vec::new();
     for recording in fixtures.parsed() {
         for logged in fixtures.decoder.decode(&recording.update).events {
-            let (raffle, mint) = match logged.event {
+            let (raffle, paid) = match logged.event {
                 Event::RaffleCreated(e) => {
-                    prizes.insert(e.raffle, e.prize_mint);
+                    prizes.insert(e.raffle, (e.prize_mint, e.prize_amount));
                     continue;
                 }
-                Event::PrizeClaimed(e) => (e.raffle, e.prize_mint),
-                Event::PrizeReclaimed(e) => (e.raffle, e.prize_mint),
+                Event::PrizeClaimed(e) => (e.raffle, (e.prize_mint, e.amount)),
+                Event::PrizeReclaimed(e) => (e.raffle, (e.prize_mint, e.amount)),
                 _ => continue,
             };
             // The raffle nobody entered: its create was not recorded.
             if raffle.to_string() == unentered {
                 continue;
             }
-            assert_eq!(prizes.get(&raffle), Some(&mint), "{}", recording.name);
+            let (paid_mint, paid) = paid;
+            let (escrowed_mint, escrowed) = prizes[&raffle];
+            assert_eq!(paid_mint, escrowed_mint, "{}", recording.name);
+            assert!(paid >= escrowed, "{}: {paid} < {escrowed}", recording.name);
             checked.push(recording.name.as_str());
         }
     }

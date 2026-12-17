@@ -26,30 +26,31 @@
 //! open. A cancel or a prize leaving there can be either raffle's, since the
 //! one before had to end before it closed and the new one can end in the slot
 //! that created it, and the whole slot decides which ([`owners`]): the order
-//! inside a transaction, what the new raffle cannot do yet, the prize mint,
-//! and that a raffle ends once. Two of a kind that none of it tells apart are
-//! dealt in signature order and mark both raffles `end_ambiguous`. A close
-//! that never arrives therefore leaves its raffle open and takes nothing from
-//! the next one, whatever order the next one's events arrive in. Nor does a
-//! raffle that ended in an earlier slot take what needs it live: once
-//! cancelled or once its prize has left, no claim, draw, cancel or prize
-//! claim, and once its prize has left, no reclaim. On the chain those are the
-//! next raffle's, whose create has not arrived. (A cleanup or a close it
-//! takes, as it would its own late one: nothing in either tells the two
-//! raffles apart without refusing some of its own, and the next raffle's
-//! older events, arriving after it, flag the address, so the rebuild gives it
-//! back.) An event the newest raffle cannot take (it closed or ended in an
-//! earlier slot, or there is none) is an orphan: the caller flags the
-//! address, and the rebuild that follows places it once its create is in the
-//! log. An orphan also shows that a raffle not yet seen was live in its slot,
-//! so every event of a later slot is an orphan too until a create is folded:
-//! the next raffle's cleanup and close do not go to the one before it either.
-//! (A raffle closed and another created at its address in one slot leave that
-//! slot's other events ambiguous: they go to the new one. The program allows
-//! it; nothing in the events orders it. The writer leaves such a create to
-//! the rebuild, and a cancel or a prize leaving in that slot, which only the
-//! whole slot places, and so a create at an address holding orphans, so that
-//! the answer never depends on the order the events arrived in.)
+//! inside a transaction, what the new raffle cannot do yet, the prize mint
+//! and amount, and that a raffle ends once. Two of a kind that none of it
+//! tells apart are dealt in signature order and mark both raffles
+//! `end_ambiguous`. A close that never arrives therefore leaves its raffle
+//! open and takes nothing from the next one, whatever order the next one's
+//! events arrive in. Nor does a raffle that ended in an earlier slot take
+//! what needs it live: once cancelled or once its prize has left, no claim,
+//! draw, cancel or prize claim, and once its prize has left, no reclaim. On
+//! the chain those are the next raffle's, whose create has not arrived. (A
+//! cleanup or a close it takes, as it would its own late one: nothing in
+//! either tells the two raffles apart without refusing some of its own, and
+//! the next raffle's older events, arriving after it, flag the address, so
+//! the rebuild gives it back.) An event the newest raffle cannot take (it
+//! closed or ended in an earlier slot, or there is none) is an orphan: the
+//! caller flags the address, and the rebuild that follows places it once its
+//! create is in the log. An orphan also shows that a raffle not yet seen was
+//! live in its slot, so every event of a later slot is an orphan too until a
+//! create is folded: the next raffle's cleanup and close do not go to the one
+//! before it either. (A raffle closed and another created at its address in
+//! one slot leave that slot's other events ambiguous: they go to the new one.
+//! The program allows it; nothing in the events orders it. The writer leaves
+//! such a create to the rebuild, and a cancel or a prize leaving in that
+//! slot, which only the whole slot places, and so a create at an address
+//! holding orphans, so that the answer never depends on the order the events
+//! arrived in.)
 
 use std::collections::HashMap;
 
@@ -282,8 +283,11 @@ type Key = (String, i32);
 /// What the slot that reused an address knows of its two raffles.
 #[derive(Debug)]
 struct ReuseSlot {
+    /// Each raffle's prize mint, and what it escrowed of it.
     before_mint: String,
+    before_amount: u64,
     newest_mint: String,
+    newest_amount: u64,
     /// Whether the raffle before was live when the slot began: neither
     /// cancelled nor its prize gone.
     before_live: bool,
@@ -306,20 +310,35 @@ async fn reuse_owner(
     before: Instance,
     newest: Instance,
 ) -> sqlx::Result<(Owner, bool)> {
-    let (before_mint, before_ended, before_prize_out): (String, Option<i64>, Option<i64>) =
-        sqlx::query_as(
-            "SELECT prize_mint, LEAST(cancelled_slot, prize_out_slot), prize_out_slot \
-               FROM raffles WHERE id = $1",
-        )
-        .bind(before.id)
-        .fetch_one(&mut *conn)
-        .await?;
-    let (newest_mint, created_signature, created_index): (String, String, i32) = sqlx::query_as(
-        "SELECT prize_mint, created_signature, created_event_index FROM raffles WHERE id = $1",
+    let (before_mint, before_amount, before_ended, before_prize_out): (
+        String,
+        String,
+        Option<i64>,
+        Option<i64>,
+    ) = sqlx::query_as(
+        "SELECT prize_mint, prize_amount::text, LEAST(cancelled_slot, prize_out_slot), \
+                prize_out_slot \
+           FROM raffles WHERE id = $1",
+    )
+    .bind(before.id)
+    .fetch_one(&mut *conn)
+    .await?;
+    let (newest_mint, newest_amount, created_signature, created_index): (
+        String,
+        String,
+        String,
+        i32,
+    ) = sqlx::query_as(
+        "SELECT prize_mint, prize_amount::text, created_signature, created_event_index \
+           FROM raffles WHERE id = $1",
     )
     .bind(newest.id)
     .fetch_one(&mut *conn)
     .await?;
+    let amount = |text: String| {
+        text.parse::<u64>()
+            .map_err(|e| sqlx::Error::Decode(Box::new(e)))
+    };
     let rows: Vec<(String, i32, String, Value)> = sqlx::query_as(
         "SELECT signature, event_index, name, data FROM raffle_events \
           WHERE raffle = $1 AND slot = $2 \
@@ -353,7 +372,9 @@ async fn reuse_owner(
     }
     let slot = ReuseSlot {
         before_mint,
+        before_amount: amount(before_amount)?,
         newest_mint,
+        newest_amount: amount(newest_amount)?,
         before_live: before_ended.is_none_or(|ended| ended >= at.slot),
         before_prize: before_prize_out.is_none_or(|out| out >= at.slot),
         created,
@@ -374,11 +395,12 @@ async fn reuse_owner(
 /// slot ends before its `end_ts`, which is at least `min_duration` (never 0)
 /// away: it cannot be drawn or settle here, so a prize claimed, a prize
 /// reclaimed from a settled raffle and a cancel for a stuck draw are the
-/// raffle before's; and a prize goes back to the raffle that escrowed its
-/// mint. A raffle is cancelled once, and its prize leaves once; one that
-/// settles is not cancelled. What is left are two cancels, or two prizes of
-/// one mint going back, that nothing tells apart: the first in signature
-/// order is the raffle before's, and both are marked.
+/// raffle before's. A prize goes back to the raffle that escrowed its mint,
+/// and with all the escrow held, so never less than that raffle put in. A
+/// raffle is cancelled once, and its prize leaves once; one that settles is
+/// not cancelled. What is left are two cancels, or two prizes of one mint
+/// going back, that nothing tells apart: the first in signature order is
+/// the raffle before's, and both are marked.
 fn owners(slot: &ReuseSlot, ends: &[(Key, Event)]) -> HashMap<Key, (Owner, bool)> {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Kind {
@@ -412,9 +434,11 @@ fn owners(slot: &ReuseSlot, ends: &[(Key, Event)]) -> HashMap<Key, (Owner, bool)
                 Some(Owner::Before)
             }
             Event::PrizeReclaimed(e) => {
+                // All the escrow goes back: at least what its raffle put in.
+                let could = |mint: &str, amount: u64| e.prize_mint == mint && e.amount >= amount;
                 match (
-                    e.prize_mint == slot.before_mint,
-                    e.prize_mint == slot.newest_mint,
+                    could(&slot.before_mint, slot.before_amount),
+                    could(&slot.newest_mint, slot.newest_amount),
                 ) {
                     (true, true) => None,
                     (true, false) => Some(Owner::Before),

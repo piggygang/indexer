@@ -1377,8 +1377,8 @@ fn end(
 /// Both raffles of the slot that reuses an address can end in it: the old
 /// one before it closed, the new one after it was created. The order inside
 /// a transaction, what a raffle cannot do in the slot that created it and
-/// the prize mint tell their ends apart, and a raffle ends once: that it
-/// settled, or took a cancel, leaves the other cancel to the other raffle.
+/// the prize mint and amount tell their ends apart, and a raffle ends once:
+/// that it settled, or took a cancel, leaves the other to the other raffle.
 /// Only two of a kind that none of it tells apart are a guess, dealt in
 /// signature order and marked on both raffles. In every case the event that
 /// would mislead sorts first, and every order of arrival gives the same rows.
@@ -1391,18 +1391,17 @@ async fn both_raffles_ending_in_the_reuse_slot_keep_their_own_ends(pool: PgPool)
             tx(2, 11, vec![claimed(20, 0, 1, 30)]),
         ]
     };
-    let second = |mint| with_prize(created("second"), mint, 2);
-    let returned = |mint| with_prize(reclaimed(RaffleState::Cancelled), mint, 2);
+    let second = |mint, amount| with_prize(created("second"), mint, amount);
+    let returned = |mint, amount| with_prize(reclaimed(RaffleState::Cancelled), mint, amount);
     let other = || cancelled_because(CancelReason::Other);
     let cases = [
         (
             "the new raffle's cancel follows its create",
             entered(),
             vec![
-                tx(3, 25, vec![second(4), other(), returned(4)]),
-                tx(4, 25, vec![cancelled()]),
-                tx(5, 25, vec![reclaimed(RaffleState::Cancelled)]),
-                tx(6, 25, vec![closed()]),
+                tx(3, 25, vec![second(4, 2), other(), returned(4, 2)]),
+                tx(4, 25, vec![cancelled(), reclaimed(RaffleState::Cancelled)]),
+                tx(5, 25, vec![closed()]),
             ],
             [
                 end(
@@ -1427,14 +1426,13 @@ async fn both_raffles_ending_in_the_reuse_slot_keep_their_own_ends(pool: PgPool)
             "the old raffle's cancel precedes its close",
             entered(),
             vec![
-                tx(3, 25, vec![other()]),
+                tx(3, 25, vec![other(), returned(4, 2)]),
                 tx(
                     4,
                     25,
                     vec![cancelled(), reclaimed(RaffleState::Cancelled), closed()],
                 ),
-                tx(5, 25, vec![second(4)]),
-                tx(6, 25, vec![returned(4)]),
+                tx(5, 25, vec![second(4, 2)]),
             ],
             [
                 end(
@@ -1459,11 +1457,10 @@ async fn both_raffles_ending_in_the_reuse_slot_keep_their_own_ends(pool: PgPool)
             "nothing orders the two cancels",
             entered(),
             vec![
-                tx(3, 25, vec![other(), returned(4)]),
-                tx(4, 25, vec![cancelled()]),
-                tx(5, 25, vec![reclaimed(RaffleState::Cancelled)]),
-                tx(6, 25, vec![closed()]),
-                tx(7, 25, vec![second(4)]),
+                tx(3, 25, vec![other(), returned(4, 2)]),
+                tx(4, 25, vec![cancelled(), reclaimed(RaffleState::Cancelled)]),
+                tx(5, 25, vec![closed()]),
+                tx(6, 25, vec![second(4, 2)]),
             ],
             [
                 end(
@@ -1485,13 +1482,13 @@ async fn both_raffles_ending_in_the_reuse_slot_keep_their_own_ends(pool: PgPool)
             ],
         ),
         (
-            "a raffle that settles takes no cancel",
+            "a raffle that settles takes no cancel, and no prize of its mint back",
             vec![tx(1, 10, vec![created("first")])],
             vec![
                 tx(3, 25, vec![other()]),
-                tx(4, 25, vec![reclaimed(RaffleState::Settled)]),
-                tx(5, 25, vec![closed()]),
-                tx(6, 25, vec![second(4)]),
+                tx(4, 25, vec![returned(3, 3)]),
+                tx(5, 25, vec![reclaimed(RaffleState::Settled), closed()]),
+                tx(6, 25, vec![second(3, 1)]),
             ],
             [
                 end("first", "settled", None, Some(1), true, false),
@@ -1499,7 +1496,35 @@ async fn both_raffles_ending_in_the_reuse_slot_keep_their_own_ends(pool: PgPool)
                     "second",
                     "cancelled",
                     Some(("other", 51)),
-                    None,
+                    Some(3),
+                    false,
+                    false,
+                ),
+            ],
+        ),
+        (
+            "the amount tells two prizes of one mint apart",
+            entered(),
+            vec![
+                tx(3, 25, vec![second(3, 2), other()]),
+                tx(4, 25, vec![returned(3, 2)]),
+                tx(5, 25, vec![cancelled(), reclaimed(RaffleState::Cancelled)]),
+                tx(6, 25, vec![closed()]),
+            ],
+            [
+                end(
+                    "first",
+                    "cancelled",
+                    Some(("prize_defect", 50)),
+                    Some(1),
+                    true,
+                    false,
+                ),
+                end(
+                    "second",
+                    "cancelled",
+                    Some(("other", 51)),
+                    Some(2),
                     false,
                     false,
                 ),
@@ -1509,11 +1534,10 @@ async fn both_raffles_ending_in_the_reuse_slot_keep_their_own_ends(pool: PgPool)
             "nothing orders two prizes of one mint going back",
             entered(),
             vec![
-                tx(3, 25, vec![second(3), other()]),
-                tx(4, 25, vec![returned(3)]),
-                tx(5, 25, vec![cancelled()]),
-                tx(6, 25, vec![reclaimed(RaffleState::Cancelled)]),
-                tx(7, 25, vec![closed()]),
+                tx(3, 25, vec![second(3, 1), other()]),
+                tx(4, 25, vec![returned(3, 2)]),
+                tx(5, 25, vec![cancelled(), reclaimed(RaffleState::Cancelled)]),
+                tx(6, 25, vec![closed()]),
             ],
             [
                 end(

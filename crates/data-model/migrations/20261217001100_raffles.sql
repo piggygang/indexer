@@ -37,22 +37,23 @@
 --     decides: the order inside a transaction (before the new raffle's create
 --     or the old one's close is the old raffle's, after either the new one's),
 --     what a raffle cannot do in the slot that created it (be drawn, settle,
---     have its draw stuck), the prize mint, and that a raffle ends once and
---     one that settles is never cancelled. Two cancels, or two prizes of one
---     mint going back, that none of it tells apart are dealt in signature
---     order and mark both raffles `end_ambiguous`. A raffle that ended
---     (cancelled, or its prize gone) in an earlier slot takes no claim, draw,
---     cancel or prize event either: that event is an orphan, a later raffle's
---     whose create has not arrived, and so is every event of a later slot than
---     that orphan, until a create is folded. So a close or a create that never
---     arrives takes nothing from the next raffle. A cleanup or a close that a
---     raffle that ended could take is its until an older event of the next
---     raffle's arrives, which flags the address: nothing in either tells the
---     two apart. A create that would change where stored events belong
---     (orphans at its address, or another raffle's events applied in its slot)
---     is left to the rebuild, and so is a cancel or a prize event in the slot
---     that reused the address, so the result never depends on the order of
---     arrival.
+--     have its draw stuck), the prize mint and the amount a prize goes back
+--     with (all its escrow, so never less than its raffle put in), and that a
+--     raffle ends once and one that settles is never cancelled. Two cancels,
+--     or two prizes of one mint going back, that none of it tells apart are
+--     dealt in signature order and mark both raffles `end_ambiguous`. A raffle
+--     that ended (cancelled, or its prize gone) in an earlier slot takes no
+--     claim, draw, cancel or prize event either: that event is an orphan, a
+--     later raffle's whose create has not arrived, and so is every event of a
+--     later slot than that orphan, until a create is folded. So a close or a
+--     create that never arrives takes nothing from the next raffle. A cleanup
+--     or a close that a raffle that ended could take is its until an older
+--     event of the next raffle's arrives, which flags the address: nothing in
+--     either tells the two apart. A create that would change where stored
+--     events belong (orphans at its address, or another raffle's events
+--     applied in its slot) is left to the rebuild, and so is a cancel or a
+--     prize event in the slot that reused the address, so the result never
+--     depends on the order of arrival.
 --   * The config and the two registries are NOT folded: their state moves both
 --     ways, and two changes in one slot do not commute. Their events flag the
 --     mirror (`raffle_mirror`), and a read of the accounts replaces it.
