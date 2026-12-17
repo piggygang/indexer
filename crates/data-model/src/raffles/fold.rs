@@ -682,11 +682,13 @@ fn given<'a>(groups: &[Group<'a>]) -> HashMap<&'a Key, Owner> {
 /// not the newest's.
 /// A close of entry accounts closes one raffle's: the raffle before's still
 /// open as the slot began or opened by a claim it made, the newest's by a
-/// claim it made, and the newest closes them only once cancelled. So a close
-/// its transaction places makes the one claim that raffle could have opened
-/// an account with its. An entry account is opened once by a raffle and
-/// closed once, so no raffle closes one account twice. The raffle before,
-/// live as the slot began, needed a cancel of the slot's unless it settled.
+/// claim it made, and the newest closes them only once cancelled. An entry
+/// account is opened once by a raffle and closed once, so no raffle closes
+/// one account twice, and one closed twice was opened by each. So the claims
+/// that could have opened an account a raffle closed, when they are one
+/// transaction's, are that raffle's, and a guess that leaves it none is not
+/// taken. The raffle before, live as the slot began, needed a cancel of the
+/// slot's unless it settled.
 ///
 /// What all of that leaves open is guessed one event at a time, each guess
 /// narrowing the rest: a claim the newest's, which is open, unless that
@@ -725,20 +727,31 @@ fn entries<'a>(
         |e: &'a EntriesClaimed| opened(e).all(|account| cleaned.contains(account.as_str()));
 
     let claim_ties: Vec<usize> = claims.iter().map(|(key, _)| ties[key]).collect();
-    // A close its transaction places closes accounts that raffle opened: the
-    // raffle before's still open as the slot began, or one of the claims
-    // here that opened them.
+    // A close its transaction places closes accounts that raffle opened, and
+    // an account closed twice was opened by each raffle: the raffle before's
+    // still open as the slot began, or by one of the claims here.
+    let closed_by = |account: &String| {
+        closes
+            .iter()
+            .filter(|(_, e)| e.wallets.iter().chain(&e.nfts).any(|a| a == account))
+            .count()
+    };
     let needs: Vec<(Owner, Vec<usize>)> = closes
         .iter()
-        .filter_map(|(key, e)| fixed.get(key).map(|owner| (*owner, *e)))
-        .flat_map(|(owner, e)| {
-            e.wallets
-                .iter()
-                .chain(&e.nfts)
-                .filter(move |account| {
-                    owner == Owner::Newest || !slot.before_accounts.contains(*account)
-                })
-                .map(move |account| (owner, account))
+        .flat_map(|(key, e)| {
+            let placed = fixed.get(key).copied();
+            e.wallets.iter().chain(&e.nfts).flat_map(move |account| {
+                let owners: &[Owner] = match placed {
+                    _ if closed_by(account) > 1 => &[Owner::Before, Owner::Newest],
+                    Some(Owner::Before) => &[Owner::Before],
+                    Some(Owner::Newest) => &[Owner::Newest],
+                    None => &[],
+                };
+                owners.iter().map(move |owner| (*owner, account))
+            })
+        })
+        .filter(|(owner, account)| {
+            *owner == Owner::Newest || !slot.before_accounts.contains(*account)
         })
         .map(|(owner, account)| {
             let openers = claims
@@ -770,13 +783,15 @@ fn entries<'a>(
             follow_on(slot, &claims, &tied, &mut tried);
             tried
         });
-        // A guess that leaves a claim to neither raffle contradicts the
-        // entries, and the other one is taken if it does not.
+        // A guess that leaves a claim to neither raffle, or an account a
+        // raffle closed to none of its claims, contradicts the entries, and
+        // the other one is taken if it does not.
         let keeps = |tried: &[Could]| {
             tried
                 .iter()
                 .zip(&could)
                 .all(|(after, before)| *after != NEITHER || *before == NEITHER)
+                && tied.unmet(tried) <= tied.unmet(&could)
         };
         let [newest, before] = tries;
         could = if keeps(&newest) || !keeps(&before) {
@@ -896,11 +911,35 @@ fn owner_of(could: Could) -> Option<Owner> {
 }
 
 /// What ties claims together beyond their ranges: the transaction each is
-/// in, and the accounts a close its transaction places needs its raffle to
-/// have opened, each with the claims that opened it.
+/// in, and the accounts a raffle closed that it had to open here (by a close
+/// its transaction places, or closed twice and so once by each raffle),
+/// each with the claims that opened it.
 struct Tied<'t> {
     claims: &'t [usize],
     needs: &'t [(Owner, Vec<usize>)],
+}
+
+impl Tied<'_> {
+    /// The claims among `openers` that can still be `owner`'s.
+    fn can(&self, owner: Owner, openers: &[usize], could: &[Could]) -> Vec<usize> {
+        let side = |c: &Could| match owner {
+            Owner::Before => c.0,
+            Owner::Newest => c.1,
+        };
+        openers
+            .iter()
+            .copied()
+            .filter(|&i| side(&could[i]))
+            .collect()
+    }
+
+    /// How many accounts a raffle closed none of its claims can have opened.
+    fn unmet(&self, could: &[Could]) -> usize {
+        self.needs
+            .iter()
+            .filter(|(owner, openers)| self.can(*owner, openers, could).is_empty())
+            .count()
+    }
 }
 
 /// Narrows the events of one transaction to what all of them can be.
@@ -979,20 +1018,19 @@ fn follow_on(
             changed |= *c != was;
         }
         changed |= tie(tied.claims, could);
+        // The claims that can have opened an account its raffle closed, all
+        // in one transaction, are that raffle's.
         for (owner, openers) in tied.needs {
-            let side = |c: &Could| match owner {
-                Owner::Before => c.0,
-                Owner::Newest => c.1,
+            let can = tied.can(*owner, openers, could);
+            let Some(&first) = can.first() else {
+                continue;
             };
-            let can: Vec<usize> = openers
-                .iter()
-                .copied()
-                .filter(|&i| side(&could[i]))
-                .collect();
-            if let [i] = can[..] {
-                if could[i] == BOTH {
-                    could[i] = only(*owner);
-                    changed = true;
+            if can.iter().all(|&i| tied.claims[i] == tied.claims[first]) {
+                for i in can {
+                    if could[i] == BOTH {
+                        could[i] = only(*owner);
+                        changed = true;
+                    }
                 }
             }
         }

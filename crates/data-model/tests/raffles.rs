@@ -1384,6 +1384,29 @@ fn end(
     )
 }
 
+/// `(title, nft, closed)` of each entry receipt, oldest raffle first.
+async fn receipts(pool: &PgPool) -> Vec<(String, String, bool)> {
+    sqlx::query_as(
+        "SELECT r.title, t.nft, t.closed_slot IS NOT NULL \
+           FROM entry_receipts t JOIN raffles r ON r.id = t.raffle_id \
+          ORDER BY r.created_slot, r.created_signature, r.created_event_index, t.nft",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+/// Each rotation of `0..n`, in order and reversed: arrival orders enough to
+/// put every transaction first and last, for a slot too long to permute.
+fn rotations(n: usize) -> Vec<Vec<usize>> {
+    (0..n)
+        .flat_map(|k| {
+            let rotated: Vec<usize> = (0..n).map(|i| (i + k) % n).collect();
+            [rotated.clone(), rotated.into_iter().rev().collect()]
+        })
+        .collect()
+}
+
 /// `(title, wallet, closed)` of each entry position, oldest raffle first.
 async fn positions(pool: &PgPool) -> Vec<(String, String, bool)> {
     sqlx::query_as(
@@ -2928,6 +2951,163 @@ async fn the_claims_of_one_transaction_in_the_reuse_slot_are_one_raffles(pool: P
         match &expected {
             None => expected = Some(rows),
             Some(expected) => assert_eq!(&rows, expected, "{order:?}"),
+        }
+    }
+}
+
+/// A raffle closes only entry accounts it opened: the old raffle's still
+/// open as the slot began, or one a claim of its opened here. So the claims
+/// of one transaction that could have opened an account its cleanup closed
+/// are its, an account closed twice was opened by each raffle, and a guess
+/// that would leave such an account to no claim of the raffle that closed it
+/// goes the other way.
+#[sqlx::test]
+#[ignore = "needs DATABASE_URL"]
+async fn a_cleanup_needs_its_raffle_to_have_opened_what_it_closes(pool: PgPool) {
+    let ended = |guessed| {
+        end(
+            "first",
+            "cancelled",
+            Some(("other", 51)),
+            Some(1),
+            true,
+            guessed,
+        )
+    };
+    let cancelled = end(
+        "second",
+        "cancelled",
+        Some(("other", 51)),
+        None,
+        false,
+        true,
+    );
+    let cases = [
+        (
+            "the old raffle's cleanup closes a position two claims of one transaction opened",
+            unentered(),
+            vec![
+                tx(3, 25, vec![claimed(22, 0, 1, 32), claimed(22, 1, 1, 33)]),
+                tx(
+                    4,
+                    25,
+                    vec![
+                        other(),
+                        reclaimed(RaffleState::Cancelled),
+                        entries_closed(&[22], &[]),
+                        closed(),
+                        second(4, 2),
+                    ],
+                ),
+                tx(5, 25, vec![entries_closed(&[], &[32, 33])]),
+                // The new raffle cancelled too, so either could have closed
+                // the receipts.
+                tx(6, 25, vec![other()]),
+            ],
+            vec![
+                ended(false),
+                end(
+                    "second",
+                    "cancelled",
+                    Some(("other", 51)),
+                    None,
+                    false,
+                    false,
+                ),
+            ],
+            vec![("first".to_string(), pk(22), true)],
+            vec![
+                ("first".to_string(), pk(32), true),
+                ("first".into(), pk(33), true),
+            ],
+        ),
+        (
+            // The first claim sorts first: guessed the new raffle's, it would
+            // leave the position the old raffle closed to the new one.
+            "a guess that leaves the old raffle's closed position to no claim of its",
+            unentered(),
+            vec![
+                tx(3, 25, vec![claimed(21, 0, 1, 31)]),
+                tx(
+                    4,
+                    25,
+                    vec![
+                        other(),
+                        reclaimed(RaffleState::Cancelled),
+                        entries_closed(&[22], &[]),
+                        closed(),
+                        second(4, 2),
+                    ],
+                ),
+                tx(5, 25, vec![claimed(22, 1, 1, 32)]),
+                tx(6, 25, vec![claimed(22, 2, 1, 33)]),
+                tx(7, 25, vec![entries_closed(&[21], &[31])]),
+                tx(8, 25, vec![entries_closed(&[], &[32, 33])]),
+                tx(9, 25, vec![other()]),
+            ],
+            vec![ended(true), cancelled.clone()],
+            vec![
+                ("first".to_string(), pk(21), true),
+                ("first".into(), pk(22), true),
+            ],
+            vec![
+                ("first".to_string(), pk(31), true),
+                ("first".into(), pk(32), true),
+                ("first".into(), pk(33), true),
+            ],
+        ),
+        (
+            "a position closed twice was opened by each raffle",
+            entered(),
+            vec![
+                tx(
+                    3,
+                    25,
+                    vec![
+                        other(),
+                        reclaimed(RaffleState::Cancelled),
+                        closed(),
+                        second(4, 2),
+                    ],
+                ),
+                tx(4, 25, vec![claimed(22, 0, 1, 32)]),
+                tx(5, 25, vec![claimed(22, 1, 1, 33)]),
+                tx(6, 25, vec![entries_closed(&[22], &[])]),
+                tx(7, 25, vec![entries_closed(&[22], &[])]),
+                tx(8, 25, vec![entries_closed(&[20], &[30])]),
+                tx(9, 25, vec![entries_closed(&[], &[33])]),
+                tx(10, 25, vec![other()]),
+            ],
+            vec![ended(true), cancelled.clone()],
+            vec![
+                ("first".to_string(), pk(20), true),
+                ("first".into(), pk(22), true),
+                ("second".into(), pk(22), true),
+            ],
+            vec![
+                ("first".to_string(), pk(30), true),
+                ("first".into(), pk(33), true),
+                ("second".into(), pk(32), false),
+            ],
+        ),
+    ];
+    for (case, before, slot, want, held, kept) in cases {
+        let mut expected = None;
+        for order in rotations(slot.len()) {
+            clear(&pool).await;
+            record_all(&pool, &before.iter().collect::<Vec<_>>()).await;
+            record_all(&pool, &order.iter().map(|&i| &slot[i]).collect::<Vec<_>>()).await;
+            settle(&pool).await;
+            assert_eq!(ends(&pool).await, want, "{case} {order:?}");
+            assert_eq!(positions(&pool).await, held, "{case} {order:?}");
+            assert_eq!(receipts(&pool).await, kept, "{case} {order:?}");
+            let rows = snapshot(&pool, false).await;
+            raffles::rebuild(&pool, &pk(RAFFLE)).await.unwrap();
+            assert_eq!(snapshot(&pool, false).await, rows, "{case} {order:?}");
+            match &expected {
+                None => expected = Some(rows),
+                Some(expected) => assert_eq!(&rows, expected, "{case} {order:?}"),
+            }
         }
     }
 }
