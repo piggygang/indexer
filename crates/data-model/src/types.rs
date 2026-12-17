@@ -111,3 +111,98 @@ impl EventKind {
         }
     }
 }
+
+/// Declares a raffles enum (PIG-78): the program's `u8` kinds and states by
+/// their own snake_case names (raffles-program, account model, section 5),
+/// as `raffles`' `text + CHECK` columns and `raffle_events.data` spell them.
+/// The bytes stay in `indexer-raffles`, which maps them; a byte it has no
+/// name for never reaches here.
+macro_rules! raffle_enum {
+    (
+        $(#[$meta:meta])*
+        pub enum $name:ident { $( $(#[$variant_meta:meta])* $variant:ident => $text:literal ),* $(,)? }
+    ) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, sqlx::Type)]
+        #[sqlx(type_name = "text", rename_all = "snake_case")]
+        #[serde(rename_all = "snake_case")]
+        pub enum $name {
+            $( $(#[$variant_meta])* $variant, )*
+        }
+
+        impl $name {
+            pub const ALL: &'static [$name] = &[$($name::$variant),*];
+
+            pub const fn as_str(self) -> &'static str {
+                match self {
+                    $( $name::$variant => $text, )*
+                }
+            }
+        }
+    };
+}
+
+raffle_enum! {
+    /// `Raffle.state`. "Ended" is no state: see
+    /// [`crate::raffles::phase`].
+    pub enum RaffleState {
+        Active => "active",
+        Drawing => "drawing",
+        Drawn => "drawn",
+        Settled => "settled",
+        Cancelled => "cancelled",
+    }
+}
+
+impl RaffleState {
+    /// Where the state is on the program's state machine, which only ever
+    /// moves forward: the fold keeps the later of two. Settled and Cancelled
+    /// are both terminal, and no raffle reaches both. The migration's
+    /// `raffle_state_rank` is the same function.
+    pub const fn rank(self) -> u8 {
+        match self {
+            RaffleState::Active => 0,
+            RaffleState::Drawing => 1,
+            RaffleState::Drawn => 2,
+            RaffleState::Settled | RaffleState::Cancelled => 3,
+        }
+    }
+}
+
+raffle_enum! {
+    /// `Raffle.escrow_kind`: how a raffle holds its prize.
+    pub enum EscrowKind {
+        Token => "token",
+        Core => "core",
+    }
+}
+
+raffle_enum! {
+    /// `PrizeEntry.kind`: what an allowlist entry admits as a prize.
+    pub enum PrizeKind {
+        Collection => "collection",
+        Mint => "mint",
+        CoreCollection => "core_collection",
+    }
+}
+
+raffle_enum! {
+    /// `MembershipRule.kind`: what a rule recognises as a Piggy.
+    pub enum RuleKind {
+        TmCreator => "tm_creator",
+        CoreCollection => "core_collection",
+    }
+}
+
+raffle_enum! {
+    /// `Raffle.cancel_reason` of a cancelled raffle. The program's
+    /// `NotCancelled` is no reason, and no `RaffleCancelled` carries it.
+    pub enum CancelReason {
+        PrizeDefect => "prize_defect",
+        RulesDefect => "rules_defect",
+        EntriesCompromised => "entries_compromised",
+        /// The break-glass cancel: the randomness never arrived.
+        DrawStuck => "draw_stuck",
+        Other => "other",
+    }
+}

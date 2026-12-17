@@ -621,13 +621,14 @@ Both files say `deployed = false` today. Mainnet gets its program id at launch
 (PIG-67); devnet's address is already decided, but no account existed there on
 2026-11-15. **Nothing reads the file at run time yet**:
 `data-model::raffles_program` parses and validates it, `cargo test` checks both
-committed files, and its first readers are the raffles schema and the
-ingester's subscription (PIG-78, PIG-149).
+committed files, and its first reader is the ingester's raffles
+subscription (PIG-149), which hands the program id to the decoder that the
+raffles projection (PIG-78, below) writes through.
 
 ## Data model
 
-Five forward-only migrations in `crates/data-model/migrations/` (never edit
-one after it has been applied anywhere; expand-only across a release because
+Forward-only migrations in `crates/data-model/migrations/` (never edit one
+after it has been applied anywhere; expand-only across a release because
 Railway overlaps old and new replicas and rollback re-deploys an older
 binary). Tables:
 
@@ -650,9 +651,55 @@ binary). Tables:
 - `ingest_state` (slot cursor per live stream, monotonic) and
   `backfill_state` (per-collection job cursors, opaque JSON).
 - `collection_stats` view — supply, holders, 24h/7d activity.
+- The raffles program (PIG-78, below): `raffle_events`, the append-only event
+  log; `raffles`, `entry_positions`, `entry_ranges`, `entry_receipts` and
+  `winners`, folded from it; `raffle_config`, `raffle_creators` and
+  `raffle_prize_allowlist`, mirrors read from the chain; `raffle_addresses`
+  and `raffle_mirror`, what is waiting for a rebuild or a read.
 
 The browse/facet population is "member assets of the collection, burned
 included" (the UI greys burned NFTs); only `supply`/`holders` exclude burned.
+
+### Raffles (PIG-78)
+
+`crates/data-model/migrations/20261217001100_raffles.sql` states the writer
+contract; `indexer_data_model::raffles` implements it and
+`indexer_raffles::projection` feeds it what the decoder (PIG-119) reads. In
+short:
+
+- **The log is the truth, the rest is a fold of it.** Every event is stored
+  once in `raffle_events`, keyed `(signature, event_index)` — the index counts
+  every event of the transaction, so it stays the event's identity when a
+  later release decodes more. The table refuses `UPDATE`. A transaction
+  delivered again, by either lane, inserts nothing and applies nothing, and a
+  reading that *contradicts* the stored one (another event at a stored index)
+  writes nothing and is reported, never merged.
+- **One Postgres transaction per signature**, locking its raffle addresses
+  in address order. An event is applied as it arrives only in order: its
+  address is not waiting for a rebuild, the event is no older than the
+  newest slot applied there, and its raffle exists. Anything else is stored
+  and flags the address; `raffles::rebuild_dirty` deletes the address's rows
+  and folds its whole log again. Order inside a slot is unknown, so the fold
+  commutes within a slot (counts only grow, the state only moves forward,
+  once-only events keep the first), and a slot's events are applied as they
+  come in any order.
+- **A raffle is its creating transaction, not its address**: a closed
+  raffle's address can hold a new raffle of the same creator and nonce. The
+  closed one keeps its rows.
+- **The config, the creator registry and the prize allowlist are not
+  folded** — two changes in one slot do not commute. Their events flag
+  `raffle_mirror`, and `raffles::mirror::replace` writes all three from one
+  read of the accounts, refusing a read older than the event that flagged
+  it. The read itself (account layouts, `getProgramAccounts` with
+  `minContextSlot`) and the scheduler that runs it and `rebuild_dirty` come
+  with the subscription (PIG-149).
+- **"Ended" is not stored**: `raffles::phase` derives it from `end_ts` for an
+  Active raffle. Nothing here writes `ingest_state`.
+
+`crates/raffles/tests/projection.rs` writes the recorded transactions in the
+order they ran, again in both encodings, and in other orders followed by a
+rebuild, and requires the same rows every time;
+`crates/data-model/tests/raffles.rs` holds the contract to synthetic events.
 
 ### Facet performance (acceptance: < 100 ms)
 

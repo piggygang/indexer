@@ -1,0 +1,485 @@
+//! The fold: what one event does to the projections of its address.
+//!
+//! The writer runs it for an event that arrives in order, and the rebuild
+//! for every event of an address, so the two cannot disagree. Order inside a
+//! slot is unknown, so each step commutes with every other of its slot:
+//!
+//! - counts that only grow keep the greatest, and `collections_seen` ORs;
+//! - the state only moves forward ([`RaffleState::rank`]), so a claim of the
+//!   prize applied before the draw it follows still leaves the raffle
+//!   Settled;
+//! - a claim and the close of its entry accounts write disjoint columns of
+//!   one row, whichever creates it;
+//! - what happens once (the draw, the prize leaving, the cancel, the close)
+//!   keeps the first that is applied, and on the chain there is only one.
+//!
+//! What does not commute is the boundary between two raffles at one
+//! address. A raffle's create is placed before the rest of its slot and its
+//! close after (the rebuild's order), a close closes the oldest raffle still
+//! open there, and every other event belongs to the newest open one, or,
+//! when none is, to the newest if it closed in the event's own slot: the
+//! event ran before that close. An event with no raffle to belong to is an
+//! orphan: the caller flags the address, and the rebuild that follows places
+//! it once its create is in the log. (A raffle closed and another created at
+//! its address in one slot leave that slot's other events ambiguous: they go
+//! to the new one. The program allows it; nothing in the events orders it.)
+
+use chrono::{DateTime, Utc};
+use sqlx::PgConnection;
+
+use super::event::{to_time, Event};
+use crate::types::RaffleState;
+
+/// Where an event sits on the chain.
+#[derive(Debug, Clone)]
+pub(crate) struct At {
+    pub signature: String,
+    pub event_index: i32,
+    pub slot: i64,
+    pub block_time: DateTime<Utc>,
+}
+
+/// A raffle at one address, in the order they were created.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Instance {
+    pub id: i64,
+    /// The slot of its close, once applied.
+    pub closed_slot: Option<i64>,
+}
+
+pub(crate) enum Applied {
+    /// The event changed the raffle it belongs to, or created one.
+    Applied,
+    /// No raffle at its address is open to take it.
+    Orphan,
+}
+
+/// The raffles at `address`, oldest first.
+pub(crate) async fn instances(
+    conn: &mut PgConnection,
+    address: &str,
+) -> sqlx::Result<Vec<Instance>> {
+    let rows: Vec<(i64, Option<i64>)> = sqlx::query_as(
+        "SELECT id, closed_slot \
+           FROM raffles WHERE address = $1 \
+          ORDER BY created_slot, created_signature",
+    )
+    .bind(address)
+    .fetch_all(conn)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, closed_slot)| Instance { id, closed_slot })
+        .collect())
+}
+
+/// Applies `event`, at `address`, to the raffle it belongs to among
+/// `instances`, which it keeps up to date: a create adds one, a close closes
+/// one.
+pub(crate) async fn apply(
+    conn: &mut PgConnection,
+    address: &str,
+    at: &At,
+    event: &Event,
+    instances: &mut Vec<Instance>,
+) -> sqlx::Result<Applied> {
+    if let Event::RaffleCreated(created) = event {
+        let id = create(conn, address, at, created).await?;
+        instances.push(Instance {
+            id,
+            closed_slot: None,
+        });
+        return Ok(Applied::Applied);
+    }
+    // Two open raffles at one address mean the older one's close is missing,
+    // or is in this slot and sorted after the newer one's create: on the
+    // chain only one exists at a time, so a close is the older one's.
+    let target = match event {
+        Event::RaffleClosed(_) => instances.iter_mut().find(|i| i.closed_slot.is_none()),
+        _ => match instances.iter().rposition(|i| i.closed_slot.is_none()) {
+            Some(newest_open) => instances.get_mut(newest_open),
+            None => instances
+                .last_mut()
+                .filter(|newest| newest.closed_slot == Some(at.slot)),
+        },
+    };
+    let Some(target) = target else {
+        return Ok(Applied::Orphan);
+    };
+    let id = target.id;
+    if let Event::RaffleClosed(_) = event {
+        target.closed_slot = Some(at.slot);
+    }
+
+    match event {
+        Event::RaffleCreated(_) => unreachable!("handled above"),
+        Event::EntriesClaimed(e) => {
+            sqlx::query(
+                "INSERT INTO entry_positions \
+                    (raffle_id, wallet, entries_claimed, collections_seen, bonus_awarded, \
+                     entries, first_claim_slot, last_claim_slot) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $7) \
+                 ON CONFLICT (raffle_id, wallet) DO UPDATE SET \
+                    entries_claimed = GREATEST(entry_positions.entries_claimed, EXCLUDED.entries_claimed), \
+                    collections_seen = entry_positions.collections_seen | EXCLUDED.collections_seen, \
+                    bonus_awarded = entry_positions.bonus_awarded OR EXCLUDED.bonus_awarded, \
+                    entries = entry_positions.entries + EXCLUDED.entries, \
+                    first_claim_slot = LEAST(entry_positions.first_claim_slot, EXCLUDED.first_claim_slot), \
+                    last_claim_slot = GREATEST(entry_positions.last_claim_slot, EXCLUDED.last_claim_slot)",
+            )
+            .bind(id)
+            .bind(&e.wallet)
+            .bind(i16::from(e.entries_claimed))
+            .bind(i16::from(e.collections_seen))
+            .bind(e.bonus_awarded)
+            .bind(i64::from(e.range.count))
+            .bind(at.slot)
+            .execute(&mut *conn)
+            .await?;
+            // A claim that added no entry has no range.
+            if e.range.count > 0 {
+                sqlx::query(
+                    "INSERT INTO entry_ranges \
+                        (raffle_id, range_start, wallet, range_count, bonus_entries, \
+                         signature, event_index, slot) \
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
+                     ON CONFLICT (raffle_id, range_start) DO NOTHING",
+                )
+                .bind(id)
+                .bind(i64::from(e.range.start))
+                .bind(&e.wallet)
+                .bind(i16::from(e.range.count))
+                .bind(i16::from(e.bonus_entries))
+                .bind(&at.signature)
+                .bind(at.event_index)
+                .bind(at.slot)
+                .execute(&mut *conn)
+                .await?;
+            }
+            sqlx::query(
+                "INSERT INTO entry_receipts \
+                    (raffle_id, nft, wallet, claim_signature, claim_event_index, claim_slot, claimed_at) \
+                 SELECT DISTINCT $1::bigint, nft, $2, $3, $4::integer, $5::bigint, $6::timestamptz \
+                   FROM unnest($7::text[]) AS nft \
+                 ON CONFLICT (raffle_id, nft) DO UPDATE SET \
+                    wallet = EXCLUDED.wallet, \
+                    claim_signature = EXCLUDED.claim_signature, \
+                    claim_event_index = EXCLUDED.claim_event_index, \
+                    claim_slot = EXCLUDED.claim_slot, \
+                    claimed_at = EXCLUDED.claimed_at \
+                  WHERE entry_receipts.claim_signature IS NULL",
+            )
+            .bind(id)
+            .bind(&e.wallet)
+            .bind(&at.signature)
+            .bind(at.event_index)
+            .bind(at.slot)
+            .bind(at.block_time)
+            .bind(&e.nfts)
+            .execute(&mut *conn)
+            .await?;
+            grow_total(conn, id, e.total_entries).await?;
+        }
+        Event::DrawRequested(e) => {
+            // The request with the highest number is the latest, whichever
+            // arrives last; every request states the first one's time.
+            sqlx::query(
+                "UPDATE raffles SET \
+                    state = CASE WHEN raffle_state_rank($2) > raffle_state_rank(state) \
+                                 THEN $2 ELSE state END, \
+                    total_entries = GREATEST(total_entries, $3), \
+                    draw_requested_at = COALESCE(draw_requested_at, $4), \
+                    vrf_requests = GREATEST(vrf_requests, $5), \
+                    vrf_requested_slot = CASE WHEN $5 > vrf_requests THEN $6 ELSE vrf_requested_slot END, \
+                    vrf_seed = CASE WHEN $5 > vrf_requests THEN $7 ELSE vrf_seed END, \
+                    vrf_request = CASE WHEN $5 > vrf_requests THEN $8 ELSE vrf_request END \
+                  WHERE id = $1",
+            )
+            .bind(id)
+            .bind(RaffleState::Drawing.as_str())
+            .bind(i64::from(e.total_entries))
+            .bind(time(e.draw_requested_at))
+            .bind(i64::from(e.vrf_requests))
+            .bind(bigint(e.vrf_requested_slot))
+            .bind(&e.vrf_seed)
+            .bind(&e.vrf_request)
+            .execute(&mut *conn)
+            .await?;
+        }
+        Event::WinnerDrawn(e) => {
+            advance(conn, id, RaffleState::Drawn).await?;
+            grow_total(conn, id, e.total_entries).await?;
+            sqlx::query(
+                "INSERT INTO winners \
+                    (raffle_id, winner, winner_index, total_entries, drawn_at, vrf_request, \
+                     vrf_randomness, signature, event_index, slot) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \
+                 ON CONFLICT (raffle_id) DO NOTHING",
+            )
+            .bind(id)
+            .bind(&e.winner)
+            .bind(i64::from(e.winner_index))
+            .bind(i64::from(e.total_entries))
+            .bind(time(e.drawn_at))
+            .bind(&e.vrf_request)
+            .bind(&e.vrf_randomness)
+            .bind(&at.signature)
+            .bind(at.event_index)
+            .bind(at.slot)
+            .execute(&mut *conn)
+            .await?;
+        }
+        Event::PrizeClaimed(e) => {
+            prize_out(
+                conn,
+                id,
+                at,
+                PrizeOut {
+                    how: "claimed",
+                    to: &e.winner,
+                    amount: e.amount,
+                    reclaimed_by: None,
+                    state: RaffleState::Settled,
+                },
+            )
+            .await?;
+        }
+        Event::PrizeReclaimed(e) => {
+            prize_out(
+                conn,
+                id,
+                at,
+                PrizeOut {
+                    how: "reclaimed",
+                    to: &e.creator,
+                    amount: e.amount,
+                    reclaimed_by: Some(&e.caller),
+                    state: e.state,
+                },
+            )
+            .await?;
+        }
+        Event::RaffleCancelled(e) => {
+            // Only a raffle that can still be, or already is, Cancelled: one
+            // that settled cannot be both.
+            sqlx::query(
+                "UPDATE raffles SET \
+                    state = 'cancelled', cancel_reason = $2, cancelled_by = $3, cancelled_at = $4 \
+                  WHERE id = $1 AND cancel_reason IS NULL \
+                    AND (state = 'cancelled' OR raffle_state_rank(state) < raffle_state_rank('cancelled'))",
+            )
+            .bind(id)
+            .bind(e.cancel_reason)
+            .bind(&e.authority)
+            .bind(at.block_time)
+            .execute(&mut *conn)
+            .await?;
+        }
+        Event::EntryAccountsClosed(e) => {
+            sqlx::query(
+                "INSERT INTO entry_positions (raffle_id, wallet, closed_signature, closed_slot, closed_at) \
+                 SELECT DISTINCT $1::bigint, wallet, $2, $3::bigint, $4::timestamptz \
+                   FROM unnest($5::text[]) AS wallet \
+                 ON CONFLICT (raffle_id, wallet) DO UPDATE SET \
+                    closed_signature = EXCLUDED.closed_signature, \
+                    closed_slot = EXCLUDED.closed_slot, \
+                    closed_at = EXCLUDED.closed_at \
+                  WHERE entry_positions.closed_signature IS NULL",
+            )
+            .bind(id)
+            .bind(&at.signature)
+            .bind(at.slot)
+            .bind(at.block_time)
+            .bind(&e.wallets)
+            .execute(&mut *conn)
+            .await?;
+            sqlx::query(
+                "INSERT INTO entry_receipts (raffle_id, nft, closed_signature, closed_slot, closed_at) \
+                 SELECT DISTINCT $1::bigint, nft, $2, $3::bigint, $4::timestamptz \
+                   FROM unnest($5::text[]) AS nft \
+                 ON CONFLICT (raffle_id, nft) DO UPDATE SET \
+                    closed_signature = EXCLUDED.closed_signature, \
+                    closed_slot = EXCLUDED.closed_slot, \
+                    closed_at = EXCLUDED.closed_at \
+                  WHERE entry_receipts.closed_signature IS NULL",
+            )
+            .bind(id)
+            .bind(&at.signature)
+            .bind(at.slot)
+            .bind(at.block_time)
+            .bind(&e.nfts)
+            .execute(&mut *conn)
+            .await?;
+        }
+        Event::RaffleClosed(_) => {
+            sqlx::query(
+                "UPDATE raffles SET closed_signature = $2, closed_slot = $3, closed_at = $4 \
+                  WHERE id = $1 AND closed_signature IS NULL",
+            )
+            .bind(id)
+            .bind(&at.signature)
+            .bind(at.slot)
+            .bind(at.block_time)
+            .execute(&mut *conn)
+            .await?;
+        }
+        Event::ConfigInitialized(_)
+        | Event::ConfigUpdated(_)
+        | Event::AuthorityProposed(_)
+        | Event::AuthorityAccepted(_)
+        | Event::CreatorAdded(_)
+        | Event::CreatorRemoved(_)
+        | Event::PrizeAllowlisted(_)
+        | Event::PrizeDelisted(_) => unreachable!("the caller folds raffle events only"),
+    }
+    Ok(Applied::Applied)
+}
+
+/// The raffle `created` describes, as it is before anything happens to it.
+/// The rebuild creates it again under its existing id: everything after the
+/// create goes back to its start, and the events after it set it again.
+async fn create(
+    conn: &mut PgConnection,
+    address: &str,
+    at: &At,
+    e: &super::event::RaffleCreated,
+) -> sqlx::Result<i64> {
+    sqlx::query_scalar(
+        "INSERT INTO raffles \
+            (address, created_signature, created_event_index, created_slot, created_block_time, \
+             creator, nonce, created_by_authority, escrow_kind, prize_mint, prize_amount, \
+             allowlist_kind, allowlist_address, start_ts, end_ts, draw_fee_lamports, \
+             membership_rules, entry_cap, full_gang_bonus, min_duration, max_duration, \
+             rules_hash, rules_uri, title, description) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7::numeric, $8, $9, $10, $11::numeric, $12, $13, \
+                 $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25) \
+         ON CONFLICT (created_signature) DO UPDATE SET \
+            address = EXCLUDED.address, \
+            created_event_index = EXCLUDED.created_event_index, \
+            created_slot = EXCLUDED.created_slot, \
+            created_block_time = EXCLUDED.created_block_time, \
+            creator = EXCLUDED.creator, \
+            nonce = EXCLUDED.nonce, \
+            created_by_authority = EXCLUDED.created_by_authority, \
+            escrow_kind = EXCLUDED.escrow_kind, \
+            prize_mint = EXCLUDED.prize_mint, \
+            prize_amount = EXCLUDED.prize_amount, \
+            allowlist_kind = EXCLUDED.allowlist_kind, \
+            allowlist_address = EXCLUDED.allowlist_address, \
+            start_ts = EXCLUDED.start_ts, \
+            end_ts = EXCLUDED.end_ts, \
+            draw_fee_lamports = EXCLUDED.draw_fee_lamports, \
+            membership_rules = EXCLUDED.membership_rules, \
+            entry_cap = EXCLUDED.entry_cap, \
+            full_gang_bonus = EXCLUDED.full_gang_bonus, \
+            min_duration = EXCLUDED.min_duration, \
+            max_duration = EXCLUDED.max_duration, \
+            rules_hash = EXCLUDED.rules_hash, \
+            rules_uri = EXCLUDED.rules_uri, \
+            title = EXCLUDED.title, \
+            description = EXCLUDED.description, \
+            state = 'active', total_entries = 0, draw_requested_at = NULL, vrf_requests = 0, \
+            vrf_requested_slot = NULL, vrf_seed = NULL, vrf_request = NULL, \
+            cancel_reason = NULL, cancelled_by = NULL, cancelled_at = NULL, \
+            prize_out = NULL, prize_out_to = NULL, prize_out_amount = NULL, \
+            prize_reclaimed_by = NULL, prize_out_signature = NULL, prize_out_at = NULL, \
+            closed_signature = NULL, closed_slot = NULL, closed_at = NULL \
+         RETURNING id",
+    )
+    .bind(address)
+    .bind(&at.signature)
+    .bind(at.event_index)
+    .bind(at.slot)
+    .bind(at.block_time)
+    .bind(&e.creator)
+    .bind(e.nonce.to_string())
+    .bind(e.created_by_authority)
+    .bind(e.escrow_kind)
+    .bind(&e.prize_mint)
+    .bind(e.prize_amount.to_string())
+    .bind(e.allowlist_kind)
+    .bind(&e.allowlist_address)
+    .bind(time(e.start_ts))
+    .bind(time(e.end_ts))
+    .bind(bigint(e.draw_fee_lamports))
+    .bind(serde_json::to_value(&e.membership_rules).expect("rules serialize"))
+    .bind(i16::from(e.entry_cap))
+    .bind(i16::from(e.full_gang_bonus))
+    .bind(i64::from(e.min_duration))
+    .bind(i64::from(e.max_duration))
+    .bind(&e.rules_hash)
+    .bind(&e.rules_uri)
+    .bind(&e.title)
+    .bind(&e.description)
+    .fetch_one(conn)
+    .await
+}
+
+/// Moves a raffle forward to `state`, and never back.
+async fn advance(conn: &mut PgConnection, id: i64, state: RaffleState) -> sqlx::Result<()> {
+    sqlx::query(
+        "UPDATE raffles SET state = $2 \
+          WHERE id = $1 AND raffle_state_rank($2) > raffle_state_rank(state)",
+    )
+    .bind(id)
+    .bind(state.as_str())
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+async fn grow_total(conn: &mut PgConnection, id: i64, total: u32) -> sqlx::Result<()> {
+    sqlx::query("UPDATE raffles SET total_entries = $2 WHERE id = $1 AND total_entries < $2")
+        .bind(id)
+        .bind(i64::from(total))
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+struct PrizeOut<'a> {
+    how: &'static str,
+    to: &'a str,
+    amount: u64,
+    reclaimed_by: Option<&'a str>,
+    /// The state the event leaves the raffle in.
+    state: RaffleState,
+}
+
+/// The prize left escrow: once, so the first that is applied stays.
+async fn prize_out(
+    conn: &mut PgConnection,
+    id: i64,
+    at: &At,
+    out: PrizeOut<'_>,
+) -> sqlx::Result<()> {
+    sqlx::query(
+        "UPDATE raffles SET \
+            state = CASE WHEN raffle_state_rank($2) > raffle_state_rank(state) THEN $2 ELSE state END, \
+            prize_out = $3, prize_out_to = $4, prize_out_amount = $5::numeric, \
+            prize_reclaimed_by = $6, prize_out_signature = $7, prize_out_at = $8 \
+          WHERE id = $1 AND prize_out IS NULL",
+    )
+    .bind(id)
+    .bind(out.state.as_str())
+    .bind(out.how)
+    .bind(out.to)
+    .bind(out.amount.to_string())
+    .bind(out.reclaimed_by)
+    .bind(&at.signature)
+    .bind(at.block_time)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Unix seconds as a time. [`Event::validate`] has made sure they are one
+/// before anything is folded.
+fn time(secs: i64) -> DateTime<Utc> {
+    to_time(secs).expect("a validated time")
+}
+
+/// A u64 that [`Event::validate`] has made sure fits a `bigint`.
+fn bigint(value: u64) -> i64 {
+    i64::try_from(value).expect("a validated bigint")
+}

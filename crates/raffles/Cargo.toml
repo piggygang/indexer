@@ -12,11 +12,14 @@ publish = false
 # `crates/activity`: this needs `decode::invocations`, which hands over a
 # transaction's instructions without anyone outside `decode` reading the
 # payload, and none of the WebSocket stack. Like `crates/das` and
-# `crates/activity` it holds NO SQL; the projection writer (PIG-78) keeps its
-# statements in `indexer-data-model`.
+# `crates/activity` it holds NO SQL: its `projection` module maps the decoded
+# events to what `indexer-data-model` stores (PIG-78), and that crate keeps
+# every statement.
 [dependencies]
+indexer-data-model = { workspace = true }
 indexer-ingest = { workspace = true }
 bs58 = { workspace = true }
+chrono = { workspace = true }
 curve25519-dalek = { workspace = true }
 log = { workspace = true }
 raffles-client = { workspace = true }
@@ -29,3 +32,7 @@ thiserror = { workspace = true }
 # The fixture tests read both lockfiles, to hold the recordings to the commit
 # `raffles-client` resolves to.
 toml = { workspace = true }
+# The projection tests write the recordings to a Postgres of their own
+# (`#[sqlx::test]`), ignored without DATABASE_URL.
+sqlx = { workspace = true }
+tokio = { workspace = true }
