@@ -25,6 +25,7 @@ pub mod facets;
 pub mod ingest_state;
 pub mod integrity;
 pub mod nft;
+pub mod raffles;
 pub mod raffles_program;
 pub mod rarity;
 pub mod registry;
