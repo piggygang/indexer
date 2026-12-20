@@ -1133,6 +1133,116 @@ Order, per service:
    is cleared before the file is deleted, never after.
 3. Delete the file and push.
 
+## CI runners (PIG-456)
+
+CI is one workflow, `.github/workflows/ci.yml` (`CI`). Its three jobs,
+`check`, `openapi` and `authority-check`, run on GitHub's `ubuntu-latest`, and
+PIG-458 is to move them to [RunsOn](https://runs-on.com) runners in
+piggygang's own AWS account, in eu-central-1. The rules for the whole org are
+in the private `.github-private` repository, under `runners/`:
+
+- `ISOLATION.md` says which repositories may use the runners and how a fork's
+  code is kept off them.
+- `CAPACITY.md` sets the runner size, the timeouts and the concurrency.
+
+Two things about this repository decide what a move may change:
+
+- **Railway's Wait for CI waits on every check suite of a `main` commit**
+  (Railway gotchas, above), and each workflow run is one suite. A job waiting
+  for a runner holds back its commit's deploy until the job ends, or until
+  GitHub gives up on it after 24 hours. That is why the pilot below never runs
+  on `main`, and why the rollback is a single pull request.
+- **The only check branch protection requires is `CodeRabbit`**, which an app
+  reports, not a job (read on 2026-12-21, and no ruleset applies). Renaming a
+  job could not block a merge. A move keeps every name anyway, the workflow's
+  included: `check`, `openapi` and `authority-check` in `CI`. The inventory
+  (`runners/INVENTORY.md`) and this README name them, and a second workflow
+  would be a second suite for Railway to wait on.
+
+### The runner pilot
+
+`.github/workflows/runner-pilot.yml` tries a RunsOn runner before any job moves
+to one. Its job, `fmt`, runs `check`'s steps up to its fmt step on one commit,
+in two legs:
+
+- `fmt (baseline)` runs on `ubuntu-latest`.
+- `fmt (pilot)` runs on `runs-on=${{ github.run_id }}/runner=2cpu-linux-x64`,
+  a RunsOn runner with 2 vCPUs on x64. RunsOn starts it on Spot where EC2 has
+  capacity.
+
+The inventory named `openapi` as the candidate. The pilot uses `check`'s fmt
+step instead: `check` has the cache that a move has to show working, and
+`openapi` has none.
+
+Only a maintainer's dispatch runs the pilot, never a pull request, so no fork's
+code reaches the RunsOn runner. The job skips itself on `main`, so a pilot run
+can't fail or hold up a commit that Railway is waiting to deploy. A copy of the
+repository skips it too, because it has no RunsOn runner to give it.
+
+Two inputs make a run's first attempt go wrong, so that a re-run has something
+to put right:
+
+```bash
+B=<a branch, never main>
+gh workflow run runner-pilot.yml --ref "$B"               # both legs
+gh workflow run runner-pilot.yml --ref "$B" -f fail=true  # the check fails on the first attempt
+gh workflow run runner-pilot.yml --ref "$B" -f hold=5     # the first attempt waits 5 minutes before the check
+gh run cancel <run>                                       # during the hold, or before a runner comes
+gh run rerun <run> --failed                               # the legs that failed or were cancelled, once more
+```
+
+A second run on the same branch cancels one still in progress: the workflow's
+concurrency group is `runner-pilot-<ref>` (`CAPACITY.md`, rule 3). Dispatch one
+run at a time.
+
+Each leg keeps a report for each attempt, as the artifact
+`runner-pilot-<leg>-attempt-<n>`, whether the check passed or failed. It
+records:
+
+- the runner, its image and system, and its CPUs, memory and disk
+- rustup, rustc, cargo, rustfmt and git
+- Docker, psql and Python, which the rest of CI takes from the image
+- whether the cache hit
+- what the check found, and how long it took
+
+On the RunsOn runner, the report adds the EC2 instance as its metadata service
+describes it: id, type, architecture, image, zone and lifecycle. It also gives
+the account, cut to its last four digits because the log is public. A
+cancelled attempt keeps no report, but its lines are in its log, as far as it
+got.
+
+Each leg has a cache entry of its own, keyed by its name, so that one leg's
+entry is never the other's hit. `check` saves to the cache on `main` only. The
+pilot never runs on `main`, so it saves on its branch.
+
+### Moving a job to RunsOn, and back
+
+A job moves by its `runs-on` alone. Its id, name, steps and workflow stay the
+same, so nothing that refers to it changes, and `CI` stays one suite. A job
+that runs on `pull_request` first checks where the pull request comes from, as
+`ISOLATION.md` requires. A pull request from a fork keeps GitHub's image:
+
+```yaml
+runs-on: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-latest' || format('runs-on={0}/runner=2cpu-linux-x64', github.run_id) }}
+```
+
+A matrix leg moves the way the pilot's does: it gets a `runner` beside its
+`os`, read as `matrix.runner || matrix.os` behind the same condition.
+
+**The rollback puts the same lines back, in one pull request.** A job's
+`runs-on` returns to `ubuntu-latest`, or a leg loses its `runner` line. No
+name changes, so branch protection and Railway need nothing. The pull
+request's own checks run the workflow from its merge commit, on GitHub's
+runners, so they pass even while RunsOn is down. Once it merges, `main`'s CI
+runs on GitHub's runners too, and Railway deploys. The rollback doesn't
+reach two kinds of run:
+
+- **A `main` commit pushed before the rollback** may have jobs still waiting
+  for a RunsOn runner. Cancel its run with `gh run cancel <run>`, or GitHub
+  fails it after 24 hours.
+- **Other open pull requests** keep the workflow their first run used, and a
+  re-run uses it again. Each needs a new push, or an update from `main`.
+
 ## DAS backfill (ALG-621)
 
 `indexer-admin backfill` fills `assets`, `asset_attributes` and
