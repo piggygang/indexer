@@ -751,7 +751,12 @@ short:
   rebuild is what takes the deleted events out of the rows (the mirror is
   flagged for a config or registry event). `raffles::remove` does the same
   with nothing in their place, for a signature the finalized chain does not
-  have. A reading says how many events the program emitted, so an event a
+  have, and only where the log still holds it in the slot its caller saw it
+  in. A delivery that stores an event in a slot the sweep's checkpoint has
+  passed puts its signature on the sweep's `pending` list in its own
+  transaction, and the checkpoint's move takes turns with that (advisory lock
+  class 120), so the sweep hears of every event written behind it. A reading
+  says how many events the program emitted, so an event a
   later release stored, which this one cannot read, is left alone. A rebuild
   that leaves an address clean sets its `applied_slot` to the newest slot left
   in its log, which is an older one after a deletion. The sweep's checkpoint
@@ -2141,18 +2146,31 @@ signatures every `RAFFLES_SWEEP_INTERVAL_SECS` (600):
   names is flagged and refolded by the rebuild task, and the transaction is
   counted `replaced`, apart from the recovered ones.
 - **A signature the log holds and the finalized chain does not is removed.**
-  Once the listing is settled, the run asks by name after every signature the
-  log holds in the slots it covered that the listing did not carry:
+  Once the listing is settled, the run asks by name after every signature on
+  the cursor's `pending` list (next point), and after every one the log holds
+  in the slots above the checkpoint that it has the whole listing of:
   `getSignatureStatuses` with the history searched, then `getTransaction` at
   `finalized`. A transaction that is served is settled like a listed one. One
   that a node which has seen the run's finalized slot does not know, and does
   not serve, emitted nothing: its events are deleted, its addresses flagged,
-  and it is counted `removed`. If it runs later after all, that execution is
-  listed and read like any other. Anything short of both answers — the node
-  knows it and has not finalized it, the node is behind, the two answers
-  disagree — changes nothing: the signature goes into the cursor's `pending`
-  list, and the next run asks after it again, wherever the checkpoint is by
-  then.
+  and it is counted `removed`. Only the execution the node was asked about
+  goes: if another writer has stored the signature in another slot meanwhile,
+  that is the execution it got once its fork was dropped, and it stays. If a
+  removed transaction runs later after all, that execution is listed and read
+  like any other. Anything short of both answers — the node knows it and has
+  not finalized it, the node is behind, the two answers disagree — changes
+  nothing, and the next run asks again.
+- **The checkpoint passes nothing unasked.** No run reads a slot behind the
+  checkpoint again, so two writers put a signature on the `pending` list, each
+  in the transaction that would otherwise strand it. The checkpoint's move
+  past a slot does, for every signature the log holds there that the run did
+  not just verify against the chain. And a delivery does, when it stores an
+  event in a slot the checkpoint has already passed: a lane minutes late, or a
+  delivery reopened by hand. So a run that fails or is stopped past a slot
+  loses nothing, and what a late lane writes of a dropped fork is removed by
+  the next run, and again if it is written again. A signature leaves the list
+  only in the transaction that settles or removes it, which is what lets two
+  ingesters sweep side by side during a deploy.
 - **The checkpoint is a completed slot.** `cursor` is `{"signature", "slot"}`:
   every signature the finalized chain lists for the program in that slot or an
   earlier one is settled, and the next run reads the slots after it. It moves
@@ -2193,7 +2211,10 @@ SELECT status, cursor, progress, last_error, started_at, finished_at
 `progress.corrections` is the drift metric, `recovered + replaced + removed`,
 and on a healthy deployment it is 0 run after run. `recovered` is what the
 lanes lost; a `replaced` or a `removed` is rare enough to look at each, and the
-log line (`warn`) names its signature. `status = 'running'` with no
+log line (`warn`) names its signature. `progress.pending` is what the run
+asked after and got no last word on, and `cursor.pending` is the list itself:
+a signature that stays there run after run is one the node will neither
+finalize nor disown. `status = 'running'` with no
 `finished_at` is a run under way or one that left a backlog, and `failed` with
 the same `last_error` every time is a sweep stuck on one transaction: nothing
 past that slot is mended until it is read, so the fix is whatever makes it
@@ -2208,30 +2229,33 @@ ingester stopped (a run under way writes its own checkpoint over yours):
 ```sql
 -- From the program's first slot: everything is read again, 250 a run, and
 -- what the log already has in full changes nothing.
-UPDATE raffle_job_state SET cursor = '{}', finished_at = NULL
+UPDATE raffle_job_state
+   SET cursor = cursor - 'signature' - 'slot', finished_at = NULL
  WHERE kind = 'signature_sweep';
 
 -- Or from one slot on: the checkpoint goes onto the newest transaction the log
--- has from before it.
+-- has from before it, and where it has none, to the program's first slot.
 UPDATE raffle_job_state j
-   SET cursor = jsonb_build_object('signature', e.signature, 'slot', e.slot),
+   SET cursor = coalesce(
+           (SELECT j.cursor || jsonb_build_object('signature', e.signature, 'slot', e.slot)
+              FROM raffle_events e
+             WHERE e.slot < <the first slot to read again>
+             ORDER BY e.slot DESC LIMIT 1),
+           j.cursor - 'signature' - 'slot'),
        finished_at = NULL
-  FROM (SELECT signature, slot FROM raffle_events
-         WHERE slot < <the first slot to read again>
-         ORDER BY slot DESC LIMIT 1) e
  WHERE j.kind = 'signature_sweep';
 ```
 
-A cursor is both keys or neither; half of one is an error the next run reports.
+Both change the checkpoint alone and keep the `pending` list, which names
+signatures that may lie behind wherever the checkpoint is put. A cursor has
+both `signature` and `slot` or neither; half a checkpoint is an error the next
+run reports.
 
-**What it leaves.** A delivery written after the sweep passed its slot, of a
-transaction the finalized chain does not have or has without events, is not
-looked at again: the lanes write within seconds and the sweep reads only
-finalized slots, so that takes a dropped fork and a lane minutes late at once.
-What it would leave behind is a row the chain's accounts contradict, which is
-the snapshot diff's to find (PIG-156). And the sweep reads what the node lists:
-a transaction its `getSignaturesForAddress` omits and no lane delivered is not
-in the log.
+**What it leaves.** The sweep reads what the node lists and serves. A
+transaction its `getSignaturesForAddress` omits, which no lane delivered
+either, is not in the log, and nothing here finds it. What the log holds is
+held against the chain's transactions, never against its accounts: that check
+is the snapshot diff's (PIG-156).
 
 `services/ingester/tests/raffles.rs` runs the sweep against Postgres and a
 loopback node serving a fake finalized chain: an event no lane delivered, a log
@@ -2239,8 +2263,10 @@ that has everything (not a row or a timestamp changes), a transaction stored
 without its first event (all of its events after the sweep,
 and the raffle's rows equal to those of the complete log), failed
 transactions, a signature the chain lacks, one the listing lacks and the node
-serves, each answer a run stops at, a backlog read in turns, and the schedule
-running it where there is a program.
+serves, each answer a run stops at, a run that ends past a slot with a
+signature there still to ask after, deliveries that come after the sweep has
+read their slot, a backlog read in turns, and the schedule running it where
+there is a program.
 
 ### First live run (2026-09-03/04, mainnet)
 
@@ -2975,10 +3001,26 @@ makes up for such a reading; for the program the signature sweep does
 ([The raffles signature sweep](#the-raffles-signature-sweep-pig-120)): it reads
 every finalized transaction of the program again, adds what the log lacks and
 replaces a reading that contradicts it. So a cluster that has the program no
-longer keeps the socket for the program's sake, as long as its sweep is
-running: the row says `done` with a recent `finished_at`, and its `corrections`
-are 0 or accounted for. After the cutover, `recovered` in that row is the
-webhook lane's loss for the program, measured run by run.
+longer keeps the socket for the program's sake, once its sweep has caught up
+and has nothing left over:
+
+```sql
+SELECT status, finished_at, progress->>'through_slot' AS through,
+       progress->>'corrections' AS corrections,
+       progress->>'pending' AS no_last_word,
+       coalesce(jsonb_array_length(cursor->'pending'), 0) AS to_ask_after,
+       (SELECT count(*) FROM raffle_addresses WHERE dirty) AS to_refold
+  FROM raffle_job_state WHERE kind = 'signature_sweep';
+```
+
+That is `done` with a recent `finished_at` and a `through` near the cluster's
+finalized slot; `no_last_word`, `to_ask_after` and `to_refold` all 0, since a
+run is `done` with signatures still to ask after and with addresses its
+corrections left for the rebuild; and `corrections` 0, or each one accounted
+for. Read it over several runs with no deploy among them: while two ingesters
+overlap, the row carries the counters of whichever finished last. After the
+cutover, `recovered` in that row is the webhook lane's loss for the program,
+measured run by run.
 
 Cutover is then `INGEST_TRANSPORTS=webhook`, with no code change. Expect
 `ownership_dirty` to rise *after* the cutover rather than during the dual run
@@ -3023,9 +3065,12 @@ SELECT progress->>'scanned', progress->>'stale', progress->>'duration_ms',
 
 -- The raffles signature sweep, where the cluster has the program (no row
 -- where it has none). `corrections` should stay 0; `failed` with the same
--- `last_error` run after run is a sweep stuck on one transaction.
+-- `last_error` run after run is a sweep stuck on one transaction; and a
+-- `to_ask_after` that never empties is a signature the node will neither
+-- finalize nor disown.
 SELECT status, cursor->>'slot' AS checkpoint, progress->>'corrections' AS corrections,
-       progress->>'pending' AS pending, last_error, finished_at
+       coalesce(jsonb_array_length(cursor->'pending'), 0) AS to_ask_after,
+       last_error, finished_at
   FROM raffle_job_state WHERE kind = 'signature_sweep';
 ```
 

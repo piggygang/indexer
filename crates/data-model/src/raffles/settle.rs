@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use sqlx::{PgConnection, PgPool, Postgres};
 
 use super::{
-    addresses_of, append, checked, contradiction, lock, lock_signature, stored_events,
+    addresses_of, append, checked, contradiction, lock, lock_signature, stored_events, sweep,
     AddressState, InvalidEvent, LoggedEvent, RecordError, Recorded, StoredEvent, Transaction,
 };
 
@@ -57,6 +57,21 @@ pub struct Replacement {
     pub mirror_flagged: bool,
 }
 
+/// What [`remove`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Removal {
+    /// The log held the signature where the caller saw it, and its events are
+    /// deleted.
+    Removed(Replacement),
+    /// The log holds nothing of the signature.
+    NotHeld,
+    /// The log holds the signature somewhere the caller did not see it: in
+    /// another slot, or where it saw none. That is another execution than the
+    /// one found absent, so nothing was deleted, and the signature stays on
+    /// the sweep's `pending` list if it was there.
+    Moved,
+}
+
 /// Writes a transaction as the finalized chain has it.
 ///
 /// Where the reading agrees with what the log holds of the signature, this is
@@ -67,6 +82,9 @@ pub struct Replacement {
 /// reading's stored in their place, in one Postgres transaction under a
 /// delivery's locks, and every address either reading names is flagged for
 /// the rebuild that takes the deleted events out of the projections.
+///
+/// Either way the signature is the chain's word now, and in the same
+/// transaction it leaves the sweep's `pending` list ([`sweep::State::pending`]).
 pub async fn settle(pool: &PgPool, finalized: &Finalized) -> Result<Settled, RecordError> {
     let transaction = &finalized.transaction;
     let events = checked(transaction)?;
@@ -82,9 +100,13 @@ pub async fn settle(pool: &PgPool, finalized: &Finalized) -> Result<Settled, Rec
     }
 
     let named = stored_addresses(pool, &transaction.signature).await?;
-    if events.is_empty() && named.is_empty() {
-        // Nothing read and nothing stored: almost every transaction that
-        // names the program and emits nothing, and not worth a lock.
+    if events.is_empty()
+        && named.is_empty()
+        && !sweep::is_pending(pool, &transaction.signature).await?
+    {
+        // Nothing read, nothing stored, and nobody waiting to hear of it:
+        // almost every transaction that names the program and emits nothing,
+        // and not worth a lock.
         return Ok(Settled::Recorded(Recorded::default()));
     }
     let (mut tx, mut states, stored) =
@@ -100,6 +122,7 @@ pub async fn settle(pool: &PgPool, finalized: &Finalized) -> Result<Settled, Rec
                 index,
             });
         }
+        sweep::settled(&mut tx, &transaction.signature).await?;
         tx.commit().await?;
         return Ok(Settled::Recorded(recorded));
     }
@@ -111,26 +134,45 @@ pub async fn settle(pool: &PgPool, finalized: &Finalized) -> Result<Settled, Rec
         Some((transaction, &events)),
     )
     .await?;
+    sweep::settled(&mut tx, &transaction.signature).await?;
     tx.commit().await?;
     Ok(Settled::Replaced(replaced))
 }
 
 /// Deletes the events the log holds of `signature`, which the finalized chain
-/// has nothing for: it is not there, or it failed there. Under the same locks
-/// as [`settle`], and with the same flags. Nothing removed means the log held
-/// none.
-pub async fn remove(pool: &PgPool, signature: &str) -> Result<Replacement, RecordError> {
+/// has nothing for: it is not there. Under the same locks as [`settle`], with
+/// the same flags, and off the sweep's `pending` list in the same transaction.
+///
+/// `seen_at` is the slot the caller saw the signature stored at when it asked
+/// the chain, `None` if it saw nothing stored. The chain's "not there" is
+/// about that execution: if the log holds the signature in another slot by
+/// now, another writer has stored another execution of it since — the one the
+/// transaction got once its fork was dropped — and deleting that would take
+/// out what the chain does have, behind a checkpoint that has moved past it.
+/// So only what the caller saw is deleted ([`Removal::Moved`] otherwise).
+pub async fn remove(
+    pool: &PgPool,
+    signature: &str,
+    seen_at: Option<i64>,
+) -> Result<Removal, RecordError> {
     let named = stored_addresses(pool, signature).await?;
-    if named.is_empty() {
-        return Ok(Replacement::default());
+    if named.is_empty() && !sweep::is_pending(pool, signature).await? {
+        return Ok(Removal::NotHeld);
     }
     let (mut tx, _, stored) = lock_both(pool, signature, &[], named).await?;
     if stored.is_empty() {
-        return Ok(Replacement::default());
+        // Nothing to hold against the chain, so nothing to ask after.
+        sweep::settled(&mut tx, signature).await?;
+        tx.commit().await?;
+        return Ok(Removal::NotHeld);
+    }
+    if stored.iter().any(|event| Some(event.slot) != seen_at) {
+        return Ok(Removal::Moved);
     }
     let replaced = replace(&mut tx, signature, &stored, None).await?;
+    sweep::settled(&mut tx, signature).await?;
     tx.commit().await?;
-    Ok(replaced)
+    Ok(Removal::Removed(replaced))
 }
 
 /// Does the log hold an event of `signature`?
@@ -154,6 +196,18 @@ pub async fn signatures_between(
     )
     .bind(from)
     .bind(through)
+    .fetch_all(pool)
+    .await
+}
+
+/// The slot the log holds each of `signatures` at, for the ones it holds: a
+/// signature's events are all of one slot, since a reading at another is
+/// refused or replaces them.
+pub async fn slots_of(pool: &PgPool, signatures: &[String]) -> sqlx::Result<Vec<(String, i64)>> {
+    sqlx::query_as(
+        "SELECT DISTINCT signature, slot FROM raffle_events WHERE signature = ANY($1::text[])",
+    )
+    .bind(signatures)
     .fetch_all(pool)
     .await
 }

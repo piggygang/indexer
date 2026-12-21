@@ -2345,3 +2345,125 @@ async fn the_schedule_sweeps_where_there_is_a_program(pool: PgPool) {
         .expect("the schedule stops on shutdown")
         .unwrap();
 }
+
+/// The checkpoint passes nothing unasked. A run that ends past a slot — here
+/// on a transaction the node does not serve — has already put the slot's
+/// signatures it could not verify on the list, in the transaction that moved
+/// the checkpoint. The next run starts beyond that slot and asks after them
+/// by name all the same.
+#[sqlx::test(migrations = "../../crates/data-model/migrations")]
+#[ignore = "needs DATABASE_URL"]
+async fn a_run_that_ends_past_a_slot_leaves_its_signatures_to_be_asked_after(pool: PgPool) {
+    let [create, claim, request, fulfill] = lifecycle();
+    let all = [&create, &claim, &request, &fulfill];
+    let complete = complete_log(&pool, &all).await;
+    // Read by a lane on a fork that was dropped, in a slot the run passes
+    // before it ends.
+    let stray = claim_by(7, SLOT + 1, 21, 1);
+    deliver(&pool, &[&create, &claim, &stray, &request, &fulfill]).await;
+    raffles::drain(&pool).await;
+
+    let raffles = follower(PROGRAM);
+    let (das, node) = node(Chain::of(&all)).await;
+    node.lock()
+        .unwrap()
+        .answers
+        .insert(request.signature.clone(), Value::Null);
+    let error = sweep::run(&pool, &das, &raffles).await.unwrap_err();
+    assert!(
+        format!("{error:#}").contains("the node has no such transaction"),
+        "{error:#}"
+    );
+    // It never got to ask: nothing was asked of the node by name.
+    assert!(asked(&node, "getSignatureStatuses").is_empty());
+    let state = swept(&pool).await;
+    assert_eq!(state.status, "failed");
+    assert_eq!(state.checkpoint.unwrap().slot, (SLOT + 1) as i64);
+    assert_eq!(state.pending, std::slice::from_ref(&stray.signature));
+    assert!(!logged(&pool, &stray.signature).await.is_empty());
+
+    // The node serves it again. The run reads from the slot after the
+    // checkpoint, which the stray is behind.
+    node.lock().unwrap().answers.clear();
+    let report = sweep::run(&pool, &das, &raffles).await.unwrap();
+    assert_eq!(report.from_slot, (SLOT + 2) as i64);
+    assert_eq!(
+        (report.signatures, report.removed, report.pending),
+        (2, 1, 0)
+    );
+    assert!(logged(&pool, &stray.signature).await.is_empty());
+    assert!(swept(&pool).await.pending.is_empty());
+    raffles::drain(&pool).await;
+    assert_eq!(rows(&pool, false).await, complete);
+}
+
+/// A delivery that comes after the sweep has read its slot is asked after by
+/// the next run, by name: the one the sweep removed and a lane wrote back,
+/// which the chain still does not have, and one the chain has, which stays.
+#[sqlx::test(migrations = "../../crates/data-model/migrations")]
+#[ignore = "needs DATABASE_URL"]
+async fn a_delivery_behind_the_checkpoint_is_asked_after_by_the_next_run(pool: PgPool) {
+    let [create, claim, request, fulfill] = lifecycle();
+    let all = [&create, &claim, &request, &fulfill];
+    let complete = complete_log(&pool, &all).await;
+    let stray = claim_by(7, SLOT + 1, 21, 1);
+    // The request reaches no lane before the sweep, and the node's listing
+    // lacks it too: nothing knows of it yet.
+    deliver(&pool, &[&create, &claim, &stray, &fulfill]).await;
+    raffles::drain(&pool).await;
+
+    let raffles = follower(PROGRAM);
+    let mut chain = Chain::of(&[&create, &claim, &fulfill]);
+    chain
+        .answers
+        .insert(request.signature.clone(), request.answer());
+    chain.statuses.insert(
+        request.signature.clone(),
+        json!({"slot": SLOT + 2, "confirmationStatus": "finalized"}),
+    );
+    let (das, node) = node(chain).await;
+    let report = sweep::run(&pool, &das, &raffles).await.unwrap();
+    assert_eq!((report.removed, report.pending), (1, 0));
+    assert!(logged(&pool, &stray.signature).await.is_empty());
+    let state = swept(&pool).await;
+    assert_eq!(state.checkpoint.unwrap().slot, (SLOT + 3) as i64);
+    assert!(state.pending.is_empty());
+
+    // Both arrive now, minutes late, behind the checkpoint. A delivery only
+    // adds to the log, so both are written, and both are on the list.
+    deliver(&pool, &[&stray, &request]).await;
+    assert!(!logged(&pool, &stray.signature).await.is_empty());
+    let mut pending = swept(&pool).await.pending;
+    pending.sort();
+    let mut both = vec![stray.signature.clone(), request.signature.clone()];
+    both.sort();
+    assert_eq!(pending, both);
+    // Delivered again, they store nothing and change nothing.
+    deliver(&pool, &[&stray, &request]).await;
+    assert_eq!(swept(&pool).await.pending.len(), 2);
+
+    // The next run lists nothing new and asks after the two. The chain does
+    // not have the one and has the other as the log holds it.
+    let before = fetched(&node).len();
+    let report = sweep::run(&pool, &das, &raffles).await.unwrap();
+    assert_eq!(
+        (
+            report.signatures,
+            report.removed,
+            report.unchanged,
+            report.pending
+        ),
+        (0, 1, 1, 0)
+    );
+    assert_eq!(fetched(&node).len(), before + 2);
+    assert!(logged(&pool, &stray.signature).await.is_empty());
+    assert_eq!(logged(&pool, &request.signature).await.len(), 1);
+    assert!(swept(&pool).await.pending.is_empty());
+    raffles::drain(&pool).await;
+    assert_eq!(rows(&pool, false).await, complete);
+
+    // And then nothing is left to ask.
+    let report = sweep::run(&pool, &das, &raffles).await.unwrap();
+    assert!(report.is_noop());
+    assert_eq!(fetched(&node).len(), before + 2);
+}

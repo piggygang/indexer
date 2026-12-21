@@ -465,7 +465,7 @@ impl DasClient {
     /// them.
     pub async fn get_finalized_slot(&self) -> Result<i64, DasError> {
         let result = self
-            .rpc("getSlot", json!([{"commitment": "finalized"}]))
+            .rpc_stated("getSlot", json!([{"commitment": "finalized"}]))
             .await?;
         result.as_i64().ok_or_else(|| DasError::Rpc {
             method: "getSlot".into(),
@@ -500,7 +500,7 @@ impl DasClient {
             options["until"] = json!(until);
         }
         let value = self
-            .rpc("getSignaturesForAddress", json!([address, options]))
+            .rpc_stated("getSignaturesForAddress", json!([address, options]))
             .await?;
         serde_json::from_value(value).map_err(|source| DasError::Decode {
             method: "getSignaturesForAddress".into(),
@@ -510,7 +510,8 @@ impl DasClient {
 
     /// [`Self::get_transaction`] at `finalized`. `None` when the finalized
     /// chain has no transaction of that signature, which a transaction that is
-    /// only confirmed so far also gets.
+    /// only confirmed so far also gets. Only the node's `result: null` is
+    /// that: an answer with no `result` at all is an error.
     pub async fn get_finalized_transaction(
         &self,
         signature: &str,
@@ -523,7 +524,9 @@ impl DasClient {
                 "maxSupportedTransactionVersion": MAX_TRANSACTION_VERSION,
             }
         ]);
-        let value = self.rpc("getTransaction", params).await?;
+        // `None` is "no such transaction", and the caller deletes on it: only
+        // the node's own `null` may say so.
+        let value = self.rpc_stated("getTransaction", params).await?;
         Ok((!value.is_null()).then_some(value))
     }
 
@@ -549,7 +552,7 @@ impl DasClient {
             return Err(DasError::TooManySignatures(signatures.len()));
         }
         let params = json!([signatures, {"searchTransactionHistory": true}]);
-        let result = self.rpc(METHOD, params).await?;
+        let result = self.rpc_stated(METHOD, params).await?;
         let context_slot = result
             .pointer("/context/slot")
             .and_then(Value::as_i64)
@@ -813,8 +816,32 @@ impl DasClient {
         })
     }
 
-    /// A JSON-RPC call with retries. Returns the `result` member.
+    /// A JSON-RPC call with retries. Returns the `result` member, and `null`
+    /// for an answer that has none.
     async fn rpc(&self, method: &str, params: Value) -> Result<Value, DasError> {
+        Ok(self.answer(method, params).await?.unwrap_or(Value::Null))
+    }
+
+    /// [`Self::rpc`] for a caller to whom `null` is an answer: an envelope
+    /// with neither a `result` nor an `error` is an error here, and never the
+    /// `null` it would otherwise pass for.
+    ///
+    /// The raffles sweep deletes stored events on "the finalized chain has no
+    /// such transaction", which is `result: null`. A proxy's `200` with some
+    /// other body must not say it.
+    async fn rpc_stated(&self, method: &str, params: Value) -> Result<Value, DasError> {
+        self.answer(method, params)
+            .await?
+            .ok_or_else(|| DasError::Rpc {
+                method: method.into(),
+                message: "the answer carries neither a result nor an error".into(),
+                code: None,
+            })
+    }
+
+    /// A JSON-RPC call with retries. Returns the `result` member as the node
+    /// sent it, `None` when the answer has none.
+    async fn answer(&self, method: &str, params: Value) -> Result<Option<Value>, DasError> {
         let body = json!({"jsonrpc": "2.0", "id": "indexer", "method": method, "params": params});
         let url = self.url();
 
@@ -824,7 +851,7 @@ impl DasClient {
                 limiter.acquire().await;
             }
             let response = self.http.post(&url).json(&body).send().await;
-            let outcome: Result<Value, DasError> = match response {
+            let outcome: Result<Option<Value>, DasError> = match response {
                 Ok(response) => {
                     let status = response.status();
                     if status.is_success() {
@@ -842,9 +869,7 @@ impl DasClient {
                                     code: error.code,
                                 });
                             }
-                            Ok(RpcResponse { result, .. }) => {
-                                return Ok(result.unwrap_or(Value::Null))
-                            }
+                            Ok(RpcResponse { result, .. }) => return Ok(result),
                             Err(e) => Err(transport(e)),
                         }
                     } else {
@@ -950,10 +975,18 @@ impl DasClient {
 
 #[derive(Deserialize)]
 struct RpcResponse {
-    #[serde(default)]
+    /// `Some(Value::Null)` for `"result": null`, and `None` only when the
+    /// member is not there: the two are different answers.
+    #[serde(default, deserialize_with = "stated")]
     result: Option<Value>,
     #[serde(default)]
     error: Option<RpcError>,
+}
+
+/// A member that is there, whatever its value: `null` included, which serde's
+/// own `Option` would read as absent.
+fn stated<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(deserializer).map(Some)
 }
 
 #[derive(Deserialize)]
@@ -1841,6 +1874,58 @@ mod tests {
         let client = DasClient::with_endpoint(&endpoint, "").unwrap();
         assert_eq!(
             client.get_finalized_transaction("SYNsigB").await.unwrap(),
+            None
+        );
+    }
+
+    /// "No such transaction" is what the raffles sweep deletes on, so it has
+    /// to be the node saying `result: null`. A `200` whose body has neither a
+    /// `result` nor an `error` — a proxy's, a truncated one — says nothing,
+    /// and none of the sweep's reads may take it for an answer.
+    #[tokio::test]
+    async fn an_answer_without_a_result_is_no_answer_to_the_finalized_reads() {
+        // One server a request: each answers once.
+        async fn client() -> DasClient {
+            let endpoint = test_support::answering_with("200 OK", |_request| {
+                json!({"jsonrpc": "2.0", "id": "indexer"}).to_string()
+            })
+            .await;
+            DasClient::with_endpoint(&endpoint, "")
+                .unwrap()
+                .with_max_attempts(1)
+        }
+        let neither = |error: DasError| {
+            let text = error.to_string();
+            assert!(
+                text.contains("neither a result nor an error"),
+                "unexpected error: {text}"
+            );
+        };
+        neither(
+            client()
+                .await
+                .get_finalized_transaction("SYNsigB")
+                .await
+                .unwrap_err(),
+        );
+        neither(client().await.get_finalized_slot().await.unwrap_err());
+        neither(
+            client()
+                .await
+                .get_finalized_signatures("SYNprogram", None, None, 10)
+                .await
+                .unwrap_err(),
+        );
+        neither(
+            client()
+                .await
+                .get_signature_statuses(&["SYNsigB".to_string()])
+                .await
+                .unwrap_err(),
+        );
+        // Every other read keeps the `null` it always took such an answer for.
+        assert_eq!(
+            client().await.get_transaction("SYNsigB").await.unwrap(),
             None
         );
     }

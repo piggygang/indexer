@@ -16,7 +16,9 @@
 //!   like [`record`] where that only adds to the log, and in place of the
 //!   stored events where it contradicts them. [`remove`] deletes the events
 //!   of a signature the finalized chain has nothing for. [`sweep`] keeps the
-//!   checkpoint of the job that calls them.
+//!   checkpoint of the job that calls them, and the list of signatures that
+//!   job still has to ask after: [`record`] puts a signature there itself
+//!   when it stores an event in a slot the checkpoint has passed.
 //!
 //! Nothing here writes `ingest_state`: the lanes' cursors move only on a
 //! `SlotCheckpoint`, in the consumer.
@@ -34,7 +36,9 @@ use serde_json::Value;
 use sqlx::{PgConnection, PgPool};
 
 pub use event::{Event, InvalidEvent};
-pub use settle::{holds, remove, settle, signatures_between, Finalized, Replacement, Settled};
+pub use settle::{
+    holds, remove, settle, signatures_between, slots_of, Finalized, Removal, Replacement, Settled,
+};
 
 use crate::types::RaffleState;
 use fold::{Applied, At, Known};
@@ -173,6 +177,13 @@ pub async fn record(pool: &PgPool, transaction: &Transaction) -> Result<Recorded
 
     let recorded = append(&mut tx, transaction, &events, &stored, &mut states).await?;
     if recorded.contradicted.is_none() {
+        if recorded.inserted > 0 {
+            // A delivery is one reading at `confirmed`. Where the signature
+            // sweep has already passed this slot, nothing reads it at
+            // `finalized` again unless the sweep is told of the signature by
+            // name (PIG-120).
+            sweep::flag_behind(&mut tx, &transaction.signature, transaction.slot).await?;
+        }
         tx.commit().await?;
     }
     Ok(recorded)

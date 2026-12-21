@@ -1228,7 +1228,8 @@ pub enum Execution {
 /// raffles signature sweep (PIG-120) deletes the events stored for a
 /// transaction that emitted none. So `Succeeded` is every part [`invocations`]
 /// reads being there to be read: a meta whose `err` is there and null, the
-/// message's instructions, and the inner instructions as a list. A node that
+/// message's instructions, and the inner instructions as a list of groups
+/// that each name their instruction and carry their own list. A node that
 /// kept no meta answers `meta: null`, and one that recorded no inner
 /// instructions answers `innerInstructions: null`, where a program's events
 /// would have been: neither is a transaction without events.
@@ -1252,7 +1253,12 @@ pub fn execution(update: &TransactionUpdate) -> Option<Execution> {
         &["/transaction/transaction/message", "/transaction/message"],
     )?;
     message.get("instructions")?.as_array()?;
-    meta.get("innerInstructions")?.as_array()?;
+    // Every group as [`invocations_json`] takes it: one without its index or
+    // its instructions is passed over there, and with it the events it held.
+    for group in meta.get("innerInstructions")?.as_array()? {
+        group.get("index")?.as_u64()?;
+        group.get("instructions")?.as_array()?;
+    }
     Some(Execution::Succeeded)
 }
 
@@ -3363,6 +3369,24 @@ mod tests {
             .unwrap()
             .remove("innerInstructions");
         assert_eq!(of(&inner_missing), None);
+
+        // A group is read by its index and its instructions: without either
+        // it is passed over, and whatever it held with it.
+        let mut grouped = ws.clone();
+        grouped["transaction"]["meta"]["innerInstructions"] =
+            json!([{"index": 0, "instructions": []}]);
+        assert_eq!(of(&grouped), Some(Execution::Succeeded));
+        for broken in [
+            json!([{"index": 0}]),
+            json!([{"index": 0, "instructions": null}]),
+            json!([{"instructions": []}]),
+            json!([{"index": "0", "instructions": []}]),
+            json!([{"index": 0, "instructions": []}, null]),
+        ] {
+            let mut payload = ws.clone();
+            payload["transaction"]["meta"]["innerInstructions"] = broken.clone();
+            assert_eq!(of(&payload), None, "{broken}");
+        }
 
         let mut no_message = ws.clone();
         no_message["transaction"]["transaction"]

@@ -30,7 +30,21 @@
 --   * A signature the finalized chain does not have, or has as a failed
 --     transaction, emitted nothing: its events are deleted the same way, with
 --     nothing in their place. If it runs again later, that execution is listed
---     and read like any other.
+--     and read like any other. "Does not have" is about the execution the log
+--     held when the chain was asked: where the log holds the signature in
+--     another slot by the time its lock is had, nothing is deleted.
+--   * The sweep reads a slot once, so nothing the log holds in a slot its
+--     checkpoint has passed may go unasked. The checkpoint moves past a slot
+--     in one transaction with putting on the cursor's `pending` list every
+--     signature the log holds there that the sweep did not just verify; and a
+--     delivery (`raffles::record`) that stores an event in a slot the
+--     checkpoint has passed puts its own signature there before it commits.
+--     The two take turns on an advisory lock (class 120: the move holds it
+--     exclusively from before it reads the log, a delivery shared from before
+--     it reads the checkpoint), or a delivery could read the old checkpoint
+--     and commit after the log was read without its event. A signature
+--     leaves the list only in the transaction that settles or removes it,
+--     under its own lock, so a delivery that comes after puts it back.
 
 -- The state of the program's periodic jobs: what `backfill_state` is for a
 -- collection's. That table is keyed by collection and its schedule waits for
@@ -43,10 +57,11 @@
 -- after it; the signature is the newest the listing had there. It moves a
 -- whole slot at a time, so a run that stopped inside a slot reads that slot
 -- again, and it never moves back. `"pending"`, where there is any, lists the
--- signatures the log holds that the last run could get no last word on: not
--- in the finalized listing, and neither finalized nor unknown to the node
--- that was asked. They may lie behind the checkpoint, so the next run asks
--- after them by name. `finished_at` is when the last run ended,
+-- signatures of slots the checkpoint has passed that nothing has held against
+-- the finalized chain yet: the ones it passed unverified, the ones a delivery
+-- wrote behind it, and of those the ones a run asked after and got no last
+-- word on. No run reads their slots again, so every run asks after them by
+-- name. `finished_at` is when the last run ended,
 -- which is what the schedule reads; NULL while a run is under way or was cut
 -- short, which makes the job due at once. `progress` holds the last run's
 -- counters, `corrections` among them, the drift metric.
