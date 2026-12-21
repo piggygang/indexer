@@ -175,6 +175,14 @@ pub fn classify(
 /// sale at 0.0116 SOL, which is what it cost to list. And an NFT that is paid
 /// for with another one has no price at all ([`is_swap`]).
 ///
+/// An account that is signed over with the NFT in it is paid for by whoever
+/// gets it, or by nobody. Mostly it goes into an escrow or comes back out of
+/// one, and what somebody else gave then is no bid: with pigs let out of
+/// staking in November 2023 it was the rent of the stake's record, up to
+/// 0.037 SOL, and the wallet that signed for it kept that. Of the 757 such
+/// hand-overs this was checked against five were sales, and each buyer paid
+/// out of their own wallet.
+///
 /// Returns `None` rather than zero or a negative: `price_lamports >= 0` is a
 /// CHECK, and a zero-SOL "sale" is a transfer with a marketplace program in
 /// it, not a sale.
@@ -241,7 +249,7 @@ fn price_of(decoded: &Decoded, event: &TokenEvent) -> Option<(i64, PriceSource)>
     // Strict preference, not the larger of the two: the buyer's side is the
     // exact one. The escrow is for the flows where the buyer's own wallet
     // never moves, which the floor detects, because what is left in the
-    // buyer's wallet there is dust.
+    // buyer's wallet there is dust. No hand-over is one of those.
     [
         (to_owner.map_or(0, gave), PriceSource::Buyer),
         (
@@ -254,6 +262,7 @@ fn price_of(decoded: &Decoded, event: &TokenEvent) -> Option<(i64, PriceSource)>
         ),
     ]
     .into_iter()
+    .filter(|(_, side)| *side == PriceSource::Buyer || !event.is_hand_over())
     .find(|(price, _)| *price >= MIN_PRICE_LAMPORTS)
 }
 
@@ -590,6 +599,40 @@ mod tests {
             (bidder, 1_000_000_000),
         ];
         assert_eq!(price(seller, &deposited), 2_000_000_000);
+    }
+
+    /// A pig let out of staking in November 2023: its account is signed over to
+    /// the owner, and the record of the stake is closed for another wallet, the
+    /// one that signed. The balances look the same when a bid is accepted, but
+    /// nobody bids for an account. The one who gets it can have paid for it,
+    /// which is how Magic Eden's first program sold.
+    #[test]
+    fn an_account_signed_over_is_paid_for_by_whoever_gets_it() {
+        let read = |(from, to), payer, deltas: &[(&str, i64)]| {
+            let mut decoded = at_a_venue(&[(1, from, to)], payer, deltas, &[]);
+            decoded.events[0].instruction = "setAuthority".into();
+            all_read(&decoded).remove(0)
+        };
+        let released = [("record", -36_783_600), ("keeper", 36_778_600)];
+        // Nor is it a sale if that goes to the one who gives the pig away.
+        let staked = [("record", -36_783_600), ("holder", 36_778_600)];
+        for out in [
+            read(("vault", "holder"), "keeper", &released),
+            read(("holder", "vault"), "holder", &staked),
+        ] {
+            assert_eq!(out.kind, EventKind::Transfer, "{out:?}");
+            assert!(out.details.get("price_candidate").is_none(), "{out:?}");
+        }
+
+        let bought = [
+            ("buyer", -770_005_000),
+            ("record", -1_447_680),
+            ("seller", 717_547_680),
+            ("house", 53_900_000),
+        ];
+        let sold = read(("vault", "buyer"), "buyer", &bought);
+        assert_eq!(sold.price_lamports, Some(770_000_000));
+        assert_eq!(sold.details["price_candidate"]["source"], "buyer");
     }
 
     /// A bot takes a pig back out of its own pool and sells it, all in one

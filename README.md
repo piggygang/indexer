@@ -1586,6 +1586,11 @@ price was read from: `buyer`, `escrow` (`credited` in rows from before), or
 - Whoever gives an NFT away is not the one who pays for it, and whoever gets it
   is not the one who is paid. Without that rule 451 DigitalEyes listings of 2021
   were served as sales at 0.0116 SOL, which is what it cost to list.
+- A pig whose token account is signed over is paid for by whoever gets the
+  account, or by nobody. Of the 757 this was checked against five were sales, and
+  each buyer paid out of their own wallet. Four others were let out of staking,
+  and the wallet that signed for it kept the rent of the stake's record, up to
+  0.037 SOL. Read as an accepted bid, that was a price.
 - An NFT that is paid for with another NFT has no price. The money beside it is
   the marketplace's fee. The other one can come out of an escrow, which nothing
   ties to the buyer, so a present to the seller in the same transaction hides the

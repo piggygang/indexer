@@ -108,6 +108,14 @@ pub struct TokenEvent {
     pub instruction: String,
 }
 
+impl TokenEvent {
+    /// Whether the token stayed in its account, and the account got another
+    /// owner.
+    pub fn is_hand_over(&self) -> bool {
+        self.instruction == SET_AUTHORITY
+    }
+}
+
 /// A Metaplex Core asset instruction naming one of our collections.
 ///
 /// Every touched asset is reported, whether or not the instruction could also

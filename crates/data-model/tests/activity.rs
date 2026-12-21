@@ -80,10 +80,12 @@ async fn write(
     applied
 }
 
+/// In the order the owners feed has them, backwards. Several can start in one
+/// slot, and then it is the writer's order that says who came first.
 async fn intervals(pool: &PgPool, asset_id: i64) -> Vec<(String, i64, Option<i64>)> {
     sqlx::query_as(
         "SELECT owner, from_slot, to_slot FROM ownership_history \
-          WHERE asset_id = $1 ORDER BY from_slot",
+          WHERE asset_id = $1 ORDER BY from_slot, id",
     )
     .bind(asset_id)
     .fetch_all(pool)
@@ -797,10 +799,15 @@ async fn rebuild_tells_a_slots_transactions_apart_by_who_held_the_asset(pool: Pg
     activity::rebuild_ownership(&mut tx, a).await.unwrap();
     tx.commit().await.unwrap();
 
-    // Two intervals start in that slot; the one still open says who holds it.
-    let mut open = intervals(&pool, a).await;
-    open.retain(|(_, _, until)| until.is_none());
-    assert_eq!(open, vec![(buyer.clone(), 300, None)]);
+    assert_eq!(
+        intervals(&pool, a).await,
+        [
+            (seller, 100, Some(200)),
+            (escrow, 200, Some(300)),
+            (bot, 300, Some(300)),
+            (buyer.clone(), 300, None),
+        ]
+    );
     assert_eq!(owner_of(&pool, a).await.0, Some(buyer));
     let gaps: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM ownership_history h JOIN activity x ON x.id = h.closed_by \
