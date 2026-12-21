@@ -212,7 +212,12 @@ impl Consumer {
                         IngestEvent::Transaction(update) => {
                             stats.events += 1;
                             match pipeline.handle(&update).await {
-                                Ok(outcome) => stats.outcome.add(outcome),
+                                Ok(outcome) => {
+                                    stats.outcome.add(outcome);
+                                    if let Some(reason) = outcome.raffles.unfinished() {
+                                        self.hand_back(&update.signature, reason);
+                                    }
+                                }
                                 Err(error) => {
                                     log::error!("{}: {error:#}", update.signature);
                                     return Err(error);
@@ -267,6 +272,19 @@ impl Consumer {
         Ok(stats)
     }
 
+    /// Asks the transport for a transaction again whose raffles events are not
+    /// written yet. Never a reason to end the run: the NFT half is done, and a
+    /// restart would hold up every transaction behind this one.
+    fn hand_back(&self, signature: &str, reason: &str) {
+        if !self.source.redeliver(signature, reason) {
+            log::error!(
+                "{signature}: {reason}, and {} has no copy to deliver again: unless the other \
+                 lane brings it, the signature sweep (PIG-120) has to",
+                self.source.name()
+            );
+        }
+    }
+
     async fn checkpoint(&self, pending: &mut Option<u64>) -> anyhow::Result<()> {
         if let Some(slot) = pending.take() {
             ingest_state::checkpoint(&self.pool, self.lane.stream, slot).await?;
@@ -296,7 +314,7 @@ pub async fn supervise(consumer: Consumer, mut shutdown: watch::Receiver<bool>) 
                 log::info!(
                     "{} stopped: events={} recorded={} redelivered={} dirty={} \
                      parked={} reconnects={} nudges={} raffle_events={} \
-                     raffle_redelivered={} raffle_deferred={}",
+                     raffle_redelivered={} raffle_deferred={} raffle_unfinished={}",
                     lane.stream,
                     stats.events,
                     stats.outcome.recorded,
@@ -308,6 +326,7 @@ pub async fn supervise(consumer: Consumer, mut shutdown: watch::Receiver<bool>) 
                     stats.outcome.raffles.recorded,
                     stats.outcome.raffles.redelivered,
                     stats.outcome.raffles.deferred,
+                    stats.outcome.raffles.failed + stats.outcome.raffles.untimed,
                 );
             }
             Err(error) => log::error!("{} failed: {error:#}", lane.stream),

@@ -138,6 +138,10 @@ contracts:
   adding a collection to the registry updates subscriptions without restart.
 - **Errors are terminal.** `Ok` = data, `Status` = telemetry, `Err` = dead
   stream; restart policy belongs to the service, not the adapter.
+- **Unfinished work is handed back.** A consumer that could not finish with a
+  transaction, for a reason that is no reason to end the stream, calls
+  `redeliver` before it polls again. A transport that keeps a copy (the webhook
+  inbox) delivers it again later; one that keeps none (the WebSocket) says so.
 
 `crates/ingest/tests/consumer_loop.rs` proves the crash/resume/redelivery
 semantics against the mock through the public trait.
@@ -631,9 +635,11 @@ addresses. `data-model::raffles_program` parses and validates it, and
 refused on every other.
 
 Turning the program on for a cluster is this file alone: fill it in, merge —
-the ingester watches it and redeploys — and run `indexer-admin webhook` in that
-environment ([Registering it](#registering-it)) so the webhook lane delivers the
-program too.
+the ingester watches it and redeploys — and, once the new ingester is the only
+one running, run `indexer-admin webhook` in that environment
+([Registering it](#registering-it)) so the webhook lane delivers the program
+too. In that order: an ingester that does not follow the program retires its
+deliveries unread ([why, and how to reopen them](#the-raffles-program-followed-live-pig-149)).
 
 ## Data model
 
@@ -738,7 +744,10 @@ unfiltered counts and a materialized `facet_counts`.
 Railway, project config in `.railway/railway.ts` (Infrastructure-as-Code).
 Flow: push to `main` → GitHub Actions CI → Railway (**Wait for CI** enabled)
 builds the Dockerfile → `/health` must return 200 → traffic cutover. Rollback:
-`git revert` + push, or dashboard → previous deployment → Redeploy.
+`git revert` + push, or dashboard → previous deployment → Redeploy. One that
+takes the ingester back to a version that does not follow the raffles program
+leaves webhook deliveries to reopen once it is forward again:
+[the statement](#the-raffles-program-followed-live-pig-149).
 
 ### Environments (PIG-116)
 
@@ -1606,26 +1615,61 @@ runs: no filter, no decoder, no task, and the spec is the one it was.
   The webhook lane's `getTransaction` answer carries one; the WebSocket's
   notification does not, so the cache and `getBlockTime`, with the retries
   above, date it. A transaction that still has none is logged and counted
-  `untimed`, and nothing of it is written. It is not parked as an NFT's event
-  is: closing the lanes' gaps for the program is the signature sweep's job
-  (PIG-120).
+  `untimed`, nothing of it is written, and it is handed back like a write that
+  failed.
+- **Neither half of a transaction takes the other down.** The raffles path runs
+  even when the ownership path failed, which still ends the lane's run as it
+  always has. A raffles write that fails never does: it is tried three times
+  within a second and a half, and then the consumer hands the transaction back
+  to its transport (`IngestSource::redeliver`) and goes on to the next. The
+  inbox keeps the row, with the reason in `last_error`, delivers it again when
+  its lease runs out, and gives up on it at the attempt cap like on any other:
+  after four minutes of failures, at the defaults. The WebSocket has no copy to
+  deliver again, says so in the log, and leaves what only it delivered to the
+  signature sweep (PIG-120).
 - **What arrives out of order is folded again, off the consumer's path.** An
   event the writer cannot apply as it arrives is stored and flags its address,
   and `raffles::rebuild_dirty` refolds the address in a task of its own, woken
   by the write that flagged it and on a 10 s tick besides (which also picks up
   what a stopped process left). A rebuild refolds the address's whole log, and
-  the WebSocket drops what a stalled consumer cannot take.
+  the WebSocket drops what a stalled consumer cannot take. Each look tries every
+  flagged address once: one that fails stays flagged for the next look and
+  holds up none behind it.
+- **An ingester that does not follow the program retires its deliveries
+  unread.** It finds nothing in them, as in any transaction that is not its own,
+  and a retired row is not read again. So register the program only once the
+  ingester that follows it is the only one running. After a rollback past that
+  version, reopen the deliveries once it is again:
+
+  ```sql
+  UPDATE webhook_inbox w
+     SET processed_at = NULL, claimed_at = NULL, attempts = 0
+   WHERE processed_at IS NOT NULL AND NOT failed
+     AND body::text LIKE '%<program id>%'
+     AND NOT EXISTS (SELECT 1 FROM raffle_events e WHERE e.signature = w.signature);
+  ```
+
+  `body` is what Helius sent, every account the transaction names included, so
+  this picks the program's transactions that left nothing in its log, the ones
+  given up on among them. Each costs one `getTransaction`, and the ownership
+  path makes a no-op of what it had recorded. The inbox keeps retired rows for
+  `WEBHOOK_RETAIN_DAYS` (30); past that it is the signature sweep's.
 - **What it does not do.** The reconcile's pipelines do not follow the program:
   an NFT's recovery walk passes only the raffles transactions that touched
-  that NFT, and the program's own gaps are PIG-120's. The config and the two
-  registries are only flagged (`raffle_mirror`); the chain read that fills them
-  is still to come. The counters are in the lane's stop line (`raffle_events`,
-  `raffle_redelivered`, `raffle_deferred`) and kept out of the NFT drift metric.
+  that NFT. Closing the program's own gaps is the signature sweep's job
+  (PIG-120), which is still to come. So is the chain read that fills the config
+  and the two registries, which are only flagged (`raffle_mirror`). The counters
+  are in the lane's stop line (`raffle_events`, `raffle_redelivered`,
+  `raffle_deferred`, `raffle_unfinished`) and kept out of the NFT drift metric.
 
 `services/ingester/tests/raffles.rs` drives a create, a claim and a draw
 through each lane's payload shape against Postgres, with the program's bytes
 written from the pinned IDL under synthetic keys, and a redelivery from the
-other lane, an out-of-order pair and the rebuild task's wake-up besides.
+other lane, an out-of-order pair and the rebuild task's wake-up besides. Its
+failures are injected in Postgres: a raffles write that mends between two tries
+and one that never does, an NFT write failing beside a raffle's, the webhook
+lane whole (inbox and consumer) delivering one again while the transfer behind
+it goes through, and more stuck addresses than one listing holds.
 
 ### First live run (2026-09-03/04, mainnet)
 
@@ -2164,6 +2208,9 @@ future index-form decoder would read instead of re-fetching.
 - **Claiming is `FOR UPDATE SKIP LOCKED` + a lease + an attempt cap** — for the
   rolling-deploy overlap, for crash recovery, and for the poison row that would
   otherwise be re-claimed forever *and* pin the watermark.
+- **A row is retired when the consumer is done with it**, not when it was handed
+  over. One it hands back keeps its claim, so the next try waits out the lease
+  instead of spending the attempts in seconds on a database that needs a minute.
 
 ### Standing it up
 
@@ -2249,23 +2296,37 @@ subcommand after a backfill is the whole remedy.
 **Coverage, not wins.** The WebSocket wins nearly every race — it is sub-second,
 while the webhook path is a poll plus a re-fetch — so `source = 'webhook'` counts
 stay small even if webhooks are perfect. The number that must reach zero is the
-other one:
+other one, `missed`, for the NFTs and for the raffles program apart, whose
+events are in a log of their own:
 
 ```sql
--- Events the WebSocket recorded that the webhook never even delivered.
-SELECT count(*) FROM activity a
+-- Events the WebSocket recorded, and those of them the webhook never even
+-- delivered.
+SELECT 'nft' AS events, count(*) AS recorded,
+       count(*) FILTER (WHERE NOT EXISTS (
+         SELECT 1 FROM webhook_inbox w WHERE w.signature = a.signature)) AS missed
+  FROM activity a
  WHERE a.source = 'live' AND a.block_time > now() - interval '7 days'
-   AND NOT EXISTS (SELECT 1 FROM webhook_inbox w WHERE w.signature = a.signature);
+UNION ALL
+SELECT 'raffles', count(*),
+       count(*) FILTER (WHERE NOT EXISTS (
+         SELECT 1 FROM webhook_inbox w WHERE w.signature = e.signature))
+  FROM raffle_events e
+ WHERE e.source = 'live' AND e.block_time > now() - interval '7 days';
 
 -- And the queue's own health: a pending count that only grows means the drain
--- is behind, or stuck behind a poison row.
+-- is behind, or stuck behind a poison row, and `gave_up` is what was delivered
+-- and never processed, so it has to be zero too, or each row accounted for.
 SELECT count(*) FILTER (WHERE processed_at IS NULL) AS pending,
-       count(*) FILTER (WHERE last_error IS NOT NULL) AS gave_up
+       count(*) FILTER (WHERE processed_at IS NOT NULL AND last_error IS NOT NULL) AS gave_up
   FROM webhook_inbox;
 ```
 
-`webhook_inbox::coverage()` is the same thing in Rust. Retention must outlast the
-evaluation window — pruning processed rows early deletes the evidence.
+A `missed` of zero is evidence only beside a `recorded` that is not: where the
+raffles program is deployed, a week without a raffle event proves nothing about
+its deliveries, and the socket stays until there was one. `webhook_inbox::coverage()`
+counts the misses and the queue in Rust. Retention must outlast the evaluation
+window — pruning processed rows early deletes the evidence.
 
 Cutover is then `INGEST_TRANSPORTS=webhook`, with no code change. Expect
 `ownership_dirty` to rise *after* the cutover rather than during the dual run

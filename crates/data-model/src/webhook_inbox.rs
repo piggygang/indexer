@@ -142,6 +142,22 @@ pub async fn release<'e>(exec: impl PgExecutor<'e>, id: i64, error: &str) -> sql
     Ok(())
 }
 
+/// Notes why a claimed row is not done yet and leaves its claim standing, so
+/// the next try waits out the lease.
+///
+/// For a delivery that was fetched and could not be written. [`release`] hands
+/// a row to the very next poll, and a database that needs a minute would then
+/// use up the attempt cap in seconds. The attempt stands here too, so a row
+/// that only ever fails still reaches the cap and retires.
+pub async fn hold<'e>(exec: impl PgExecutor<'e>, id: i64, error: &str) -> sqlx::Result<()> {
+    sqlx::query("UPDATE webhook_inbox SET last_error = $2 WHERE id = $1")
+        .bind(id)
+        .bind(error)
+        .execute(exec)
+        .await?;
+    Ok(())
+}
+
 /// Releases a claim *and refunds the attempt*, for a failure that says nothing
 /// about the row.
 ///
@@ -223,10 +239,13 @@ pub async fn prune<'e>(
 /// What the dual run is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Coverage {
-    /// Events the WebSocket recorded that the webhook never even delivered.
-    /// **This is the number that must reach zero before the WebSocket is
-    /// retired.**
+    /// NFT events the WebSocket recorded that the webhook never even
+    /// delivered. **This and [`Coverage::raffles_missed_by_webhook`] are the
+    /// numbers that must reach zero before the WebSocket is retired.**
     pub missed_by_webhook: i64,
+    /// The same for the raffles program's events (PIG-149), which `activity`
+    /// does not hold. Always zero on a cluster without the program.
+    pub raffles_missed_by_webhook: i64,
     /// Events the webhook lane wrote first.
     ///
     /// Deliberately *not* the criterion. The WebSocket wins nearly every race
@@ -237,6 +256,9 @@ pub struct Coverage {
     /// Deliveries still unprocessed. A number that only grows means the drain
     /// is not keeping up, or is stuck behind a poison row.
     pub pending: i64,
+    /// Deliveries retired unsuccessfully, over everything retained: delivered,
+    /// and still not processed. Must be zero too, or be accounted for.
+    pub gave_up: i64,
 }
 
 /// Compares the two transports over a window.
@@ -244,21 +266,28 @@ pub async fn coverage<'e>(
     exec: impl PgExecutor<'e>,
     window: std::time::Duration,
 ) -> sqlx::Result<Coverage> {
-    let row: (i64, i64, i64) = sqlx::query_as(
+    let row: (i64, i64, i64, i64, i64) = sqlx::query_as(
         "SELECT \
            (SELECT count(*) FROM activity a \
              WHERE a.source = 'live' AND a.block_time > now() - $1::interval \
                AND NOT EXISTS (SELECT 1 FROM webhook_inbox w WHERE w.signature = a.signature)), \
+           (SELECT count(*) FROM raffle_events e \
+             WHERE e.source = 'live' AND e.block_time > now() - $1::interval \
+               AND NOT EXISTS (SELECT 1 FROM webhook_inbox w WHERE w.signature = e.signature)), \
            (SELECT count(*) FROM activity \
              WHERE source = 'webhook' AND block_time > now() - $1::interval), \
-           (SELECT count(*) FROM webhook_inbox WHERE processed_at IS NULL)",
+           (SELECT count(*) FROM webhook_inbox WHERE processed_at IS NULL), \
+           (SELECT count(*) FROM webhook_inbox \
+             WHERE processed_at IS NOT NULL AND last_error IS NOT NULL)",
     )
     .bind(window)
     .fetch_one(exec)
     .await?;
     Ok(Coverage {
         missed_by_webhook: row.0,
-        written_by_webhook: row.1,
-        pending: row.2,
+        raffles_missed_by_webhook: row.1,
+        written_by_webhook: row.2,
+        pending: row.3,
+        gave_up: row.4,
     })
 }

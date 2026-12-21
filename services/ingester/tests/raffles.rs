@@ -8,20 +8,28 @@
 //! the pinned IDL here (CLAUDE.md: `crates/raffles/tests/fixtures/` are an
 //! input to that crate's tests alone).
 
+use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, TimeZone, Utc};
+use indexer_config::{Cluster, IngestConfig, Transport};
 use indexer_das::DasClient;
 use indexer_data_model::raffles_program::RafflesProgram;
+use indexer_data_model::webhook_inbox::{self, Delivery};
 use indexer_data_model::PgPool;
 use indexer_ingest::decode::DecodeContext;
-use indexer_ingest::{RawPayload, TransactionUpdate};
+use indexer_ingest::{IngestEvent, IngestSource, MockSource, RawPayload, TransactionUpdate};
+use indexer_ingester::consumer::{Consumer, Lane};
+use indexer_ingester::inbox::WebhookInbox;
 use indexer_ingester::pipeline::{Pipeline, RafflesOutcome};
 use indexer_ingester::raffles::{self, Drained, Raffles};
 use indexer_ingester::spec;
 use indexer_raffles::idl::{Idl, IdlField, IdlFields, IdlType, IdlTypeDef, EVENT_TAG};
 use indexer_raffles::{pda, Pubkey};
 use serde_json::{json, Value};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
 use tokio::sync::watch;
 
 fn pk(seed: u8) -> String {
@@ -312,22 +320,26 @@ impl Tx {
         }
     }
 
-    /// As the webhook lane hands it over: `getTransaction`'s answer, with its
-    /// block time, and no filter.
-    fn fetched(&self) -> TransactionUpdate {
+    /// `getTransaction`'s answer, which carries the block time.
+    fn answer(&self) -> Value {
         let (message, meta) = self.message_and_meta();
+        json!({
+            "slot": self.slot,
+            "blockTime": at(self.slot).timestamp(),
+            "transaction": {"signatures": [self.signature], "message": message},
+            "meta": meta,
+        })
+    }
+
+    /// As the webhook lane hands it over: that answer, and no filter.
+    fn fetched(&self) -> TransactionUpdate {
         TransactionUpdate {
             filters: Vec::new(),
             slot: self.slot,
             signature: self.signature.clone(),
             failed: false,
             account_keys: Vec::new(),
-            raw: RawPayload::Json(json!({
-                "slot": self.slot,
-                "blockTime": at(self.slot).timestamp(),
-                "transaction": {"signatures": [self.signature], "message": message},
-                "meta": meta,
-            })),
+            raw: RawPayload::Json(self.answer()),
         }
     }
 }
@@ -410,6 +422,15 @@ fn fulfill_draw(slot: u64) -> Tx {
             }),
         ),
     )
+}
+
+/// Another program's transaction, which moves the prize as a create does: to
+/// the ingester an NFT transfer and nothing else.
+fn another_programs_transfer(slot: u64) -> Tx {
+    let mut tx = create(slot).escrowing_the_prize();
+    tx.signature = sig(9);
+    tx.program = pk(OTHER_PROGRAM);
+    tx
 }
 
 /// A raffle created, entered, and drawn: one transaction a slot.
@@ -495,6 +516,117 @@ async fn count(pool: &PgPool, table: &str) -> i64 {
         .fetch_one(pool)
         .await
         .unwrap()
+}
+
+/// The prize as an NFT of a tracked collection, held by the raffle's creator.
+async fn track_the_prize(pool: &PgPool) -> i64 {
+    let collection: i32 = sqlx::query_scalar(
+        "INSERT INTO collections (slug, name, standard, verified_creator, symbol, enabled) \
+         VALUES ('c', 'C', 'token_metadata', $1, 'SYN', true) RETURNING id",
+    )
+    .bind(pk(200))
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    sqlx::query_scalar(
+        "INSERT INTO assets (address, collection_id, name, owner, owner_slot) \
+         VALUES ($1, $2, '#1', $3, 1) RETURNING id",
+    )
+    .bind(pk(PRIZE))
+    .bind(collection)
+    .bind(pk(CREATOR))
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+async fn owner(pool: &PgPool, asset: i64) -> Option<String> {
+    sqlx::query_scalar("SELECT owner FROM assets WHERE id = $1")
+        .bind(asset)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// The tries of one raffles write: the first, and one after each wait.
+const TRIES: i64 = 3;
+
+/// Makes the first `times` inserts into `table` fail. They are counted by a
+/// sequence, which a rollback does not take back.
+async fn fail_inserts(pool: &PgPool, table: &str, times: i64) {
+    for statement in [
+        format!("CREATE SEQUENCE {table}_tries"),
+        format!(
+            "CREATE FUNCTION {table}_fail() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+               IF nextval('{table}_tries') <= {times} THEN \
+                 RAISE EXCEPTION 'synthetic failure'; \
+               END IF; \
+               RETURN NEW; \
+             END $$"
+        ),
+        format!(
+            "CREATE TRIGGER {table}_fail BEFORE INSERT ON {table} \
+               FOR EACH ROW EXECUTE FUNCTION {table}_fail()"
+        ),
+    ] {
+        sqlx::query(&statement).execute(pool).await.unwrap();
+    }
+}
+
+/// The inserts [`fail_inserts`] has seen into `table`.
+async fn tries(pool: &PgPool, table: &str) -> i64 {
+    sqlx::query_scalar(&format!(
+        "SELECT CASE WHEN is_called THEN last_value ELSE 0 END FROM {table}_tries"
+    ))
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+/// A loopback RPC that knows these transactions and nothing else.
+async fn rpc(transactions: &[&Tx]) -> DasClient {
+    let answers: BTreeMap<String, Value> = transactions
+        .iter()
+        .map(|tx| (tx.signature.clone(), tx.answer()))
+        .collect();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut request = [0_u8; 8_192];
+            let read = stream.read(&mut request).await.unwrap_or(0);
+            let request: Value = String::from_utf8_lossy(&request[..read])
+                .split_once("\r\n\r\n")
+                .and_then(|(_, body)| serde_json::from_str(body).ok())
+                .unwrap_or(Value::Null);
+            let result = request["params"][0]
+                .as_str()
+                .filter(|_| request["method"] == "getTransaction")
+                .and_then(|signature| answers.get(signature));
+            let body = json!({"jsonrpc": "2.0", "id": "indexer", "result": result}).to_string();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                 Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes()).await;
+        }
+    });
+    DasClient::with_endpoint(&endpoint, "").unwrap()
+}
+
+/// A lane as the ingester runs it, following the program.
+fn consumer(pool: &PgPool, lane: Lane, source: Arc<dyn IngestSource>) -> Consumer {
+    Consumer {
+        pool: pool.clone(),
+        das: DasClient::with_endpoint("http://127.0.0.1:1", "")
+            .unwrap()
+            .with_max_attempts(1),
+        nudge: Arc::default(),
+        source,
+        lane,
+        raffles: Some(follower(PROGRAM)),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -585,25 +717,7 @@ async fn a_second_delivery_from_the_other_lane_writes_nothing(pool: PgPool) {
 #[sqlx::test(migrations = "../../crates/data-model/migrations")]
 #[ignore = "needs DATABASE_URL"]
 async fn a_create_that_escrows_a_tracked_nft_is_read_both_ways(pool: PgPool) {
-    let collection: i32 = sqlx::query_scalar(
-        "INSERT INTO collections (slug, name, standard, verified_creator, symbol, enabled) \
-         VALUES ('c', 'C', 'token_metadata', $1, 'SYN', true) RETURNING id",
-    )
-    .bind(pk(200))
-    .fetch_one(&pool)
-    .await
-    .unwrap();
-    let asset: i64 = sqlx::query_scalar(
-        "INSERT INTO assets (address, collection_id, name, owner, owner_slot) \
-         VALUES ($1, $2, '#1', $3, 1) RETURNING id",
-    )
-    .bind(pk(PRIZE))
-    .bind(collection)
-    .bind(pk(CREATOR))
-    .fetch_one(&pool)
-    .await
-    .unwrap();
-
+    let asset = track_the_prize(&pool).await;
     let pipeline = pipeline(&pool, "webhook", Some(follower(PROGRAM)));
     let outcome = pipeline
         .handle(&create(SLOT).escrowing_the_prize().fetched())
@@ -623,12 +737,7 @@ async fn a_create_that_escrows_a_tracked_nft_is_read_both_ways(pool: PgPool) {
     assert_eq!(kind, "transfer");
     assert_eq!((from, to), (Some(pk(CREATOR)), Some(pk(VAULT))));
     assert_eq!(source, "webhook");
-    let owner: Option<String> = sqlx::query_scalar("SELECT owner FROM assets WHERE id = $1")
-        .bind(asset)
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-    assert_eq!(owner, Some(pk(VAULT)));
+    assert_eq!(owner(&pool, asset).await, Some(pk(VAULT)));
 
     let prize: String = sqlx::query_scalar("SELECT prize_mint FROM raffles WHERE address = $1")
         .bind(pk(RAFFLE))
@@ -675,8 +784,8 @@ async fn a_transaction_without_the_program_asks_for_no_block_time(pool: PgPool) 
 }
 
 /// `raffle_events.block_time` is NOT NULL and an invented one would stay in
-/// the log for good: a transaction no time can be found for is counted and
-/// not written (the signature sweep, PIG-120, is what brings it back).
+/// the log for good: a transaction no time can be found for is counted, not
+/// written, and handed back to the lane that delivered it.
 #[sqlx::test(migrations = "../../crates/data-model/migrations")]
 #[ignore = "needs DATABASE_URL"]
 async fn an_event_with_no_block_time_is_counted_and_not_written(pool: PgPool) {
@@ -689,7 +798,167 @@ async fn an_event_with_no_block_time_is_counted_and_not_written(pool: PgPool) {
             ..RafflesOutcome::default()
         }
     );
+    assert!(outcome.raffles.unfinished().is_some());
     assert_eq!(count(&pool, "raffle_events").await, 0);
+}
+
+/// A write that failed is tried again before anything else is asked to.
+#[sqlx::test(migrations = "../../crates/data-model/migrations")]
+#[ignore = "needs DATABASE_URL"]
+async fn a_raffles_write_that_fails_is_tried_again(pool: PgPool) {
+    fail_inserts(&pool, "raffle_events", TRIES - 1).await;
+    let pipeline = pipeline(&pool, "webhook", Some(follower(PROGRAM)));
+    let outcome = pipeline.handle(&create(SLOT).fetched()).await.unwrap();
+    assert_eq!(outcome.raffles, one_recorded());
+    assert_eq!(tries(&pool, "raffle_events").await, TRIES);
+    assert_eq!(total_entries(&pool).await, Some(0));
+}
+
+/// One transaction, both halves. The raffles write failing for good is a
+/// count: the NFT half is written, and `handle` reports no error, which is
+/// what would end the lane's run.
+#[sqlx::test(migrations = "../../crates/data-model/migrations")]
+#[ignore = "needs DATABASE_URL"]
+async fn a_failed_raffles_write_leaves_the_nft_half_written(pool: PgPool) {
+    let asset = track_the_prize(&pool).await;
+    fail_inserts(&pool, "raffle_events", i64::MAX).await;
+    let pipeline = pipeline(&pool, "webhook", Some(follower(PROGRAM)));
+    let outcome = pipeline
+        .handle(&create(SLOT).escrowing_the_prize().fetched())
+        .await
+        .unwrap();
+    assert_eq!(outcome.recorded, 1);
+    assert_eq!(owner(&pool, asset).await, Some(pk(VAULT)));
+    assert_eq!(
+        outcome.raffles,
+        RafflesOutcome {
+            failed: 1,
+            ..RafflesOutcome::default()
+        }
+    );
+    assert!(outcome.raffles.unfinished().is_some());
+    assert_eq!(tries(&pool, "raffle_events").await, TRIES);
+    assert_eq!(count(&pool, "raffle_events").await, 0);
+}
+
+/// And the other way round: an NFT write that fails ends the lane's run, as it
+/// always has, but the raffle in the same transaction is written first.
+#[sqlx::test(migrations = "../../crates/data-model/migrations")]
+#[ignore = "needs DATABASE_URL"]
+async fn a_failed_nft_write_leaves_the_raffles_half_written(pool: PgPool) {
+    let asset = track_the_prize(&pool).await;
+    fail_inserts(&pool, "activity", i64::MAX).await;
+    let pipeline = pipeline(&pool, "webhook", Some(follower(PROGRAM)));
+    let handled = pipeline
+        .handle(&create(SLOT).escrowing_the_prize().fetched())
+        .await;
+    assert!(handled.is_err());
+    assert_eq!(owner(&pool, asset).await, Some(pk(CREATOR)));
+    assert_eq!(count(&pool, "raffle_events").await, 1);
+    assert_eq!(total_entries(&pool).await, Some(0));
+}
+
+/// The webhook lane whole, inbox and consumer: a raffle that could not be
+/// written holds up neither the NFT transfer behind it nor the lane, and its
+/// delivery is kept and delivered again until it is written.
+#[sqlx::test(migrations = "../../crates/data-model/migrations")]
+#[ignore = "needs DATABASE_URL"]
+async fn the_webhook_lane_delivers_again_what_was_not_written(pool: PgPool) {
+    let asset = track_the_prize(&pool).await;
+    // Every try of the first delivery, and none of the second.
+    fail_inserts(&pool, "raffle_events", TRIES).await;
+    let (raffle, transfer) = (create(SLOT), another_programs_transfer(SLOT + 1));
+    let deliveries: Vec<Delivery> = [&raffle, &transfer]
+        .iter()
+        .map(|tx| Delivery {
+            signature: tx.signature.clone(),
+            slot: tx.slot as i64,
+            block_time: None,
+            failed: false,
+            body: json!({}),
+        })
+        .collect();
+    webhook_inbox::enqueue(&pool, &deliveries).await.unwrap();
+
+    let config = IngestConfig {
+        transports: vec![Transport::Webhook],
+        webhook_poll_ms: 20,
+        webhook_batch: 10,
+        webhook_lease_secs: 1,
+        webhook_max_attempts: 5,
+        webhook_grace_secs: 0,
+        webhook_retain_days: 30,
+    };
+    let das = rpc(&[&raffle, &transfer]).await;
+    let lane = consumer(
+        &pool,
+        Lane::webhook(Cluster::Devnet),
+        Arc::new(WebhookInbox::new(pool.clone(), das, config)),
+    );
+    let (stop, shutdown) = watch::channel(false);
+    let run = tokio::spawn(async move { lane.run(shutdown).await });
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let pending: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM webhook_inbox WHERE processed_at IS NULL")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        if pending == 0 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{pending} still pending");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    stop.send(true).unwrap();
+    // One run took all of it: nothing here restarts a consumer that ended.
+    let stats = run.await.unwrap().unwrap();
+    assert_eq!(stats.events, 3, "the raffle twice and the transfer once");
+    assert_eq!(stats.outcome.recorded, 1);
+    assert_eq!(
+        stats.outcome.raffles,
+        RafflesOutcome {
+            recorded: 1,
+            failed: 1,
+            ..RafflesOutcome::default()
+        }
+    );
+
+    assert_eq!(owner(&pool, asset).await, Some(pk(VAULT)));
+    assert_eq!(total_entries(&pool).await, Some(0));
+    let rows: Vec<(String, i16, Option<String>)> =
+        sqlx::query_as("SELECT signature, attempts, last_error FROM webhook_inbox ORDER BY slot")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        rows,
+        [(raffle.signature, 2, None), (transfer.signature, 1, None)]
+    );
+}
+
+/// A lane whose transport keeps no copy, as the WebSocket keeps none, goes on
+/// past a raffle it could not write.
+#[sqlx::test(migrations = "../../crates/data-model/migrations")]
+#[ignore = "needs DATABASE_URL"]
+async fn a_lane_with_no_copy_goes_on_past_a_failed_raffles_write(pool: PgPool) {
+    let asset = track_the_prize(&pool).await;
+    fail_inserts(&pool, "raffle_events", i64::MAX).await;
+    let source = MockSource::new(vec![
+        IngestEvent::Transaction(create(SLOT).fetched()),
+        IngestEvent::Transaction(another_programs_transfer(SLOT + 1).fetched()),
+    ]);
+    // `run` returns when the script ends, and with an error if a transaction
+    // ended it before that.
+    let (_stop, shutdown) = watch::channel(false);
+    let stats = consumer(&pool, Lane::ws(Cluster::Devnet), Arc::new(source))
+        .run(shutdown)
+        .await
+        .unwrap();
+    assert_eq!((stats.events, stats.outcome.recorded), (2, 1));
+    assert_eq!(stats.outcome.raffles.failed, 1);
+    assert_eq!(owner(&pool, asset).await, Some(pk(VAULT)));
 }
 
 /// Out of order — the claim before its raffle's create — the events are
@@ -717,7 +986,6 @@ async fn events_out_of_order_are_folded_by_a_rebuild(pool: PgPool) {
     assert_eq!(
         raffles::drain(&pool).await,
         Drained {
-            listed: 1,
             rebuilt: 1,
             failed: 0
         }
@@ -726,6 +994,65 @@ async fn events_out_of_order_are_folded_by_a_rebuild(pool: PgPool) {
     assert_eq!(total_entries(&pool).await, Some(1));
     // Nothing is left for the next look.
     assert_eq!(raffles::drain(&pool).await, Drained::default());
+}
+
+/// Addresses whose rebuild fails every time keep their place at the head of
+/// the queue, more of them here than one listing holds: the address behind
+/// them is rebuilt in the same look.
+#[sqlx::test(migrations = "../../crates/data-model/migrations")]
+#[ignore = "needs DATABASE_URL"]
+async fn addresses_that_keep_failing_hold_up_no_other(pool: PgPool) {
+    let stuck = raffles::REBUILD_BATCH as usize + 1;
+    let synthetic = |i: usize, len: usize| {
+        let mut key = vec![0xee_u8; len];
+        key[..2].copy_from_slice(&(i as u16).to_be_bytes());
+        bs58::encode(key).into_string()
+    };
+    let addresses: Vec<String> = (0..stuck).map(|i| synthetic(i, 32)).collect();
+    let signatures: Vec<String> = (0..stuck).map(|i| synthetic(i, 64)).collect();
+    sqlx::query(
+        "INSERT INTO raffle_addresses (address, dirty, flagged_at) \
+         SELECT a, true, now() - interval '1 hour' FROM unnest($1::text[]) AS a",
+    )
+    .bind(&addresses)
+    .execute(&pool)
+    .await
+    .unwrap();
+    // An event no release can read back: it has none of its fields.
+    sqlx::query(
+        "INSERT INTO raffle_events \
+            (signature, event_index, slot, block_time, name, raffle, data, source) \
+         SELECT s, 0, 1, now(), 'RaffleClosed', a, '{}', 'live' \
+           FROM unnest($1::text[], $2::text[]) AS t (s, a)",
+    )
+    .bind(&signatures)
+    .bind(&addresses)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let pipeline = pipeline(&pool, "webhook", Some(follower(PROGRAM)));
+    pipeline.handle(&claim(SLOT + 1).fetched()).await.unwrap();
+    pipeline.handle(&create(SLOT).fetched()).await.unwrap();
+    assert_eq!(dirty(&pool).await, Some(true));
+
+    assert_eq!(
+        raffles::drain(&pool).await,
+        Drained {
+            rebuilt: 1,
+            failed: stuck
+        }
+    );
+    assert_eq!(dirty(&pool).await, Some(false));
+    assert_eq!(total_entries(&pool).await, Some(1));
+    // Still flagged, so the next look tries them again.
+    assert_eq!(
+        raffles::drain(&pool).await,
+        Drained {
+            rebuilt: 0,
+            failed: stuck
+        }
+    );
 }
 
 /// The same through the task the ingester runs: the write that flags the

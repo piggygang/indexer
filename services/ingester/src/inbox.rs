@@ -19,6 +19,8 @@
 //! already runs in production, and leaves the decoder — the component that must
 //! not be destabilised — untouched.
 
+use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use indexer_config::IngestConfig;
@@ -58,12 +60,32 @@ pub struct WebhookInbox {
     /// of deliveries would otherwise consume the reconcile's whole budget.
     das: DasClient,
     config: IngestConfig,
+    /// The delivery the consumer is working on. One at a time: the stream is
+    /// not polled for the next until it is done with this one.
+    in_hand: Arc<Mutex<Option<InHand>>>,
+}
+
+struct InHand {
+    signature: String,
+    /// Why the consumer handed it back, if it did ([`IngestSource::redeliver`]).
+    handed_back: Option<String>,
 }
 
 impl WebhookInbox {
     pub fn new(pool: PgPool, das: DasClient, config: IngestConfig) -> Self {
-        Self { pool, das, config }
+        Self {
+            pool,
+            das,
+            config,
+            in_hand: Arc::default(),
+        }
     }
+}
+
+/// Nothing panics while holding it, and a value that is only ever replaced
+/// whole has no broken state to inherit.
+fn lock(in_hand: &Mutex<Option<InHand>>) -> MutexGuard<'_, Option<InHand>> {
+    in_hand.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Why this spec cannot be served by a Helius webhook, if it cannot.
@@ -75,14 +97,18 @@ pub fn unsupported(spec: &SubscriptionSpec) -> Option<String> {
     if !spec.accounts.is_empty() {
         return Some("webhooks have no accountSubscribe equivalent".into());
     }
-    let addresses: usize = spec
+    // Each address once, as `indexer-admin webhook` registers them: a webhook
+    // has one list, so an address two filters name — the raffles program, were
+    // it tracked as well — takes one place in it.
+    let addresses: BTreeSet<&str> = spec
         .transactions
         .values()
-        .map(|f| f.account_include.len())
-        .sum();
-    if addresses > MAX_ADDRESSES {
+        .flat_map(|f| f.account_include.iter().map(String::as_str))
+        .collect();
+    if addresses.len() > MAX_ADDRESSES {
         return Some(format!(
-            "{addresses} addresses exceeds the webhook limit of {MAX_ADDRESSES}"
+            "{} addresses exceeds the webhook limit of {MAX_ADDRESSES}",
+            addresses.len()
         ));
     }
     None
@@ -93,6 +119,18 @@ impl IngestSource for WebhookInbox {
         NAME
     }
 
+    /// The row is the copy: it stays in the table and is delivered again once
+    /// its lease runs out, up to the attempt cap.
+    fn redeliver(&self, signature: &str, reason: &str) -> bool {
+        match lock(&self.in_hand).as_mut() {
+            Some(delivery) if delivery.signature == signature => {
+                delivery.handed_back = Some(reason.to_owned());
+                true
+            }
+            _ => false,
+        }
+    }
+
     fn subscribe(
         &self,
         mut spec: watch::Receiver<SubscriptionSpec>,
@@ -101,6 +139,7 @@ impl IngestSource for WebhookInbox {
         let pool = self.pool.clone();
         let das = self.das.clone();
         let config = self.config.clone();
+        let in_hand = Arc::clone(&self.in_hand);
 
         Box::pin(async_stream::stream! {
             let grace = Duration::from_secs(config.webhook_grace_secs);
@@ -227,6 +266,10 @@ impl IngestSource for WebhookInbox {
                                 .get("slot")
                                 .and_then(Value::as_i64)
                                 .unwrap_or(row.slot);
+                            *lock(&in_hand) = Some(InHand {
+                                signature: row.signature.clone(),
+                                handed_back: None,
+                            });
                             yield Ok(IngestEvent::Transaction(TransactionUpdate {
                                 // A webhook names a webhook, not a spec entry.
                                 filters: Vec::new(),
@@ -238,7 +281,19 @@ impl IngestSource for WebhookInbox {
                                 account_keys: Vec::new(),
                                 raw: RawPayload::Json(transaction),
                             }));
-                            if let Err(error) =
+                            // Polled again, so the consumer is done with it:
+                            // whatever it had to say of it has been said.
+                            let handed_back =
+                                lock(&in_hand).take().and_then(|delivery| delivery.handed_back);
+                            if let Some(reason) = handed_back {
+                                retire_or_hold(
+                                    &pool,
+                                    &row,
+                                    config.webhook_max_attempts,
+                                    &reason,
+                                )
+                                .await;
+                            } else if let Err(error) =
                                 webhook_inbox::mark_processed(&pool, row.id, None).await
                             {
                                 log::warn!("retiring {}: {error}", row.signature);
@@ -340,14 +395,7 @@ async fn retire_or_retry(
     error: &str,
 ) {
     if row.attempts >= max_attempts {
-        log::error!(
-            "giving up on {} after {} attempt(s): {error}",
-            row.signature,
-            row.attempts
-        );
-        if let Err(e) = webhook_inbox::mark_processed(pool, row.id, Some(error)).await {
-            log::warn!("retiring {}: {e}", row.signature);
-        }
+        give_up(pool, row, error).await;
     } else {
         log::warn!(
             "fetching {} (attempt {}): {error}",
@@ -357,6 +405,43 @@ async fn retire_or_retry(
         if let Err(e) = webhook_inbox::release(pool, row.id, error).await {
             log::warn!("releasing {}: {e}", row.signature);
         }
+    }
+}
+
+/// The same for a delivery the consumer handed back: retired at the attempt
+/// cap, and until then held for its lease rather than released for the next
+/// poll. It was fetched, and what failed is a write on this side, which a
+/// second is little time to mend.
+async fn retire_or_hold(
+    pool: &PgPool,
+    row: &webhook_inbox::Claimed,
+    max_attempts: i16,
+    reason: &str,
+) {
+    if row.attempts >= max_attempts {
+        give_up(pool, row, reason).await;
+    } else {
+        log::warn!(
+            "{} was handed back (attempt {}): {reason}; it is delivered again when its lease \
+             runs out",
+            row.signature,
+            row.attempts
+        );
+        if let Err(e) = webhook_inbox::hold(pool, row.id, reason).await {
+            log::warn!("holding {}: {e}", row.signature);
+        }
+    }
+}
+
+/// Retires a row unsuccessfully, with why.
+async fn give_up(pool: &PgPool, row: &webhook_inbox::Claimed, error: &str) {
+    log::error!(
+        "giving up on {} after {} attempt(s): {error}",
+        row.signature,
+        row.attempts
+    );
+    if let Err(e) = webhook_inbox::mark_processed(pool, row.id, Some(error)).await {
+        log::warn!("retiring {}: {e}", row.signature);
     }
 }
 
@@ -398,6 +483,7 @@ async fn checkpoint(pool: &PgPool, grace: Duration, last: Option<i64>, floor: i6
 mod tests {
     use super::*;
     use indexer_data_model::webhook_inbox::Delivery;
+    use indexer_ingest::TransactionFilter;
 
     /// In-module rather than in `tests/`, because the property worth pinning
     /// is `checkpoint`'s own filter and that is private. Driving it through
@@ -408,6 +494,34 @@ mod tests {
 
     fn sig(seed: u8) -> String {
         bs58::encode([seed; 64]).into_string()
+    }
+
+    /// The limit is on the one list a webhook has, so an address that two
+    /// filters name counts once, as `indexer-admin webhook` counts it. Summed
+    /// per filter, a list that registers would be one this lane refuses.
+    #[test]
+    fn an_address_in_two_filters_counts_once_towards_the_limit() {
+        let spec = |tracked: usize, raffles: &str| {
+            let filter = |account_include| TransactionFilter {
+                account_include,
+                ..TransactionFilter::default()
+            };
+            let mut spec = SubscriptionSpec::default();
+            spec.transactions.insert(
+                "tracked".into(),
+                filter((0..tracked).map(|i| i.to_string()).collect()),
+            );
+            spec.transactions
+                .insert("raffles".into(), filter(vec![raffles.into()]));
+            spec
+        };
+        assert_eq!(unsupported(&spec(MAX_ADDRESSES, "0")), None);
+        assert_eq!(unsupported(&spec(MAX_ADDRESSES - 1, "another")), None);
+        let reason = unsupported(&spec(MAX_ADDRESSES, "another")).unwrap();
+        assert!(
+            reason.contains(&(MAX_ADDRESSES + 1).to_string()),
+            "{reason}"
+        );
     }
 
     /// The regression, stated as a table.

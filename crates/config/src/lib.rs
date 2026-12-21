@@ -220,7 +220,8 @@ pub struct IngestConfig {
     /// replay window and the gap between checkpoint opportunities.
     pub webhook_batch: i64,
     /// `WEBHOOK_LEASE_SECS`, default 60. How long a claimed row stays claimed
-    /// before another drain may take it — the crash-recovery window.
+    /// before another drain may take it — the crash-recovery window — and how
+    /// long a delivery the consumer handed back waits for its next try.
     pub webhook_lease_secs: u64,
     /// `WEBHOOK_MAX_ATTEMPTS`, default 5. A row `getTransaction` never returns
     /// would otherwise be re-claimed forever *and* pin the watermark.

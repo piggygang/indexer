@@ -50,9 +50,9 @@ use tokio::sync::{watch, Notify};
 /// for an address flagged by a process that stopped before rebuilding it.
 pub const REBUILD_TICK: Duration = Duration::from_secs(10);
 
-/// Addresses rebuilt per look, each in a transaction of its own that refolds
-/// the address's whole log. More than this and the task looks again at once.
-const REBUILD_BATCH: i64 = 100;
+/// Addresses listed at a time. A look lists again until none it has not tried
+/// is left.
+pub const REBUILD_BATCH: i64 = 100;
 
 /// The raffles program on this cluster, as the ingester follows it.
 ///
@@ -144,10 +144,6 @@ pub async fn rebuild_dirty(pool: PgPool, wake: Arc<Notify>, mut shutdown: watch:
 
         // Abandoned on shutdown: each rebuild is one transaction, and one cut
         // short rolls back and leaves its address flagged for the next process.
-        let work = async {
-            // A full batch that made progress means more may be waiting.
-            while drain(&pool).await.again() {}
-        };
         tokio::select! {
             biased;
 
@@ -157,7 +153,7 @@ pub async fn rebuild_dirty(pool: PgPool, wake: Arc<Notify>, mut shutdown: watch:
                     return;
                 }
             }
-            () = work => {}
+            _ = drain(&pool) => {}
         }
     }
 }
@@ -165,57 +161,57 @@ pub async fn rebuild_dirty(pool: PgPool, wake: Arc<Notify>, mut shutdown: watch:
 /// What one look did.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Drained {
-    /// Flagged addresses it found, at most the batch.
-    pub listed: usize,
     pub rebuilt: usize,
     /// Rebuilds that failed: those addresses stay flagged.
     pub failed: usize,
 }
 
-impl Drained {
-    /// Is another look due at once? Only after a full batch that rebuilt
-    /// something: an address that keeps failing is listed first every time,
-    /// and must not make the task spin on it.
-    pub fn again(&self) -> bool {
-        self.listed as i64 >= REBUILD_BATCH && self.rebuilt > 0
-    }
-}
-
-/// One look: rebuilds the flagged addresses, the longest-waiting first, up to
-/// a batch, each in a transaction of its own. One that fails is logged and
-/// stays flagged, and the rest are rebuilt regardless — a failure here is a
-/// stored event that no longer validates or a database error, and neither is
-/// a reason to leave every other raffle behind it waiting.
+/// One look: rebuilds every flagged address, the longest-waiting first, each
+/// in a transaction of its own.
+///
+/// One that fails is logged and stays flagged for the next look, and this one
+/// goes on past it, however many there are — a failure here is a stored event
+/// that no longer validates or a database error, and neither is a reason to
+/// leave every other raffle behind it waiting.
 pub async fn drain(pool: &PgPool) -> Drained {
-    let addresses = match store::dirty_addresses(pool, REBUILD_BATCH).await {
-        Ok(addresses) => addresses,
-        Err(error) => {
-            log::warn!("raffles: listing the addresses flagged for a rebuild: {error}");
-            return Drained::default();
-        }
-    };
-    let mut drained = Drained {
-        listed: addresses.len(),
-        ..Drained::default()
-    };
-    for address in addresses {
-        match store::rebuild(pool, &address).await {
-            Ok(rebuilt) => {
-                drained.rebuilt += 1;
-                log::info!(
-                    "raffles: rebuilt {address} from {} event(s): {} raffle(s), {} orphan(s)",
-                    rebuilt.events,
-                    rebuilt.raffles,
-                    rebuilt.orphans
-                );
-            }
+    let mut rebuilt = 0;
+    let mut failed = Vec::new();
+    loop {
+        let addresses = match store::dirty_addresses(pool, REBUILD_BATCH, &failed).await {
+            Ok(addresses) => addresses,
             Err(error) => {
-                drained.failed += 1;
-                log::error!("raffles: rebuilding {address}: {error}; it stays flagged");
+                log::warn!("raffles: listing the addresses flagged for a rebuild: {error}");
+                break;
             }
+        };
+        // Every address listed is rebuilt here or not listed again, so a
+        // short batch is the end of them.
+        let last = (addresses.len() as i64) < REBUILD_BATCH;
+        for address in addresses {
+            match store::rebuild(pool, &address).await {
+                Ok(done) => {
+                    rebuilt += 1;
+                    log::info!(
+                        "raffles: rebuilt {address} from {} event(s): {} raffle(s), {} orphan(s)",
+                        done.events,
+                        done.raffles,
+                        done.orphans
+                    );
+                }
+                Err(error) => {
+                    log::error!("raffles: rebuilding {address}: {error}; it stays flagged");
+                    failed.push(address);
+                }
+            }
+        }
+        if last {
+            break;
         }
     }
-    drained
+    Drained {
+        rebuilt,
+        failed: failed.len(),
+    }
 }
 
 #[cfg(test)]
@@ -277,22 +273,5 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(1), signal.notified())
             .await
             .expect("the stored wake is delivered");
-    }
-
-    #[test]
-    fn only_a_full_batch_that_made_progress_looks_again() {
-        let full = REBUILD_BATCH as usize;
-        let look = |listed, rebuilt| Drained {
-            listed,
-            rebuilt,
-            failed: listed - rebuilt,
-        };
-        assert!(look(full, full).again());
-        assert!(look(full, 1).again());
-        // Every address failed: looking again would list the same ones.
-        assert!(!look(full, 0).again());
-        // Fewer than a batch: there is nothing more.
-        assert!(!look(full - 1, full - 1).again());
-        assert!(!Drained::default().again());
     }
 }

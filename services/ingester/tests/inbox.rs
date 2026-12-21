@@ -15,7 +15,9 @@ use indexer_config::{IngestConfig, Transport};
 use indexer_das::DasClient;
 use indexer_data_model::webhook_inbox::{self, Delivery};
 use indexer_data_model::PgPool;
-use indexer_ingest::{IngestEvent, IngestSource, ResumeFrom, StreamStatus, SubscriptionSpec};
+use indexer_ingest::{
+    EventStream, IngestEvent, IngestSource, ResumeFrom, StreamStatus, SubscriptionSpec,
+};
 use indexer_ingester::inbox::WebhookInbox;
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -142,6 +144,77 @@ async fn take(stream: &mut indexer_ingest::EventStream, want: usize) -> Vec<Inge
         }
     }
     events
+}
+
+/// The signature of the next transaction, past whatever else comes before it.
+async fn next_transaction(stream: &mut EventStream) -> String {
+    let next = async {
+        loop {
+            match stream.next().await {
+                Some(Ok(IngestEvent::Transaction(update))) => return update.signature,
+                Some(Ok(_)) => {}
+                other => panic!("the stream ended: {other:?}"),
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), next)
+        .await
+        .expect("a transaction within 10 s")
+}
+
+/// A row's attempts, whether it is claimed, whether it is retired, and why it
+/// last failed.
+async fn row(pool: &PgPool, seed: u8) -> (i16, bool, bool, Option<String>) {
+    sqlx::query_as(
+        "SELECT attempts, claimed_at IS NOT NULL, processed_at IS NOT NULL, last_error \
+           FROM webhook_inbox WHERE signature = $1",
+    )
+    .bind(sig(seed))
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+/// A delivery the consumer hands back is not retired. It waits out its lease,
+/// saying why, with the cursor held below it; it is fetched and delivered
+/// again; and one that keeps coming back is given up on at the cap.
+#[sqlx::test(migrations = "../../crates/data-model/migrations")]
+#[ignore = "needs DATABASE_URL"]
+async fn a_delivery_handed_back_is_delivered_again_up_to_the_cap(pool: PgPool) {
+    let rpc = FakeRpc::start(BTreeMap::from([(sig(1), transaction(100))])).await;
+    webhook_inbox::enqueue(&pool, &[delivery(1, 100, false)])
+        .await
+        .unwrap();
+    let mut config = config();
+    config.webhook_lease_secs = 1;
+    let source = WebhookInbox::new(pool.clone(), rpc.client(), config);
+    assert!(!source.redeliver(&sig(1), "early"), "nothing delivered yet");
+    let mut stream = source.subscribe(spec(), ResumeFrom::Latest);
+
+    assert_eq!(next_transaction(&mut stream).await, sig(1));
+    assert!(!source.redeliver(&sig(2), "another"), "not the one in hand");
+    assert!(source.redeliver(&sig(1), "not written"));
+    let after = take(&mut stream, 1).await;
+    assert!(
+        matches!(&after[..], [IngestEvent::SlotCheckpoint(c)] if c.slot == 99),
+        "{after:?}"
+    );
+    assert_eq!(
+        row(&pool, 1).await,
+        (1, true, false, Some("not written".into()))
+    );
+    // The consumer is done with it: nothing is in hand to give back.
+    assert!(!source.redeliver(&sig(1), "late"));
+
+    // Two attempts are the cap here, so this one is the last.
+    assert_eq!(next_transaction(&mut stream).await, sig(1));
+    assert_eq!(rpc.calls(), 2);
+    assert!(source.redeliver(&sig(1), "still not written"));
+    take(&mut stream, 1).await;
+    assert_eq!(
+        row(&pool, 1).await,
+        (2, true, true, Some("still not written".into()))
+    );
 }
 
 /// The happy path: a queued delivery becomes a transaction event, is retired,

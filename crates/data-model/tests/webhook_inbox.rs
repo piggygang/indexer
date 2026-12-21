@@ -152,6 +152,58 @@ async fn a_poison_row_stops_being_claimed_at_the_cap(pool: PgPool) {
     assert_eq!(pending(&pool).await, 0);
 }
 
+/// A held row keeps its claim, so its next try waits out the lease, where a
+/// released one goes to the next poll. Written at last, it carries no error.
+#[sqlx::test(migrations = "../../crates/data-model/migrations")]
+#[ignore = "needs DATABASE_URL"]
+async fn a_held_row_waits_out_its_lease(pool: PgPool) {
+    webhook_inbox::enqueue(&pool, &[delivery(1, 100), delivery(2, 101)])
+        .await
+        .unwrap();
+    let claimed = webhook_inbox::claim(&pool, 10, LEASE, MAX_ATTEMPTS)
+        .await
+        .unwrap();
+    let id = |seed: u8| {
+        claimed
+            .iter()
+            .find(|c| c.signature == sig(seed))
+            .unwrap()
+            .id
+    };
+    let (held, released) = (id(1), id(2));
+    webhook_inbox::hold(&pool, held, "not written")
+        .await
+        .unwrap();
+    webhook_inbox::release(&pool, released, "not fetched")
+        .await
+        .unwrap();
+
+    let next = webhook_inbox::claim(&pool, 10, LEASE, MAX_ATTEMPTS)
+        .await
+        .unwrap();
+    assert_eq!(next.iter().map(|c| c.id).collect::<Vec<_>>(), [released]);
+
+    let error = || async {
+        sqlx::query_scalar::<_, Option<String>>(
+            "SELECT last_error FROM webhook_inbox WHERE id = $1",
+        )
+        .bind(held)
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
+    assert_eq!(error().await.as_deref(), Some("not written"));
+    let expired = webhook_inbox::claim(&pool, 10, Duration::ZERO, MAX_ATTEMPTS)
+        .await
+        .unwrap();
+    let again = expired.iter().find(|c| c.id == held).unwrap();
+    assert_eq!(again.attempts, 2, "the held attempt counts");
+    webhook_inbox::mark_processed(&pool, held, None)
+        .await
+        .unwrap();
+    assert_eq!(error().await, None);
+}
+
 /// The checkpoint invariant: "no events with a lower slot will follow".
 ///
 /// The watermark must never pass a row we still owe, and must say nothing at
@@ -339,7 +391,8 @@ async fn the_activity_source_check_admits_webhook_and_keeps_the_rest(pool: PgPoo
 /// the WebSocket wins nearly every *race* (sub-second, against a poll plus a
 /// re-fetch), so `written_by_webhook` stays small even when webhooks are
 /// perfect. What decides the cutover is `missed_by_webhook` — events the
-/// WebSocket recorded that the webhook never even delivered.
+/// WebSocket recorded that the webhook never even delivered — and its raffles
+/// twin, since a raffle's events are in a log of their own (PIG-149).
 #[sqlx::test(migrations = "../../crates/data-model/migrations")]
 #[ignore = "needs DATABASE_URL"]
 async fn coverage_counts_what_the_webhook_never_delivered(pool: PgPool) {
@@ -391,6 +444,32 @@ async fn coverage_counts_what_the_webhook_never_delivered(pool: PgPool) {
     webhook_inbox::enqueue(&pool, &[delivery(4, 4)])
         .await
         .unwrap();
+    // The same of the raffles program's: of the WebSocket's three, one was
+    // delivered — and given up on, so it was never processed.
+    for (seed, source) in [(5_u8, "live"), (6, "live"), (7, "live"), (8, "webhook")] {
+        sqlx::query(
+            "INSERT INTO raffle_events \
+               (signature, event_index, slot, block_time, name, data, source) \
+             VALUES ($1, 0, $2, now(), 'ConfigUpdated', '{}', $3)",
+        )
+        .bind(sig(seed))
+        .bind(i64::from(seed))
+        .bind(source)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    webhook_inbox::enqueue(&pool, &[delivery(5, 5)])
+        .await
+        .unwrap();
+    let given_up: i64 = sqlx::query_scalar("SELECT id FROM webhook_inbox WHERE signature = $1")
+        .bind(sig(5))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    webhook_inbox::mark_processed(&pool, given_up, Some("not written"))
+        .await
+        .unwrap();
 
     let window = Duration::from_secs(3600);
     let coverage = webhook_inbox::coverage(&pool, window).await.unwrap();
@@ -398,8 +477,13 @@ async fn coverage_counts_what_the_webhook_never_delivered(pool: PgPool) {
         coverage.missed_by_webhook, 1,
         "signature 2 reached the WebSocket and never reached the inbox"
     );
+    assert_eq!(
+        coverage.raffles_missed_by_webhook, 2,
+        "and so did the raffles program's signatures 6 and 7"
+    );
     assert_eq!(coverage.written_by_webhook, 1);
     assert_eq!(coverage.pending, 2);
+    assert_eq!(coverage.gave_up, 1);
 
     // A window that predates everything must not accuse the webhook of misses
     // it was never given a chance at.
@@ -407,5 +491,6 @@ async fn coverage_counts_what_the_webhook_never_delivered(pool: PgPool) {
         .await
         .unwrap();
     assert_eq!(narrow.missed_by_webhook, 0);
+    assert_eq!(narrow.raffles_missed_by_webhook, 0);
     assert_eq!(narrow.written_by_webhook, 0);
 }

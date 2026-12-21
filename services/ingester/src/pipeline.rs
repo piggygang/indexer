@@ -7,8 +7,9 @@
 //! A pipeline that follows the raffles program (PIG-149) also reads every
 //! transaction for the program's events, after the ownership path and apart
 //! from it: they go to the raffles projection in a Postgres transaction of
-//! their own (one per signature, `indexer_data_model::raffles::record`), and
-//! nothing either path writes depends on the other.
+//! their own (one per signature, `indexer_data_model::raffles::record`),
+//! nothing either path writes depends on the other, and neither failing keeps
+//! the other from running.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -23,7 +24,7 @@ use indexer_data_model::types::EventKind;
 use indexer_data_model::PgPool;
 use indexer_ingest::decode::{self, CoreTouch, DecodeContext, DecodedKind};
 use indexer_ingest::TransactionUpdate;
-use indexer_raffles::projection;
+use indexer_raffles::{projection, Decoded};
 use serde_json::{json, Value};
 
 use crate::blocktime::BlockTimes;
@@ -38,6 +39,12 @@ use crate::raffles::Raffles;
 /// consumer is not reading its socket, on a transport that drops what it
 /// cannot deliver.
 const HYDRATE_BACKOFF_MS: [u64; 4] = [1_000, 3_000, 7_000, 15_000];
+
+/// The waits between tries of a raffles write that failed. Short, because the
+/// WebSocket drops what a stalled consumer cannot take, and because they only
+/// have to outlast a blip: what they do not, the transport delivers again
+/// ([`RafflesOutcome::unfinished`]).
+const RAFFLES_RETRY_MS: [u64; 2] = [250, 1_000];
 
 pub struct Pipeline {
     pool: PgPool,
@@ -109,8 +116,11 @@ pub struct RafflesOutcome {
     /// projection could not take. Each is logged.
     pub skipped: u64,
     /// Transactions with events and no block time to file them under: nothing
-    /// written, and the signature sweep (PIG-120) is what brings them back.
+    /// written.
     pub untimed: u64,
+    /// Transactions whose events could not be written, after every try. Each
+    /// is logged, and never an error of the lane's: NFT ingestion goes on.
+    pub failed: u64,
 }
 
 impl RafflesOutcome {
@@ -121,6 +131,21 @@ impl RafflesOutcome {
         self.contradicted += other.contradicted;
         self.skipped += other.skipped;
         self.untimed += other.untimed;
+        self.failed += other.failed;
+    }
+
+    /// Why one transaction's events are not in the log, if a later try could
+    /// still put them there: what the consumer hands the transaction back to
+    /// its transport for. A reading that contradicts the log, or that this
+    /// release cannot make, would only come out the same again.
+    pub fn unfinished(&self) -> Option<&'static str> {
+        if self.failed > 0 {
+            Some("raffles: its events could not be written")
+        } else if self.untimed > 0 {
+            Some("raffles: its slot has no block time yet")
+        } else {
+            None
+        }
     }
 }
 
@@ -201,9 +226,17 @@ impl Pipeline {
     /// a webhook delivery names none — and each path finds nothing in what
     /// is not its own, so routing is by content and the two lanes behave the
     /// same.
+    ///
+    /// Neither takes the other down. The raffles path runs whatever became of
+    /// the ownership path, because an ownership error ends the lane's run and
+    /// nothing in this service would read the transaction for the program
+    /// again. And its own failure is a count and never an error, because an
+    /// error here would stop NFT ingestion for a raffle.
     async fn handle_as(&self, update: &TransactionUpdate, source: &str) -> anyhow::Result<Outcome> {
-        let mut outcome = self.handle_ownership(update, source).await?;
-        outcome.raffles = self.handle_raffles(update, source).await?;
+        let ownership = self.handle_ownership(update, source).await;
+        let raffles = self.handle_raffles(update, source).await;
+        let mut outcome = ownership?;
+        outcome.raffles = raffles;
         Ok(outcome)
     }
 
@@ -360,15 +393,11 @@ impl Pipeline {
     /// not even a block time — for a transaction the program emitted no event
     /// in, which is almost every transaction on the tracked filter. A
     /// redelivery, by either lane, writes nothing: the log is keyed by
-    /// signature and event index. An address the write flags for a rebuild
-    /// wakes the rebuild task; it is never rebuilt here.
-    async fn handle_raffles(
-        &self,
-        update: &TransactionUpdate,
-        source: &str,
-    ) -> anyhow::Result<RafflesOutcome> {
+    /// signature and event index. A write that failed every try is logged and
+    /// counted, and the consumer hands the transaction back to its transport.
+    async fn handle_raffles(&self, update: &TransactionUpdate, source: &str) -> RafflesOutcome {
         let Some(raffles) = &self.raffles else {
-            return Ok(RafflesOutcome::default());
+            return RafflesOutcome::default();
         };
         let decoded = raffles.decoder().decode(update);
         let mut outcome = RafflesOutcome {
@@ -376,16 +405,39 @@ impl Pipeline {
             ..RafflesOutcome::default()
         };
         if decoded.events.is_empty() {
-            return Ok(outcome);
+            return outcome;
         }
+        match self.write_raffles(raffles, update, &decoded, source).await {
+            Ok(written) => outcome.add(written),
+            Err(error) => {
+                log::error!(
+                    "raffles: {}: {error:#}; its {} event(s) are not written",
+                    update.signature,
+                    decoded.events.len()
+                );
+                outcome.failed = 1;
+            }
+        }
+        outcome
+    }
 
+    /// Dates one transaction's events and writes them. An address the write
+    /// flags for a rebuild wakes the rebuild task; it is never rebuilt here.
+    async fn write_raffles(
+        &self,
+        raffles: &Raffles,
+        update: &TransactionUpdate,
+        decoded: &Decoded,
+        source: &str,
+    ) -> anyhow::Result<RafflesOutcome> {
+        let mut outcome = RafflesOutcome::default();
         let slot = i64::try_from(update.slot).context("slot out of range")?;
         // `raffle_events.block_time` is NOT NULL, and an invented time would
-        // be a lie in the log for good. Unlike the ownership path there is no
-        // parking here: the signature sweep that closes the lanes' gaps for
-        // the program (PIG-120) is what brings such a transaction back. Only
-        // the WebSocket can get here at all, since every other payload carries
-        // its own block time.
+        // be a lie in the log for good. There is no parking here, as there is
+        // for an NFT: the inbox delivers the transaction again, and what the
+        // WebSocket cannot is the signature sweep's to bring back (PIG-120).
+        // It is all but always the WebSocket's, since every other payload
+        // carries its own block time.
         let Some(block_time) = self.block_time(update, slot).await else {
             log::error!(
                 "raffles: {}: slot {slot} has no block time; its {} event(s) are not written",
@@ -396,22 +448,35 @@ impl Pipeline {
             return Ok(outcome);
         };
 
-        let projected = projection::record_decoded(
-            &self.pool,
-            &decoded,
-            &update.signature,
-            update.slot,
-            block_time,
-            source,
-        )
-        .await
-        .with_context(|| format!("raffles: {}", update.signature))?;
+        let mut waits = RAFFLES_RETRY_MS.into_iter();
+        let projected = loop {
+            let written = projection::record_decoded(
+                &self.pool,
+                decoded,
+                &update.signature,
+                update.slot,
+                block_time,
+                source,
+            )
+            .await;
+            match (written, waits.next()) {
+                (Ok(projected), _) => break projected,
+                (Err(error), None) => return Err(error.into()),
+                (Err(error), Some(wait)) => {
+                    log::warn!(
+                        "raffles: {}: {error}; trying again in {wait} ms",
+                        update.signature
+                    );
+                    tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
+                }
+            }
+        };
         let recorded = &projected.recorded;
         outcome.recorded = recorded.inserted as u64;
         outcome.redelivered = recorded.redelivered as u64;
         outcome.deferred = recorded.deferred as u64;
         outcome.contradicted = u64::from(recorded.contradicted.is_some());
-        outcome.skipped += projected.unprojectable.len() as u64;
+        outcome.skipped = projected.unprojectable.len() as u64;
         if !recorded.flagged.is_empty() {
             log::info!(
                 "raffles: {}: {} event(s) out of order at {}; rebuilding",
@@ -780,5 +845,38 @@ const fn kind_of(kind: DecodedKind) -> EventKind {
         DecodedKind::Transfer => EventKind::Transfer,
         DecodedKind::Mint => EventKind::Mint,
         DecodedKind::Burn => EventKind::Burn,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Handing a transaction back asks for the same reading again, so only
+    /// what another try can change is worth it: not a contradiction, nor an
+    /// event this release cannot read.
+    #[test]
+    fn only_what_another_try_can_change_is_unfinished() {
+        let settled = RafflesOutcome {
+            recorded: 1,
+            redelivered: 1,
+            deferred: 1,
+            contradicted: 1,
+            skipped: 1,
+            ..RafflesOutcome::default()
+        };
+        assert_eq!(settled.unfinished(), None);
+        for unfinished in [
+            RafflesOutcome {
+                failed: 1,
+                ..settled
+            },
+            RafflesOutcome {
+                untimed: 1,
+                ..settled
+            },
+        ] {
+            assert!(unfinished.unfinished().is_some(), "{unfinished:?}");
+        }
     }
 }
