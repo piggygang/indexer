@@ -25,8 +25,9 @@
 //!   [`rebuild_dirty`] runs it, woken by the write that flagged the address
 //!   and on a short tick besides. It is never on the consumer's path: a
 //!   rebuild refolds an address's whole log, and the WebSocket drops what a
-//!   stalled consumer cannot take. Nor does a live write wait for one: it
-//!   stores its event at an address being refolded and goes on
+//!   stalled consumer cannot take. Nor does a live write wait for the
+//!   refolding: it stores its event at the address and goes on, held up only
+//!   while the rebuild reads the log a last time
 //!   (`indexer_data_model::raffles::rebuild`).
 //!
 //! The reconcile's pipelines do not follow the program: closing a lane's gaps

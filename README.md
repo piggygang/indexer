@@ -1825,10 +1825,13 @@ runs: no filter, no decoder, no task, and the spec is the one it was.
   and `raffles::rebuild_dirty` refolds the address in a task of its own, woken
   by the write that flagged it and on a 10 s tick besides (which also picks up
   what a stopped process left). A rebuild refolds the address's whole log,
-  seconds for a raffle of a thousand claims, and **no live write waits for
-  one**: it stores its event and goes on, or twenty late claims in a row would
-  hold up everything behind them for twenty rebuilds. A look goes on until no
-  flagged address it has not tried is left: one that fails stays flagged for
+  seconds for a raffle of a thousand claims, and **a live write does not wait
+  for that**: it stores its event and goes on, or twenty late claims in a row
+  would hold up everything behind them for twenty rebuilds. It waits only if it
+  comes during the rebuild's last reading of the log: the longest wait measured
+  was 14 ms beside a raffle of 1,000 claims, and 161 ms beside one of 20,000,
+  more than there are NFTs to claim with (release build). A look goes on until
+  no flagged address it has not tried is left: one that fails stays flagged for
   the next look and holds up none behind it, and one flagged again while it was
   rebuilt takes another turn.
 - **An ingester that does not follow the program retires its deliveries
@@ -2573,6 +2576,37 @@ raffles program is deployed, a week without a raffle event proves nothing about
 its deliveries, and the socket stays until there was one. `webhook_inbox::coverage()`
 counts the misses and the queue in Rust. Retention must outlast the evaluation
 window — pruning processed rows early deletes the evidence.
+
+And it is evidence of what was delivered, not of what the lane read in it. The
+two lanes write one raffles log, and an event is there once either has read it:
+a delivery the webhook lane reads fewer events from than the socket did is
+retired without an error, and neither query shows it. For an NFT the reconcile
+makes up for such a reading; the program has nothing like it until the signature
+sweep (PIG-120). So where it is deployed, compare the readings as well: give the
+same deliveries to an ingester on the webhook lane alone, over a database of its
+own.
+
+```sh
+# $LIVE is the dual run's database, $ALONE a new one with `indexer-admin migrate`
+# run on it.
+events="SELECT signature, event_index, slot, name, raffle, data FROM raffle_events
+         WHERE signature IN (SELECT signature FROM webhook_inbox)
+         ORDER BY signature, event_index"
+psql "$LIVE" -Atc "$events" > live.txt
+psql "$LIVE" -c "COPY (SELECT signature, slot, '{}'::jsonb FROM webhook_inbox
+         WHERE signature IN (SELECT signature FROM raffle_events)) TO STDOUT" |
+  psql "$ALONE" -c "COPY webhook_inbox (signature, slot, body) FROM STDIN"
+
+# Stop it once nothing is pending in its inbox. The rest of its environment is
+# the live ingester's.
+DATABASE_URL="$ALONE" INGEST_TRANSPORTS=webhook cargo run -p indexer-ingester
+
+psql "$ALONE" -Atc "$events" | diff live.txt -
+```
+
+A line marked `<` is an event the webhook lane alone does not read, or reads
+differently, and the socket stays until there is none. What neither lane can
+read is in neither database: the decoder logs a warning for each event it skips.
 
 Cutover is then `INGEST_TRANSPORTS=webhook`, with no code change. Expect
 `ownership_dirty` to rise *after* the cutover rather than during the dual run
