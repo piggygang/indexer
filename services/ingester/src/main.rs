@@ -23,6 +23,11 @@
 //! by then, filing deliveries, but its `/health` answers 503 until the check
 //! passes: a deployment on the wrong chain, or one that cannot get an answer
 //! at all, never passes the deploy gate. See [`indexer_ingester::cluster`].
+//!
+//! **The raffles program is followed where the cluster has one** (PIG-149):
+//! `config/<cluster>/raffles.toml`, shipped in this image, is read before the
+//! database is dialled, and a file that is missing or wrong stops the boot
+//! like a missing endpoint does. See [`indexer_ingester::raffles`].
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -34,6 +39,7 @@ use indexer_ingest::ws::HeliusWs;
 use indexer_ingester::cluster::{self, ClusterGate, Verdict};
 use indexer_ingester::consumer::{self, Consumer, Lane};
 use indexer_ingester::inbox::WebhookInbox;
+use indexer_ingester::raffles::{self, Raffles};
 use indexer_ingester::receiver::{self, WebhookSecret};
 use indexer_ingester::schedule;
 
@@ -62,6 +68,18 @@ async fn main() -> anyhow::Result<()> {
     };
     let api_key = config.helius.required_api_key()?;
     log::info!("cluster: {}", solana.describe());
+    // Read here for the same reason: the file ships in the image, so a missing
+    // or half-filled one is a broken image, and it fails the boot — and with it
+    // the deploy — before a connect budget is spent.
+    let raffles = Raffles::load(cluster)?;
+    match &raffles {
+        Some(raffles) => log::info!(
+            "raffles program: {} (first deployed in slot {})",
+            raffles.program().program_id,
+            raffles.program().deploy_slot
+        ),
+        None => log::info!("raffles program: not deployed on {cluster}; not followed"),
+    }
 
     let db = &config.database;
     let pool = indexer_data_model::connect_with_retry(
@@ -161,6 +179,17 @@ async fn main() -> anyhow::Result<()> {
         shutdown.clone(),
     ));
 
+    // Folds again what reached the raffles log out of order. Spawned once, like
+    // the schedule, and only where there is a program: nothing else writes the
+    // log, so a cluster without one has nothing to rebuild.
+    let rebuilds = raffles.as_ref().map(|followed| {
+        tokio::spawn(raffles::rebuild_dirty(
+            pool.clone(),
+            followed.rebuild_signal(),
+            shutdown.clone(),
+        ))
+    });
+
     // One supervisor per transport. Two `Consumer`s rather than one merged
     // stream because `SlotCheckpoint` carries no stream field: a single cursor
     // cannot make a true statement about two independent orderings, and taking
@@ -174,6 +203,7 @@ async fn main() -> anyhow::Result<()> {
             nudge: nudge.clone(),
             source: Arc::new(HeliusWs::new(ws_url, api_key)),
             lane: Lane::ws(cluster),
+            raffles: raffles.clone(),
         });
     }
     if config.ingest.runs(Transport::Webhook) {
@@ -190,6 +220,7 @@ async fn main() -> anyhow::Result<()> {
                 config.ingest.clone(),
             )),
             lane: Lane::webhook(cluster),
+            raffles: raffles.clone(),
         });
     }
 
@@ -207,6 +238,11 @@ async fn main() -> anyhow::Result<()> {
     // wait: a sweep in flight finishes its current step and returns.
     if let Err(error) = schedule.await {
         log::warn!("reconciliation schedule ended abnormally: {error}");
+    }
+    if let Some(rebuilds) = rebuilds {
+        if let Err(error) = rebuilds.await {
+            log::warn!("the raffles rebuild task ended abnormally: {error}");
+        }
     }
     if let Some(http) = http {
         if let Err(error) = http.await {

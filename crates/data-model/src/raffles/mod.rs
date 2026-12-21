@@ -508,16 +508,26 @@ pub async fn rebuild(pool: &PgPool, address: &str) -> Result<Rebuilt, RecordErro
     })
 }
 
-/// Rebuilds up to `limit` flagged addresses, the longest-waiting first, each
-/// in a transaction of its own.
-pub async fn rebuild_dirty(pool: &PgPool, limit: i64) -> Result<Vec<Rebuilt>, RecordError> {
-    let addresses: Vec<String> = sqlx::query_scalar(
+/// Up to `limit` addresses flagged for a rebuild, the longest-waiting first.
+///
+/// For a caller that rebuilds them one by one and carries on past one that
+/// fails, as the ingester's rebuild task does (PIG-149): [`rebuild_dirty`]
+/// stops at the first error, and the address that failed is the first one it
+/// lists the next time.
+pub async fn dirty_addresses(pool: &PgPool, limit: i64) -> sqlx::Result<Vec<String>> {
+    sqlx::query_scalar(
         "SELECT address FROM raffle_addresses WHERE dirty \
           ORDER BY flagged_at NULLS FIRST, address LIMIT $1",
     )
     .bind(limit)
     .fetch_all(pool)
-    .await?;
+    .await
+}
+
+/// Rebuilds up to `limit` flagged addresses, the longest-waiting first, each
+/// in a transaction of its own.
+pub async fn rebuild_dirty(pool: &PgPool, limit: i64) -> Result<Vec<Rebuilt>, RecordError> {
+    let addresses = dirty_addresses(pool, limit).await?;
     let mut rebuilt = Vec::with_capacity(addresses.len());
     for address in addresses {
         rebuilt.push(rebuild(pool, &address).await?);

@@ -17,6 +17,7 @@ use indexer_data_model::activity;
 use indexer_data_model::assets as data_model_assets;
 use indexer_data_model::browse;
 use indexer_data_model::facets::{self, TraitSelection};
+use indexer_data_model::raffles_program;
 use indexer_data_model::rarity;
 use indexer_data_model::seed::{self, Outcome};
 use indexer_data_model::synth::{self, SyntheticSpec};
@@ -55,7 +56,8 @@ enum Cmd {
         #[arg(long)]
         allow_identity_change: bool,
     },
-    /// Sync the Helius webhook's address list to the registry's tracked set.
+    /// Sync the Helius webhook's address list to the registry's tracked set,
+    /// plus the raffles program on a cluster that has it.
     ///
     /// Manual, like `seed`, and for a sharper reason: every Helius webhook
     /// mutation costs 100 credits and rewrites the whole list, so this lists
@@ -65,6 +67,12 @@ enum Cmd {
         /// Override `WEBHOOK_URL`.
         #[arg(long)]
         url: Option<String>,
+        /// The raffles program config to read instead of the configured
+        /// cluster's own, config/<SOLANA_CLUSTER>/raffles.toml — an absolute
+        /// path over `railway ssh`. Either way it is read only for the cluster
+        /// it names.
+        #[arg(long)]
+        raffles: Option<PathBuf>,
         /// Report the diff and call nothing. Costs no credits.
         #[arg(long)]
         dry_run: bool,
@@ -413,11 +421,19 @@ async fn main() -> anyhow::Result<()> {
         }
         Cmd::Webhook {
             url,
+            raffles,
             dry_run,
             expect_unchanged,
             delete,
         } => {
-            webhook(&pool, &config, url, dry_run, expect_unchanged, delete).await?;
+            let options = WebhookOptions {
+                url,
+                raffles,
+                dry_run,
+                expect_unchanged,
+                delete,
+            };
+            webhook(&pool, &config, options).await?;
         }
         Cmd::Rarity {
             slug,
@@ -1128,7 +1144,18 @@ async fn bench(pool: &PgPool, options: BenchOptions) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Syncs the Helius webhook's `accountAddresses` to the registry's tracked set.
+/// `webhook`'s flags.
+struct WebhookOptions {
+    url: Option<String>,
+    raffles: Option<PathBuf>,
+    dry_run: bool,
+    expect_unchanged: bool,
+    delete: bool,
+}
+
+/// Syncs the Helius webhook's `accountAddresses` to what the live lanes watch:
+/// the registry's tracked set, and the raffles program on a cluster that has
+/// it (PIG-149).
 ///
 /// Three properties, all of them about not spending credits:
 ///
@@ -1139,20 +1166,25 @@ async fn bench(pool: &PgPool, options: BenchOptions) -> anyhow::Result<()> {
 /// * **A no-op writes nothing.** Every mutation costs 100 credits and rewrites
 ///   the whole list, so an unchanged registry must cost zero. That is what
 ///   makes this safe to run from a deploy script or a habit.
-/// * **The address set comes from `registry::tracked_addresses`**, the same
-///   function the WebSocket's subscription spec uses. A second derivation is
-///   how the registered list silently falls behind the registry — and a drifted
+/// * **The address set comes from `registry::watched`**, the same function
+///   the WebSocket's subscription spec uses. A second derivation is how the
+///   registered list silently falls behind the registry — and a drifted
 ///   webhook looks perfectly healthy while delivering nothing.
-async fn webhook(
-    pool: &PgPool,
-    config: &Config,
-    url: Option<String>,
-    dry_run: bool,
-    expect_unchanged: bool,
-    delete: bool,
-) -> anyhow::Result<()> {
+///
+/// The raffles program is read from the cluster's `raffles.toml` before
+/// anything is written, and a file that cannot be read stops the command: a
+/// sync that went ahead without it would remove the program from the list,
+/// and the webhook lane would stop delivering raffles with every signal green.
+async fn webhook(pool: &PgPool, config: &Config, options: WebhookOptions) -> anyhow::Result<()> {
     use indexer_das::webhooks::{Diff, WebhookClient};
 
+    let WebhookOptions {
+        url,
+        raffles,
+        dry_run,
+        expect_unchanged,
+        delete,
+    } = options;
     let api_key = config.helius.required_api_key()?;
     let url = match url {
         Some(url) => url,
@@ -1206,9 +1238,32 @@ async fn webhook(
         return Ok(());
     }
 
-    let wanted = registry::tracked_addresses(pool).await?;
+    // Read for this cluster alone, like the registry beside it.
+    let cluster = config.solana.cluster;
+    let raffles = raffles.unwrap_or_else(|| raffles_program::path(cluster.as_str()));
+    let program = raffles_program::load(&raffles, cluster.as_str())?;
+    println!(
+        "raffles {} — {}",
+        raffles.display(),
+        match &program {
+            Some(program) => format!("program {}", program.program_id),
+            None => "not deployed on this cluster".to_string(),
+        }
+    );
+
+    // An unseeded registry is refused outright, as it always was: with the
+    // raffles program in the list it would no longer be an empty one, and a
+    // sync would replace every tracked address with the program alone.
+    if registry::list(pool, false).await?.is_empty() {
+        bail!("the registry is empty — run `seed` (and a backfill) first");
+    }
+    let watched = registry::watched(pool, program.as_ref()).await?;
+    let wanted = watched.addresses();
     if wanted.is_empty() {
-        bail!("the registry tracks no addresses — run `seed` (and a backfill) first");
+        bail!(
+            "nothing to watch: the registry tracks no addresses and the cluster has no \
+             raffles program — enable a collection (and backfill), or deploy the program"
+        );
     }
     if wanted.len() > indexer_das::webhooks::MAX_ADDRESSES {
         bail!(
@@ -1230,8 +1285,9 @@ async fn webhook(
         },
     };
     println!(
-        "tracked={} registered={} +{} -{} kept={}{}{}",
-        wanted.len(),
+        "tracked={} raffles={} registered={} +{} -{} kept={}{}{}",
+        watched.tracked.len(),
+        u8::from(watched.raffles_program.is_some()),
         existing.map_or(0, |w| w.account_addresses.len()),
         diff.added.len(),
         diff.removed.len(),
@@ -1349,14 +1405,18 @@ mod tests {
     /// `seed` of its environment.
     #[test]
     fn every_cluster_ships_a_registry_and_a_raffles_config_of_its_own() {
-        use indexer_data_model::raffles_program;
-
         // The binary runs from the repository root; a test runs from the
         // package directory.
         let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         for cluster in Cluster::ALL {
             let registry = repo.join(registry_for(cluster));
-            let raffles = repo.join(cluster_dir(cluster)).join("raffles.toml");
+            // Where `webhook` (and the ingester) read it, and beside the
+            // registry in the cluster's own directory.
+            let raffles = repo.join(raffles_program::path(cluster.as_str()));
+            assert_eq!(
+                raffles_program::path(cluster.as_str()),
+                cluster_dir(cluster).join("raffles.toml")
+            );
             seed::load(&registry, cluster.as_str())
                 .unwrap_or_else(|e| panic!("the {cluster} registry: {e:#}"));
             raffles_program::load(&raffles, cluster.as_str())

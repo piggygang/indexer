@@ -45,9 +45,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      # The Dockerfile stages config/ into the admin image with a literal
-      # `${BIN}` = "indexer-admin" compare. A package rename would otherwise
-      # produce a green build whose `seed` fails only at run time.
+      # The Dockerfile stages config/ into the admin and ingester images with
+      # literal `${BIN}` compares. A package rename would otherwise produce a
+      # green build whose `seed` — or whose ingester boot, which reads
+      # raffles.toml (PIG-149) — fails only at run time.
       #
       # The ingester needs the same guard for a different reason: `BIN` is a
       # service variable set only in .railway/railway.ts, which is dockerignored,
@@ -60,6 +61,7 @@ jobs:
           grep -qF 'name = "indexer-admin"' services/admin/Cargo.toml
           grep -qF '"${BIN}" = "indexer-admin"' Dockerfile
           grep -qF 'name = "indexer-ingester"' services/ingester/Cargo.toml
+          grep -qF '"${BIN}" = "indexer-ingester"' Dockerfile
           grep -qF 'BIN: "indexer-ingester"' .railway/railway.ts
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings

@@ -17,13 +17,16 @@ COPY . .
 ARG BIN=indexer-api
 ARG RAILWAY_GIT_COMMIT_SHA=""
 ENV GIT_SHA=$RAILWAY_GIT_COMMIT_SHA
-# `dist` is what the runtime stage overlays onto /app. Only indexer-admin needs
-# config/ at run time (`seed` reads it from disk); every other binary gets an
-# empty dist, so the api image stays config-free. CI asserts the slug below
-# still matches services/admin/Cargo.toml.
+# `dist` is what the runtime stage overlays onto /app. Two binaries read
+# config/ at run time: indexer-admin (`seed`, and `webhook` reads raffles.toml)
+# and indexer-ingester (raffles.toml at boot, PIG-149). Every other binary gets
+# an empty dist, so the api image stays config-free. CI asserts both slugs below
+# still match their Cargo.toml.
 RUN cargo build --release --bin ${BIN} && cp target/release/${BIN} /app/bin \
     && mkdir -p /app/dist \
-    && if [ "${BIN}" = "indexer-admin" ]; then cp -r config /app/dist/config; fi
+    && if [ "${BIN}" = "indexer-admin" ] || [ "${BIN}" = "indexer-ingester" ]; then \
+         cp -r config /app/dist/config; \
+       fi
 
 # debian-slim (not distroless yet): same Debian release as the chef image so
 # glibc matches, and a shell for `railway ssh` debugging.
@@ -46,8 +49,9 @@ COPY --from=builder /app/dist/ /app/
 ENV APP_BIN=${BIN}
 # `indexer-admin seed` defaults to the relative path
 # config/<SOLANA_CLUSTER>/collections.toml and resolves each mint list relative
-# to that file — so CWD must be /app. Both cluster directories ship in the one
-# admin image (PIG-134): the same image serves every environment, and the
+# to that file, and the ingester reads config/<SOLANA_CLUSTER>/raffles.toml the
+# same way — so CWD must be /app. Both cluster directories ship in the admin and
+# ingester images (PIG-134): the same image serves every environment, and the
 # cluster picks its own.
 WORKDIR /app
 USER app

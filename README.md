@@ -112,7 +112,9 @@ authority-check/
 
 `services/ingester` (ALG-623) is the third binary. The `api` service deliberately does not watch `config/**` or
 `services/admin/**` — neither is part of the API image. The `admin` service
-watches both, because the registry seed ships inside *its* image.
+watches both, because the registry seed ships inside *its* image. The ingester
+watches `config/*/raffles.toml` alone: `config/` ships in its image too, and
+that is the one file it reads (PIG-149).
 
 ### The ingest abstraction
 
@@ -619,11 +621,19 @@ the floor a cold-start replay walks back to (PIG-159).
 
 Both files say `deployed = false` today. Mainnet gets its program id at launch
 (PIG-67); devnet's address is already decided, but no account existed there on
-2026-11-15. **Nothing reads the file at run time yet**:
-`data-model::raffles_program` parses and validates it, `cargo test` checks both
-committed files, and its first reader is the ingester's raffles
-subscription (PIG-149), which hands the program id to the decoder that the
-raffles projection (PIG-78, below) writes through.
+2026-11-15. **Two binaries read it**, both at `config/<SOLANA_CLUSTER>/raffles.toml`
+relative to their working directory (`/app` in the image), which is why the
+file ships in both images: the ingester at boot, which follows the program
+where it is deployed ([Live pipeline](#the-raffles-program-followed-live-pig-149)),
+and `indexer-admin webhook`, which registers it with Helius beside the tracked
+addresses. `data-model::raffles_program` parses and validates it, and
+`cargo test` checks that each committed file is read on its own cluster and
+refused on every other.
+
+Turning the program on for a cluster is this file alone: fill it in, merge —
+the ingester watches it and redeploys — and run `indexer-admin webhook` in that
+environment ([Registering it](#registering-it)) so the webhook lane delivers the
+program too.
 
 ## Data model
 
@@ -693,9 +703,10 @@ short:
   folded** — two changes in one slot do not commute. Their events flag
   `raffle_mirror`, and `raffles::mirror::replace` writes all three from one
   read of the accounts, refusing a read older than the event that flagged
-  it. The read itself (account layouts, `getProgramAccounts` with
-  `minContextSlot`) and the scheduler that runs it and `rebuild_dirty` come
-  with the subscription (PIG-149).
+  it. The ingester runs `rebuild_dirty` as events arrive (PIG-149); the read
+  itself (account layouts, `getProgramAccounts` with `minContextSlot`) and
+  the job that runs it are still to come, and until then `raffle_mirror`
+  stays flagged and the three tables stay empty.
 - **"Ended" is not stored**: `raffles::phase` derives it from `end_ts` for an
   Active raffle. Nothing here writes `ingest_state`.
 
@@ -827,13 +838,15 @@ domain**: with `healthcheckPath` unset a deployment goes Active as soon as the
 container starts, which is exactly what a service that never binds `$PORT`
 needs. It costs roughly $0.15–$0.25/month idle.
 
-`config/` ships in the **admin image only** — the builder stages it behind a
-`${BIN}` check and the runtime overlays `/app/dist` onto `/app`, so the api
-image stays config-free. It ships whole, both cluster directories: the same
-image serves every environment and `SOLANA_CLUSTER` picks its own. CI asserts
-the `${BIN}` literal still matches `services/admin/Cargo.toml`, because a
-package rename would otherwise produce a green build whose `seed` fails only at
-run time.
+`config/` ships in the **admin and ingester images** — the builder stages it
+behind a `${BIN}` check and the runtime overlays `/app/dist` onto `/app`, so the
+api image stays config-free. The ingester reads `raffles.toml` from it at boot
+(PIG-149), and its `watchPatterns` name `config/*/raffles.toml` alone, so a
+registry edit redeploys `admin` and not the ingester. It ships whole, both
+cluster directories: the same image serves every environment and
+`SOLANA_CLUSTER` picks its own. CI asserts both `${BIN}` literals still match
+their `Cargo.toml`, because a package rename would otherwise produce a green
+build whose `seed` — or whose ingester boot — fails only at run time.
 
 ### Infrastructure-as-Code
 
@@ -1565,6 +1578,55 @@ durable in `ingest_state`, whose `updated_at` moves on every checkpoint even
 when the slot does not — so `now() - updated_at > 2 min` is an external
 "wedged" predicate for ALG-628.
 
+### The raffles program, followed live (PIG-149)
+
+Where a cluster's `raffles.toml` names the program, the ingester follows it
+too: every event `indexer-raffles` decodes goes to the raffles projection
+([Raffles](#raffles-pig-78)) as its transaction arrives, on either lane. Where
+the file says `deployed = false` — mainnet-beta, until PIG-67 — none of it
+runs: no filter, no decoder, no task, and the spec is the one it was.
+
+- **The program is a filter of its own.** The WebSocket spec gains `raffles`,
+  `accountInclude = [program id]`, beside the tracked filter. The tracked list
+  changes whenever the registry does and is re-subscribed then; the program's
+  filter never changes, so registry churn never touches it. The price is that
+  a transaction matching both — a create that escrows a tracked NFT, or any
+  other that names a tracked mint — arrives twice, and the writer makes the
+  second a no-op. The webhook has one list, so the program id joins it
+  (`indexer-admin webhook`, [Registering it](#registering-it)), and the inbox
+  drain re-fetches the program's transactions with `getTransaction` like every
+  other. Both come from `registry::watched`, and a test holds the spec to the
+  webhook's list.
+- **Routing is by content.** Every transaction goes through the ownership path
+  and then the raffles path, whichever lane or filter delivered it — a webhook
+  delivery names no filter. Each finds nothing in what is not its own, and a
+  transaction with none of the program's events costs nothing more: no block
+  time is asked for.
+- **A block time is never invented.** `raffle_events.block_time` is `NOT NULL`.
+  The webhook lane's `getTransaction` answer carries one; the WebSocket's
+  notification does not, so the cache and `getBlockTime`, with the retries
+  above, date it. A transaction that still has none is logged and counted
+  `untimed`, and nothing of it is written. It is not parked as an NFT's event
+  is: closing the lanes' gaps for the program is the signature sweep's job
+  (PIG-120).
+- **What arrives out of order is folded again, off the consumer's path.** An
+  event the writer cannot apply as it arrives is stored and flags its address,
+  and `raffles::rebuild_dirty` refolds the address in a task of its own, woken
+  by the write that flagged it and on a 10 s tick besides (which also picks up
+  what a stopped process left). A rebuild refolds the address's whole log, and
+  the WebSocket drops what a stalled consumer cannot take.
+- **What it does not do.** The reconcile's pipelines do not follow the program:
+  an NFT's recovery walk passes only the raffles transactions that touched
+  that NFT, and the program's own gaps are PIG-120's. The config and the two
+  registries are only flagged (`raffle_mirror`); the chain read that fills them
+  is still to come. The counters are in the lane's stop line (`raffle_events`,
+  `raffle_redelivered`, `raffle_deferred`) and kept out of the NFT drift metric.
+
+`services/ingester/tests/raffles.rs` drives a create, a claim and a draw
+through each lane's payload shape against Postgres, with the program's bytes
+written from the pinned IDL under synthetic keys, and a redelivery from the
+other lane, an out-of-order pair and the rebuild task's wake-up besides.
+
 ### First live run (2026-09-03/04, mainnet)
 
 Connected and subscribed with a single filter carrying 17 821 addresses (the
@@ -2147,8 +2209,9 @@ It needs `HELIUS_WEBHOOK_API` — no longer defaulted, since PIG-113 — alongsi
 `HELIUS_API_KEY`, `WEBHOOK_URL` and `HELIUS_WEBHOOK_SECRET`, and prints the
 cluster, the webhook type and the API host before it lists anything. On
 Railway the `admin` service carries all four (the secret as a reference to the
-ingester's, since PIG-139), so the bare command runs over `railway ssh` in
-either environment.
+ingester's, since PIG-139), so over `railway ssh` the command needs one flag, in
+either environment: `--raffles`, with the absolute path of the file it also reads
+(below).
 
 **The cluster is the webhook's type, not the host.** Helius manages webhooks
 per account through one API, `api-mainnet.helius-rpc.com`, for every cluster
@@ -2160,6 +2223,15 @@ and delivers nothing, with every signal green. One account means one list, so
 `list` returns every environment's webhooks; the subcommand picks its own by
 `WEBHOOK_URL`.
 
+**The raffles program is on the list too** (PIG-149), where the cluster's
+`raffles.toml` names one: the subcommand reads `config/<SOLANA_CLUSTER>/raffles.toml`
+from its working directory, or the file `--raffles` names — over `railway ssh`
+the absolute path, `/app/config/<cluster>/raffles.toml`, for the reason `seed`
+takes one. A missing file stops it before anything is written (`--delete`
+aside, which needs none). A registry with no tracked address is
+enough when the program is there — devnet's four collections are disabled
+placeholders — and a list with neither is refused.
+
 Every Helius webhook mutation costs 100 credits **and rewrites the whole address
 list**, so it lists first, diffs, and writes nothing when nothing changed.
 `--expect-unchanged` makes that a CI-style assertion.
@@ -2168,8 +2240,9 @@ list**, so it lists first, diffs, and writes nothing when nothing changed.
 subscription from the registry every 300 s; a webhook's `accountAddresses` is
 server-side state with no refresh, and a drifted list looks perfectly healthy —
 200s, no errors, a quiet inbox — while delivering nothing for the assets it no
-longer covers. Both sides derive from one function, `registry::tracked_addresses`,
-so re-running the subcommand after a backfill is the whole remedy.
+longer covers. Both sides derive from one function, `registry::watched` — the
+tracked addresses plus the cluster's raffles program — so re-running the
+subcommand after a backfill is the whole remedy.
 
 ### Deciding when to retire the WebSocket
 

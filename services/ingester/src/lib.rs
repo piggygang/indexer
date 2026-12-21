@@ -1,5 +1,6 @@
 //! The live pipeline (ALG-623): Helius Enhanced WebSockets in, `activity` and
-//! `ownership_history` out.
+//! `ownership_history` out — and, on a cluster that has the raffles program,
+//! its events into the raffles projection (PIG-149).
 //!
 //! The service layer is the only place that needs all four crates at once —
 //! the registry and writers (`data-model`), the transport (`ingest`), DAS for
@@ -12,6 +13,7 @@ pub mod consumer;
 pub mod inbox;
 pub mod pipeline;
 pub mod probe;
+pub mod raffles;
 pub mod receiver;
 pub mod reconcile;
 pub mod schedule;

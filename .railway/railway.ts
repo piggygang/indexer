@@ -212,7 +212,10 @@ export default defineRailway((ctx) => {
     build: {
       builder: "DOCKERFILE",
       dockerfilePath: "Dockerfile",
-      watchPatterns: ["services/ingester/**", ...COMMON],
+      // The image ships config/ whole (the Dockerfile copies it for this BIN),
+      // but the binary reads config/<cluster>/raffles.toml alone (PIG-149), so
+      // only that file is watched: a registry edit has nothing to redeploy here.
+      watchPatterns: ["services/ingester/**", "config/*/raffles.toml", ...COMMON],
     },
     healthcheck: "/health",
     healthcheckTimeout: 120,
@@ -283,7 +286,7 @@ export default defineRailway((ctx) => {
       builder: "DOCKERFILE",
       dockerfilePath: "Dockerfile",
       // config/** is watched here and not on api: the registry seed ships in
-      // the admin image only.
+      // the admin image (and the ingester's, which watches only raffles.toml).
       watchPatterns: ["services/admin/**", "config/**", ...COMMON],
     },
     // indexer-admin is a CLI with a required subcommand, so the image's default
