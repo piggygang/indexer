@@ -1870,6 +1870,12 @@ runs: no filter, no decoder, no task, and the spec is the one it was.
   is the only one running. Each delivery costs one `getTransaction`, and both
   paths make a no-op of what is recorded already. The inbox keeps retired rows
   for `WEBHOOK_RETAIN_DAYS` (30); past that it is the signature sweep's.
+
+  Reopening adds the events the log lacks and replaces none. If an earlier
+  reading missed an event with others after it, the log has the next one at its
+  index. The full reading contradicts that, so the writer refuses all of it and
+  logs a warning, and the event stays missing however recent the row is.
+  Replacing a signature's events is the signature sweep's too (PIG-120).
 - **What it does not do.** The reconcile's pipelines do not follow the program:
   an NFT's recovery walk passes only the raffles transactions that touched
   that NFT. Closing the program's own gaps is the signature sweep's job
