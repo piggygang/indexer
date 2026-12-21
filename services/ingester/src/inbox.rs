@@ -240,10 +240,11 @@ impl IngestSource for WebhookInbox {
                 let mut throttled = false;
                 let mut deferred = 0usize;
 
-                for row in rows {
+                for mut row in rows {
                     if throttled {
+                        // Not begun, so there is no attempt to refund.
                         if let Err(error) =
-                            webhook_inbox::defer(&pool, row.id, "helius rate limited").await
+                            webhook_inbox::release(&pool, &row, "helius rate limited").await
                         {
                             log::warn!("deferring {}: {error}", row.signature);
                         }
@@ -253,12 +254,23 @@ impl IngestSource for WebhookInbox {
                     if row.failed {
                         // The decoder drops failed transactions, so fetching one
                         // would spend a credit to learn nothing.
-                        if let Err(error) =
-                            webhook_inbox::mark_processed(&pool, row.id, None).await
-                        {
+                        if let Err(error) = webhook_inbox::mark_processed(&pool, row.id).await {
                             log::warn!("retiring failed {}: {error}", row.signature);
                         }
                         continue;
+                    }
+                    match webhook_inbox::begin(&pool, &mut row).await {
+                        Ok(true) => {}
+                        // This drain outlived its lease, and the row is
+                        // another's by now, or done.
+                        Ok(false) => continue,
+                        Err(error) => {
+                            log::warn!(
+                                "starting on {}: {error}; it waits out its lease",
+                                row.signature
+                            );
+                            continue;
+                        }
                     }
                     match das.get_transaction(&row.signature).await {
                         Ok(Some(transaction)) => {
@@ -294,7 +306,7 @@ impl IngestSource for WebhookInbox {
                                 )
                                 .await;
                             } else if let Err(error) =
-                                webhook_inbox::mark_processed(&pool, row.id, None).await
+                                webhook_inbox::mark_processed(&pool, row.id).await
                             {
                                 log::warn!("retiring {}: {error}", row.signature);
                             }
@@ -316,7 +328,7 @@ impl IngestSource for WebhookInbox {
                             // tries, so a row retired for this is lost.
                             throttled = true;
                             if let Err(e) =
-                                webhook_inbox::defer(&pool, row.id, &error.to_string()).await
+                                webhook_inbox::defer(&pool, &row, &error.to_string()).await
                             {
                                 log::warn!("deferring {}: {e}", row.signature);
                             }
@@ -342,6 +354,9 @@ impl IngestSource for WebhookInbox {
                 }
 
                 if drained || last_beat.elapsed() >= HEARTBEAT {
+                    // First, or a row nobody will settle any more would hold
+                    // the checkpoint below it for good.
+                    retire_spent(&pool, lease, config.webhook_max_attempts).await;
                     match checkpoint(&pool, grace, last_checkpoint, floor).await {
                         Some(slot) => {
                             last_checkpoint = Some(slot);
@@ -402,7 +417,7 @@ async fn retire_or_retry(
             row.signature,
             row.attempts
         );
-        if let Err(e) = webhook_inbox::release(pool, row.id, error).await {
+        if let Err(e) = webhook_inbox::release(pool, row, error).await {
             log::warn!("releasing {}: {e}", row.signature);
         }
     }
@@ -427,21 +442,41 @@ async fn retire_or_hold(
             row.signature,
             row.attempts
         );
-        if let Err(e) = webhook_inbox::hold(pool, row.id, reason).await {
+        if let Err(e) = webhook_inbox::hold(pool, row, reason).await {
             log::warn!("holding {}: {e}", row.signature);
         }
     }
 }
 
-/// Retires a row unsuccessfully, with why.
+/// Retires a row unsuccessfully, with why. An update that fails here leaves it
+/// to [`retire_spent`].
 async fn give_up(pool: &PgPool, row: &webhook_inbox::Claimed, error: &str) {
     log::error!(
         "giving up on {} after {} attempt(s): {error}",
         row.signature,
         row.attempts
     );
-    if let Err(e) = webhook_inbox::mark_processed(pool, row.id, Some(error)).await {
+    if let Err(e) = webhook_inbox::give_up(pool, row, error).await {
         log::warn!("retiring {}: {e}", row.signature);
+    }
+}
+
+/// Gives up on the rows whose last attempt nobody settled: the run ended at it,
+/// its process was killed, or the update that should have retired the row
+/// failed.
+async fn retire_spent(pool: &PgPool, lease: Duration, max_attempts: i16) {
+    match webhook_inbox::retire_spent(pool, lease, max_attempts).await {
+        Ok(rows) => {
+            for row in rows {
+                log::error!(
+                    "giving up on {} after {} attempt(s): {}",
+                    row.signature,
+                    row.attempts,
+                    row.last_error
+                );
+            }
+        }
+        Err(error) => log::warn!("retiring deliveries with no attempt left: {error}"),
     }
 }
 

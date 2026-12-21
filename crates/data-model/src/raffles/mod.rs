@@ -8,7 +8,8 @@
 //!   inserts nothing and applies nothing.
 //! - An event that is not in order is stored and flags its address;
 //!   [`rebuild`] and [`rebuild_dirty`] fold the address's events again, with
-//!   the same fold ([`fold`]), whatever order they arrived in.
+//!   the same fold ([`fold`]), whatever order they arrived in. They fold a
+//!   flagged address beside its writers, which wait only for the last step.
 //! - A config or registry event flags the mirror; [`mirror::replace`] writes
 //!   it from a read of the accounts.
 //!
@@ -93,6 +94,10 @@ pub struct Rebuilt {
     pub raffles: usize,
     /// Events with no raffle to belong to: a create that is still missing.
     pub orphans: usize,
+    /// The address is still flagged: an event that belongs among the ones
+    /// folded was stored while this ran, and the next rebuild places it. What
+    /// was folded stands.
+    pub flagged: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -119,6 +124,10 @@ pub enum RecordError {
 /// signature's `hashtext`: a collision only makes two signatures take turns.
 /// Transaction-scoped, so it cannot leak across a pooled connection.
 pub const SIGNATURE_LOCK_CLASS: i32 = 78;
+
+/// The advisory-lock class of an address's rebuilds (PIG-149), keyed the same
+/// way by the address.
+pub const REBUILD_LOCK_CLASS: i32 = 149;
 
 /// Writes `transaction`'s events and applies the new ones that are in order.
 pub async fn record(pool: &PgPool, transaction: &Transaction) -> Result<Recorded, RecordError> {
@@ -361,6 +370,10 @@ struct AddressState {
 
 /// Creates the addresses' rows where they are new and locks them, in address
 /// order.
+///
+/// `NO KEY`, because nobody changes the key and a rebuild that folds a create
+/// new to the projections holds the key share its foreign key takes on the
+/// address until it commits: a plain `FOR UPDATE` would wait for that.
 async fn lock(
     conn: &mut PgConnection,
     addresses: &[&str],
@@ -374,7 +387,7 @@ async fn lock(
     let rows: Vec<AddressRow> = sqlx::query_as(
         "SELECT address, applied_slot, dirty, orphan_events, unseen_raffle_slot \
            FROM raffle_addresses \
-          WHERE address = ANY($1::text[]) ORDER BY address FOR UPDATE",
+          WHERE address = ANY($1::text[]) ORDER BY address FOR NO KEY UPDATE",
     )
     .bind(addresses)
     .fetch_all(conn)
@@ -407,16 +420,170 @@ struct AddressRow {
 /// rows are deleted and derived from `raffle_events`, whatever order the
 /// events arrived in, and the address is no longer flagged. A raffle keeps
 /// its id; one whose create is no longer in the log is gone.
+///
+/// The fold is several statements an event, seconds for a raffle of a
+/// thousand claims, and a live lane behind one write waits as long as the
+/// write does. So a flagged address is folded beside its writers: they store
+/// their events there and apply none, which leaves its projection rows to this
+/// alone. It reads the log again for what came in meanwhile, and they wait only
+/// for the last of those readings. An event that belongs among the ones already
+/// folded cannot be added to them, and leaves the address flagged
+/// ([`Rebuilt::flagged`]).
+///
+/// The writers of an address that is *not* flagged apply their events, so they
+/// wait for the whole of it. A caller with no reason to rebuild one of those
+/// uses [`rebuild_flagged`].
 pub async fn rebuild(pool: &PgPool, address: &str) -> Result<Rebuilt, RecordError> {
     let mut tx = pool.begin().await?;
-    lock(&mut tx, &[address]).await?;
+    let flagged = take_turn(&mut tx, address).await?;
+    if !flagged {
+        lock(&mut tx, &[address]).await?;
+    }
+    refold(tx, address, !flagged).await
+}
 
+/// [`rebuild`] for an address that is still flagged when its turn comes:
+/// `None` if another rebuild, in this process or another, has folded it since
+/// the caller saw the flag.
+pub async fn rebuild_flagged(pool: &PgPool, address: &str) -> Result<Option<Rebuilt>, RecordError> {
+    let mut tx = pool.begin().await?;
+    if !take_turn(&mut tx, address).await? {
+        return Ok(None);
+    }
+    refold(tx, address, false).await.map(Some)
+}
+
+/// Waits for any other rebuild of `address`, and says whether it is flagged.
+/// Only a rebuild takes a flag back, so one that is set stays set from here to
+/// the end of the transaction, and every writer that comes by finds it.
+async fn take_turn(conn: &mut PgConnection, address: &str) -> sqlx::Result<bool> {
+    sqlx::query("SELECT pg_advisory_xact_lock($1, hashtext($2))")
+        .bind(REBUILD_LOCK_CLASS)
+        .bind(address)
+        .execute(&mut *conn)
+        .await?;
+    let flagged: Option<bool> =
+        sqlx::query_scalar("SELECT dirty FROM raffle_addresses WHERE address = $1")
+            .bind(address)
+            .fetch_optional(conn)
+            .await?;
+    Ok(flagged.unwrap_or(false))
+}
+
+/// A reading of the log that brings no more new events than this makes the next
+/// one the last, which the address's writers wait for: folding one takes a few
+/// milliseconds.
+const FEW: usize = 20;
+
+/// The rest of a rebuild, once nothing else writes the address's projection
+/// rows. `locked` says whether its writers wait already.
+async fn refold(
+    mut tx: sqlx::Transaction<'_, sqlx::Postgres>,
+    address: &str,
+    mut locked: bool,
+) -> Result<Rebuilt, RecordError> {
+    for table in [
+        "entry_ranges",
+        "entry_receipts",
+        "entry_positions",
+        "winners",
+    ] {
+        sqlx::query(&format!(
+            "DELETE FROM {table} \
+              WHERE raffle_id IN (SELECT id FROM raffles WHERE address = $1)"
+        ))
+        .bind(address)
+        .execute(&mut *tx)
+        .await?;
+    }
+
+    let mut known = Known::default();
+    let mut orphans = 0;
+    let mut log: Vec<(At, Event)> = Vec::new();
+    let mut came_in = usize::MAX;
+    let flagged = loop {
+        let now = read_log(&mut tx, address).await?;
+        // What came in since the last reading goes on from where the fold
+        // stopped, exactly as if it had been read with the rest, if all of it
+        // is of later slots: the fold takes the slots in order, and reads of
+        // the log only the slot it is at.
+        let newest = log.last().map(|(at, _)| at.slot);
+        let fits = now.starts_with(&log)
+            && now
+                .get(log.len())
+                .is_none_or(|(at, _)| Some(at.slot) > newest);
+        if !fits {
+            break true;
+        }
+        let more = now.len() - log.len();
+        orphans += fold_all(&mut tx, address, &now[log.len()..], &mut known).await?;
+        log = now;
+        if locked {
+            break false;
+        }
+        // Once a reading brings few, or no fewer than the one before it, the
+        // next is the last: the address's writers wait for that one, so the
+        // log stands still.
+        if more <= FEW || more >= came_in {
+            lock(&mut tx, &[address]).await?;
+            locked = true;
+        }
+        came_in = more;
+    };
+
+    // The creates folded, by their events: what the raffles kept are.
+    let (created_signatures, created_indexes): (Vec<&str>, Vec<i32>) = log
+        .iter()
+        .filter(|(_, event)| matches!(event, Event::RaffleCreated(_)))
+        .map(|(at, _)| (at.signature.as_str(), at.event_index))
+        .unzip();
+    sqlx::query(
+        "DELETE FROM raffles r WHERE address = $1 \
+            AND NOT EXISTS (SELECT 1 FROM unnest($2::text[], $3::integer[]) AS c (signature, index) \
+                             WHERE c.signature = r.created_signature \
+                               AND c.index = r.created_event_index)",
+    )
+    .bind(address)
+    .bind(&created_signatures)
+    .bind(&created_indexes)
+    .execute(&mut *tx)
+    .await?;
+
+    // Still flagged, it goes to the back of the queue: the clock, since
+    // `now()` is when this transaction began.
+    sqlx::query(
+        "UPDATE raffle_addresses SET \
+            applied_slot = GREATEST(applied_slot, $2), dirty = $5, \
+            flagged_at = CASE WHEN $5 THEN clock_timestamp() ELSE flagged_at END, \
+            orphan_events = $3, unseen_raffle_slot = $4, rebuilt_at = now() \
+          WHERE address = $1",
+    )
+    .bind(address)
+    .bind(log.last().map(|(at, _)| at.slot))
+    .bind(i32::try_from(orphans).unwrap_or(i32::MAX))
+    .bind(known.unseen_since)
+    .bind(flagged)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+
+    Ok(Rebuilt {
+        address: address.to_owned(),
+        events: log.len(),
+        raffles: known.instances.len(),
+        orphans,
+        flagged,
+    })
+}
+
+/// Every event of `address` in the log, in the order the fold takes them.
+async fn read_log(conn: &mut PgConnection, address: &str) -> Result<Vec<(At, Event)>, RecordError> {
     let rows: Vec<(String, i32, i64, DateTime<Utc>, String, Value)> = sqlx::query_as(
         "SELECT signature, event_index, slot, block_time, name, data \
            FROM raffle_events WHERE raffle = $1",
     )
     .bind(address)
-    .fetch_all(&mut *tx)
+    .fetch_all(conn)
     .await?;
     let mut events = Vec::with_capacity(rows.len());
     for (signature, index, slot, block_time, name, data) in rows {
@@ -443,69 +610,24 @@ pub async fn rebuild(pool: &PgPool, address: &str) -> Result<Rebuilt, RecordErro
             b.event_index,
         ))
     });
+    Ok(events)
+}
 
-    for table in [
-        "entry_ranges",
-        "entry_receipts",
-        "entry_positions",
-        "winners",
-    ] {
-        sqlx::query(&format!(
-            "DELETE FROM {table} \
-              WHERE raffle_id IN (SELECT id FROM raffles WHERE address = $1)"
-        ))
-        .bind(address)
-        .execute(&mut *tx)
-        .await?;
-    }
-
-    let mut known = Known::default();
-    // The creates replayed, by their events: what the raffles kept are.
-    let mut created_signatures = Vec::new();
-    let mut created_indexes = Vec::new();
+/// Folds `events`, in the order given, after what `known` already holds.
+/// Returns how many of them have no raffle to belong to.
+async fn fold_all(
+    conn: &mut PgConnection,
+    address: &str,
+    events: &[(At, Event)],
+    known: &mut Known,
+) -> sqlx::Result<usize> {
     let mut orphans = 0;
-    for (at, event) in &events {
-        if let Applied::Orphan = fold::apply(&mut tx, address, at, event, &mut known).await? {
+    for (at, event) in events {
+        if let Applied::Orphan = fold::apply(conn, address, at, event, known).await? {
             orphans += 1;
         }
-        if let Event::RaffleCreated(_) = event {
-            created_signatures.push(at.signature.clone());
-            created_indexes.push(at.event_index);
-        }
     }
-    sqlx::query(
-        "DELETE FROM raffles r WHERE address = $1 \
-            AND NOT EXISTS (SELECT 1 FROM unnest($2::text[], $3::integer[]) AS c (signature, index) \
-                             WHERE c.signature = r.created_signature \
-                               AND c.index = r.created_event_index)",
-    )
-    .bind(address)
-    .bind(&created_signatures)
-    .bind(&created_indexes)
-    .execute(&mut *tx)
-    .await?;
-
-    let newest = events.iter().map(|(at, _)| at.slot).max();
-    sqlx::query(
-        "UPDATE raffle_addresses SET \
-            applied_slot = GREATEST(applied_slot, $2), dirty = false, \
-            orphan_events = $3, unseen_raffle_slot = $4, rebuilt_at = now() \
-          WHERE address = $1",
-    )
-    .bind(address)
-    .bind(newest)
-    .bind(i32::try_from(orphans).unwrap_or(i32::MAX))
-    .bind(known.unseen_since)
-    .execute(&mut *tx)
-    .await?;
-    tx.commit().await?;
-
-    Ok(Rebuilt {
-        address: address.to_owned(),
-        events: events.len(),
-        raffles: known.instances.len(),
-        orphans,
-    })
+    Ok(orphans)
 }
 
 /// Up to `limit` addresses flagged for a rebuild and not in `except`, the
@@ -537,7 +659,7 @@ pub async fn rebuild_dirty(pool: &PgPool, limit: i64) -> Result<Vec<Rebuilt>, Re
     let addresses = dirty_addresses(pool, limit, &[]).await?;
     let mut rebuilt = Vec::with_capacity(addresses.len());
     for address in addresses {
-        rebuilt.push(rebuild(pool, &address).await?);
+        rebuilt.extend(rebuild_flagged(pool, &address).await?);
     }
     Ok(rebuilt)
 }

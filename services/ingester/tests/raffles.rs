@@ -20,7 +20,7 @@ use indexer_data_model::webhook_inbox::{self, Delivery};
 use indexer_data_model::PgPool;
 use indexer_ingest::decode::DecodeContext;
 use indexer_ingest::{IngestEvent, IngestSource, MockSource, RawPayload, TransactionUpdate};
-use indexer_ingester::consumer::{Consumer, Lane};
+use indexer_ingester::consumer::{supervise, Consumer, Lane};
 use indexer_ingester::inbox::WebhookInbox;
 use indexer_ingester::pipeline::{Pipeline, RafflesOutcome};
 use indexer_ingester::raffles::{self, Drained, Raffles};
@@ -593,12 +593,19 @@ async fn rpc(transactions: &[&Tx]) -> DasClient {
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move {
         while let Ok((mut stream, _)) = listener.accept().await {
-            let mut request = [0_u8; 8_192];
-            let read = stream.read(&mut request).await.unwrap_or(0);
-            let request: Value = String::from_utf8_lossy(&request[..read])
-                .split_once("\r\n\r\n")
-                .and_then(|(_, body)| serde_json::from_str(body).ok())
-                .unwrap_or(Value::Null);
+            // Until the body is whole: a read ends wherever a segment did.
+            let mut received = Vec::new();
+            let request: Value = loop {
+                let body = String::from_utf8_lossy(&received)
+                    .split_once("\r\n\r\n")
+                    .and_then(|(_, body)| serde_json::from_str(body).ok());
+                if let Some(body) = body {
+                    break body;
+                }
+                if stream.read_buf(&mut received).await.unwrap_or(0) == 0 {
+                    break Value::Null;
+                }
+            };
             let result = request["params"][0]
                 .as_str()
                 .filter(|_| request["method"] == "getTransaction")
@@ -627,6 +634,55 @@ fn consumer(pool: &PgPool, lane: Lane, source: Arc<dyn IngestSource>) -> Consume
         lane,
         raffles: Some(follower(PROGRAM)),
     }
+}
+
+/// The webhook lane whole, inbox and consumer, with these transactions filed for
+/// it, `attempts` to make at each and a second's lease.
+async fn webhook_lane(pool: &PgPool, transactions: &[&Tx], attempts: i16) -> Consumer {
+    let deliveries: Vec<Delivery> = transactions
+        .iter()
+        .map(|tx| Delivery {
+            signature: tx.signature.clone(),
+            slot: tx.slot as i64,
+            block_time: None,
+            failed: false,
+            body: json!({}),
+        })
+        .collect();
+    webhook_inbox::enqueue(pool, &deliveries).await.unwrap();
+    let config = IngestConfig {
+        transports: vec![Transport::Webhook],
+        webhook_poll_ms: 20,
+        webhook_batch: 10,
+        webhook_lease_secs: 1,
+        webhook_max_attempts: attempts,
+        webhook_grace_secs: 0,
+        webhook_retain_days: 30,
+    };
+    let inbox = WebhookInbox::new(pool.clone(), rpc(transactions).await, config);
+    consumer(pool, Lane::webhook(Cluster::Devnet), Arc::new(inbox))
+}
+
+/// Every delivery's signature, attempts and error, in slot order, once none is
+/// pending.
+async fn settled(pool: &PgPool) -> Vec<(String, i16, Option<String>)> {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let pending: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM webhook_inbox WHERE processed_at IS NULL")
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        if pending == 0 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{pending} still pending");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    sqlx::query_as("SELECT signature, attempts, last_error FROM webhook_inbox ORDER BY slot")
+        .fetch_all(pool)
+        .await
+        .unwrap()
 }
 
 // ---------------------------------------------------------------------------
@@ -868,49 +924,10 @@ async fn the_webhook_lane_delivers_again_what_was_not_written(pool: PgPool) {
     // Every try of the first delivery, and none of the second.
     fail_inserts(&pool, "raffle_events", TRIES).await;
     let (raffle, transfer) = (create(SLOT), another_programs_transfer(SLOT + 1));
-    let deliveries: Vec<Delivery> = [&raffle, &transfer]
-        .iter()
-        .map(|tx| Delivery {
-            signature: tx.signature.clone(),
-            slot: tx.slot as i64,
-            block_time: None,
-            failed: false,
-            body: json!({}),
-        })
-        .collect();
-    webhook_inbox::enqueue(&pool, &deliveries).await.unwrap();
-
-    let config = IngestConfig {
-        transports: vec![Transport::Webhook],
-        webhook_poll_ms: 20,
-        webhook_batch: 10,
-        webhook_lease_secs: 1,
-        webhook_max_attempts: 5,
-        webhook_grace_secs: 0,
-        webhook_retain_days: 30,
-    };
-    let das = rpc(&[&raffle, &transfer]).await;
-    let lane = consumer(
-        &pool,
-        Lane::webhook(Cluster::Devnet),
-        Arc::new(WebhookInbox::new(pool.clone(), das, config)),
-    );
+    let lane = webhook_lane(&pool, &[&raffle, &transfer], 5).await;
     let (stop, shutdown) = watch::channel(false);
     let run = tokio::spawn(async move { lane.run(shutdown).await });
-
-    let deadline = Instant::now() + Duration::from_secs(20);
-    loop {
-        let pending: i64 =
-            sqlx::query_scalar("SELECT count(*) FROM webhook_inbox WHERE processed_at IS NULL")
-                .fetch_one(&pool)
-                .await
-                .unwrap();
-        if pending == 0 {
-            break;
-        }
-        assert!(Instant::now() < deadline, "{pending} still pending");
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    let rows = settled(&pool).await;
     stop.send(true).unwrap();
     // One run took all of it: nothing here restarts a consumer that ended.
     let stats = run.await.unwrap().unwrap();
@@ -927,14 +944,36 @@ async fn the_webhook_lane_delivers_again_what_was_not_written(pool: PgPool) {
 
     assert_eq!(owner(&pool, asset).await, Some(pk(VAULT)));
     assert_eq!(total_entries(&pool).await, Some(0));
-    let rows: Vec<(String, i16, Option<String>)> =
-        sqlx::query_as("SELECT signature, attempts, last_error FROM webhook_inbox ORDER BY slot")
-            .fetch_all(&pool)
-            .await
-            .unwrap();
     assert_eq!(
         rows,
         [(raffle.signature, 2, None), (transfer.signature, 1, None)]
+    );
+}
+
+/// An NFT write that fails still ends the lane's run, in the middle of its
+/// batch. That charges the raffle behind it for nothing: with one attempt each,
+/// the transfer is given up on, and the restarted lane makes the raffle's.
+#[sqlx::test(migrations = "../../crates/data-model/migrations")]
+#[ignore = "needs DATABASE_URL"]
+async fn a_raffle_behind_a_failing_transfer_keeps_its_attempts(pool: PgPool) {
+    track_the_prize(&pool).await;
+    fail_inserts(&pool, "activity", i64::MAX).await;
+    let (transfer, raffle) = (another_programs_transfer(SLOT), create(SLOT + 1));
+    let lane = webhook_lane(&pool, &[&transfer, &raffle], 1).await;
+    let (stop, shutdown) = watch::channel(false);
+    let supervisor = tokio::spawn(supervise(lane, shutdown));
+    let rows = settled(&pool).await;
+    stop.send(true).unwrap();
+    supervisor.await.unwrap();
+
+    assert_eq!(total_entries(&pool).await, Some(0), "it is written");
+    let given_up = "no attempt left, and no worker on it".to_string();
+    assert_eq!(
+        rows,
+        [
+            (transfer.signature, 1, Some(given_up)),
+            (raffle.signature, 1, None)
+        ]
     );
 }
 
@@ -994,6 +1033,68 @@ async fn events_out_of_order_are_folded_by_a_rebuild(pool: PgPool) {
     assert_eq!(total_entries(&pool).await, Some(1));
     // Nothing is left for the next look.
     assert_eq!(raffles::drain(&pool).await, Drained::default());
+}
+
+/// An event that comes in late while its address is rebuilt flags it again,
+/// and nothing wakes the task for that: the look that is at it goes on until
+/// the address is folded with it.
+#[sqlx::test(migrations = "../../crates/data-model/migrations")]
+#[ignore = "needs DATABASE_URL"]
+async fn a_look_goes_on_until_a_late_event_is_folded(pool: PgPool) {
+    let pipeline = pipeline(&pool, "webhook", Some(follower(PROGRAM)));
+    let [create, claim, request, fulfill] = lifecycle();
+    for tx in [&claim, &create, &fulfill] {
+        pipeline.handle(&tx.fetched()).await.unwrap();
+    }
+
+    // Stops the fold at its claim while this transaction holds the lock.
+    for statement in [
+        "CREATE FUNCTION wait_there() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN PERFORM pg_advisory_xact_lock_shared(999, 0); RETURN NEW; END $$",
+        "CREATE TRIGGER wait_there BEFORE INSERT ON entry_positions \
+           FOR EACH ROW EXECUTE FUNCTION wait_there()",
+    ] {
+        sqlx::query(statement).execute(&pool).await.unwrap();
+    }
+    let mut gate = pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(999, 0)")
+        .execute(&mut *gate)
+        .await
+        .unwrap();
+    let look = tokio::spawn({
+        let pool = pool.clone();
+        async move { raffles::drain(&pool).await }
+    });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let waiting: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                WHERE datname = current_database() AND wait_event = 'advisory')",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        if waiting {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the rebuild never got there");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Older than the draw's fulfilment, which this look has read already.
+    let outcome = pipeline.handle(&request.fetched()).await.unwrap();
+    assert_eq!(outcome.raffles.deferred, 1);
+    gate.rollback().await.unwrap();
+
+    assert_eq!(
+        look.await.unwrap(),
+        Drained {
+            rebuilt: 2,
+            failed: 0
+        }
+    );
+    assert_eq!(dirty(&pool).await, Some(false));
+    assert_drawn(&pool, "webhook").await;
 }
 
 /// Addresses whose rebuild fails every time keep their place at the head of

@@ -148,8 +148,10 @@ mod tests {
     ///
     /// Both clusters say "not deployed" today, and both are pinned on purpose:
     /// a file that starts naming a program should change this test in the same
-    /// commit. When one does, assert `is_some()` and a non-zero slot here — the
-    /// address itself stays in `config/`, never in a test.
+    /// commit, and only once the check that comes first has passed (README,
+    /// "Turning the program on for a cluster"). When one does, assert
+    /// `is_some()` and a non-zero slot here — the address itself stays in
+    /// `config/`, never in a test.
     #[test]
     fn the_committed_files_are_valid_and_say_not_deployed() {
         for cluster in ["mainnet-beta", "devnet"] {
@@ -157,7 +159,8 @@ mod tests {
                 .unwrap_or_else(|e| panic!("config/{cluster}/raffles.toml: {e:#}"));
             assert_eq!(
                 program, None,
-                "{cluster} has the raffles program now: update this test with it"
+                "{cluster} has the raffles program now: once the check in README's \
+                 \"Turning the program on for a cluster\" has passed, update this test with it"
             );
         }
     }

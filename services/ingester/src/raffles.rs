@@ -25,7 +25,9 @@
 //!   [`rebuild_dirty`] runs it, woken by the write that flagged the address
 //!   and on a short tick besides. It is never on the consumer's path: a
 //!   rebuild refolds an address's whole log, and the WebSocket drops what a
-//!   stalled consumer cannot take.
+//!   stalled consumer cannot take. Nor does a live write wait for one: it
+//!   stores its event at an address being refolded and goes on
+//!   (`indexer_data_model::raffles::rebuild`).
 //!
 //! The reconcile's pipelines do not follow the program: closing a lane's gaps
 //! for it is the signature sweep's job (PIG-120), and an NFT's recovery walk
@@ -122,9 +124,8 @@ impl Raffles {
 /// besides, including once at start for whatever the last process left.
 ///
 /// One task per process, so its rebuilds never race each other. During a
-/// rolling deploy the old replica's task may rebuild the same address: the
-/// address lock makes the two take turns, and the second refolds the same log
-/// into the same rows.
+/// rolling deploy the old replica's task may be at the same address: the two
+/// take turns, and the second finds it done.
 pub async fn rebuild_dirty(pool: PgPool, wake: Arc<Notify>, mut shutdown: watch::Receiver<bool>) {
     let mut tick = tokio::time::interval(REBUILD_TICK);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -161,13 +162,16 @@ pub async fn rebuild_dirty(pool: PgPool, wake: Arc<Notify>, mut shutdown: watch:
 /// What one look did.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Drained {
+    /// Rebuilds done, a second one of an address included.
     pub rebuilt: usize,
     /// Rebuilds that failed: those addresses stay flagged.
     pub failed: usize,
 }
 
 /// One look: rebuilds every flagged address, the longest-waiting first, each
-/// in a transaction of its own.
+/// in a transaction of its own, until none it has not tried is left. One that
+/// is flagged again while it is rebuilt, by an event that came in late, takes
+/// its turn again behind the others.
 ///
 /// One that fails is logged and stays flagged for the next look, and this one
 /// goes on past it, however many there are — a failure here is a stored event
@@ -185,19 +189,27 @@ pub async fn drain(pool: &PgPool) -> Drained {
             }
         };
         // Every address listed is rebuilt here or not listed again, so a
-        // short batch is the end of them.
-        let last = (addresses.len() as i64) < REBUILD_BATCH;
+        // short batch is the end of them, unless one was flagged again.
+        let mut last = (addresses.len() as i64) < REBUILD_BATCH;
         for address in addresses {
-            match store::rebuild(pool, &address).await {
-                Ok(done) => {
+            match store::rebuild_flagged(pool, &address).await {
+                Ok(Some(done)) => {
                     rebuilt += 1;
+                    last &= !done.flagged;
                     log::info!(
-                        "raffles: rebuilt {address} from {} event(s): {} raffle(s), {} orphan(s)",
+                        "raffles: rebuilt {address} from {} event(s): {} raffle(s), {} orphan(s){}",
                         done.events,
                         done.raffles,
-                        done.orphans
+                        done.orphans,
+                        if done.flagged {
+                            "; another came in late, so once more"
+                        } else {
+                            ""
+                        }
                     );
                 }
+                // The old replica's task came first.
+                Ok(None) => {}
                 Err(error) => {
                     log::error!("raffles: rebuilding {address}: {error}; it stays flagged");
                     failed.push(address);

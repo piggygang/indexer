@@ -9,6 +9,13 @@
 //! ONLY on `SlotCheckpoint`, and that checkpoint means "no events with a lower
 //! slot will follow". [`watermark`] is what makes that claim true for a queue
 //! whose deliveries arrive unordered — see its doc.
+//!
+//! **A success settles a row whoever reports it; a failure only while its claim
+//! stands.** A worker that outlives its lease — the old container of a rolling
+//! deploy, stalled — may still be at a row another has claimed since. If it
+//! wrote the event, the row is done. If it failed, that says nothing about the
+//! attempt that took over: [`release`], [`hold`], [`defer`] and [`give_up`]
+//! change nothing then.
 
 use chrono::{DateTime, Utc};
 use sqlx::{FromRow, PgExecutor};
@@ -37,7 +44,20 @@ pub struct Claimed {
     pub slot: i64,
     pub block_time: Option<DateTime<Utc>>,
     pub failed: bool,
+    /// The attempts made at it, this claim's own included once [`begin`] has
+    /// counted it.
     pub attempts: i16,
+    /// When this claim was made, and so which claim it is: a row claimed again
+    /// carries another.
+    pub claimed_at: DateTime<Utc>,
+}
+
+/// A row given up on because nobody was left to: see [`retire_spent`].
+#[derive(Debug, Clone, PartialEq, Eq, FromRow)]
+pub struct Spent {
+    pub signature: String,
+    pub attempts: i16,
+    pub last_error: String,
 }
 
 /// Files a batch of deliveries. Returns how many were new.
@@ -84,7 +104,9 @@ pub async fn enqueue<'e>(exec: impl PgExecutor<'e>, deliveries: &[Delivery]) -> 
 ///   claimed but unprocessed. They become claimable again after `lease`.
 /// * **`attempts < max_attempts`** — a signature `getTransaction` never
 ///   returns would otherwise be re-claimed every lease forever *and* pin
-///   [`watermark`] forever, freezing the cursor behind one bad row.
+///   [`watermark`] forever, freezing the cursor behind one bad row. One that
+///   nobody retired at the cap is [`retire_spent`]'s. The claim is not an
+///   attempt yet: [`begin`] counts those.
 ///
 /// Claimed in arrival order (`id`), because slot order is not knowable until
 /// the backlog is drained; the caller sorts the batch by slot before
@@ -96,14 +118,14 @@ pub async fn claim<'e>(
     max_attempts: i16,
 ) -> sqlx::Result<Vec<Claimed>> {
     sqlx::query_as::<_, Claimed>(
-        "UPDATE webhook_inbox SET claimed_at = now(), attempts = attempts + 1 \
+        "UPDATE webhook_inbox SET claimed_at = now() \
           WHERE id IN ( \
             SELECT id FROM webhook_inbox \
              WHERE processed_at IS NULL \
                AND attempts < $3 \
                AND (claimed_at IS NULL OR claimed_at < now() - $2::interval) \
              ORDER BY id LIMIT $1 FOR UPDATE SKIP LOCKED) \
-        RETURNING id, signature, slot, block_time, failed, attempts",
+        RETURNING id, signature, slot, block_time, failed, attempts, claimed_at",
     )
     .bind(limit)
     .bind(lease)
@@ -112,33 +134,111 @@ pub async fn claim<'e>(
     .await
 }
 
-/// Retires a row. `error` retires it *unsuccessfully* — the row is done either
-/// way, because a row that is never done pins the watermark.
-pub async fn mark_processed<'e>(
-    exec: impl PgExecutor<'e>,
-    id: i64,
-    error: Option<&str>,
-) -> sqlx::Result<()> {
-    sqlx::query("UPDATE webhook_inbox SET processed_at = now(), last_error = $2 WHERE id = $1")
+/// Counts an attempt at `row`, which is about to be made, and says whether the
+/// claim still stands: `false` when the row is another worker's by now, or
+/// done, and there is nothing to attempt.
+///
+/// [`claim`] does not count it, because it takes a batch and a run can end in
+/// the middle of one: a write that fails ends it, and so does a kill. Counted
+/// there, a delivery that fails every time would spend the attempts of every
+/// row behind it in the batch, and [`retire_spent`] would give up on rows
+/// nobody had tried.
+pub async fn begin<'e>(exec: impl PgExecutor<'e>, row: &mut Claimed) -> sqlx::Result<bool> {
+    let attempts: Option<i16> = sqlx::query_scalar(
+        "UPDATE webhook_inbox SET attempts = attempts + 1 \
+          WHERE id = $1 AND claimed_at = $2 AND processed_at IS NULL \
+        RETURNING attempts",
+    )
+    .bind(row.id)
+    .bind(row.claimed_at)
+    .fetch_optional(exec)
+    .await?;
+    if let Some(attempts) = attempts {
+        row.attempts = attempts;
+    }
+    Ok(attempts.is_some())
+}
+
+/// Retires a row that was processed, whichever claim got it there.
+pub async fn mark_processed<'e>(exec: impl PgExecutor<'e>, id: i64) -> sqlx::Result<()> {
+    sqlx::query("UPDATE webhook_inbox SET processed_at = now(), last_error = NULL WHERE id = $1")
         .bind(id)
-        .bind(error)
         .execute(exec)
         .await?;
     Ok(())
+}
+
+/// Retires a row *unsuccessfully*, with why — the row is done either way,
+/// because a row that is never done pins the watermark.
+pub async fn give_up<'e>(
+    exec: impl PgExecutor<'e>,
+    row: &Claimed,
+    error: &str,
+) -> sqlx::Result<()> {
+    sqlx::query(
+        "UPDATE webhook_inbox SET processed_at = now(), last_error = $3 \
+          WHERE id = $1 AND claimed_at = $2 AND processed_at IS NULL",
+    )
+    .bind(row.id)
+    .bind(row.claimed_at)
+    .bind(error)
+    .execute(exec)
+    .await?;
+    Ok(())
+}
+
+/// Gives up on the rows no claim will take again and no worker will settle:
+/// their attempts are spent, and the claim that took the last one has outlived
+/// its lease.
+///
+/// [`claim`] passes a row over at the cap, so only the worker on its last
+/// attempt was going to retire it. If its run ended there, if it was killed, or
+/// if its own update failed, the row would stay pending for good: tried by
+/// nobody, not counted as given up on, and pinning [`watermark`]. `last_error`
+/// keeps what the attempts before it said. (A cap lowered below what a row has
+/// used leaves the same thing behind.)
+pub async fn retire_spent<'e>(
+    exec: impl PgExecutor<'e>,
+    lease: std::time::Duration,
+    max_attempts: i16,
+) -> sqlx::Result<Vec<Spent>> {
+    sqlx::query_as::<_, Spent>(
+        "UPDATE webhook_inbox \
+            SET processed_at = now(), \
+                last_error = concat_ws('; the last error: ', \
+                                       'no attempt left, and no worker on it', last_error) \
+          WHERE processed_at IS NULL \
+            AND attempts >= $2 \
+            AND (claimed_at IS NULL OR claimed_at < now() - $1::interval) \
+        RETURNING signature, attempts, last_error",
+    )
+    .bind(lease)
+    .bind(max_attempts)
+    .fetch_all(exec)
+    .await
 }
 
 /// Releases a claim without retiring the row, so the next poll re-claims it
 /// immediately instead of waiting out the lease.
 ///
 /// For the transient case — DAS was unreachable, the pool was exhausted. The
-/// `attempts` increment from [`claim`] stands, so a row that only ever fails
-/// still reaches the cap and retires.
-pub async fn release<'e>(exec: impl PgExecutor<'e>, id: i64, error: &str) -> sqlx::Result<()> {
-    sqlx::query("UPDATE webhook_inbox SET claimed_at = NULL, last_error = $2 WHERE id = $1")
-        .bind(id)
-        .bind(error)
-        .execute(exec)
-        .await?;
+/// attempt [`begin`] counted stands, so a row that only ever fails still
+/// reaches the cap and retires. And for a row not begun at all, which has none
+/// to give back.
+pub async fn release<'e>(
+    exec: impl PgExecutor<'e>,
+    row: &Claimed,
+    error: &str,
+) -> sqlx::Result<()> {
+    sqlx::query(
+        "UPDATE webhook_inbox SET claimed_at = NULL, last_error = $3 \
+          WHERE id = $1 AND claimed_at = $2 AND processed_at IS NULL",
+    )
+    .bind(row.id)
+    .bind(row.claimed_at)
+    .bind(error)
+    .execute(exec)
+    .await?;
     Ok(())
 }
 
@@ -149,32 +249,37 @@ pub async fn release<'e>(exec: impl PgExecutor<'e>, id: i64, error: &str) -> sql
 /// a row to the very next poll, and a database that needs a minute would then
 /// use up the attempt cap in seconds. The attempt stands here too, so a row
 /// that only ever fails still reaches the cap and retires.
-pub async fn hold<'e>(exec: impl PgExecutor<'e>, id: i64, error: &str) -> sqlx::Result<()> {
-    sqlx::query("UPDATE webhook_inbox SET last_error = $2 WHERE id = $1")
-        .bind(id)
-        .bind(error)
-        .execute(exec)
-        .await?;
+pub async fn hold<'e>(exec: impl PgExecutor<'e>, row: &Claimed, error: &str) -> sqlx::Result<()> {
+    sqlx::query(
+        "UPDATE webhook_inbox SET last_error = $3 \
+          WHERE id = $1 AND claimed_at = $2 AND processed_at IS NULL",
+    )
+    .bind(row.id)
+    .bind(row.claimed_at)
+    .bind(error)
+    .execute(exec)
+    .await?;
     Ok(())
 }
 
-/// Releases a claim *and refunds the attempt*, for a failure that says nothing
-/// about the row.
+/// Releases a claim *and refunds the attempt* [`begin`] counted, for a failure
+/// that says nothing about the row.
 ///
-/// [`release`] is for "this delivery failed": the `attempts` increment stands,
-/// so a row that only ever fails reaches the cap and retires. A rate limit is
-/// not that. Helius stops retrying a delivery after about three tries, so a
-/// row retired here is an event lost for good — and being throttled is the one
-/// failure guaranteed to hit every row in the batch equally, which would retire
-/// the whole backlog in `WEBHOOK_MAX_ATTEMPTS` polls. Refunding keeps the cap
-/// meaning "this signature is poison" rather than "Helius was busy".
-pub async fn defer<'e>(exec: impl PgExecutor<'e>, id: i64, error: &str) -> sqlx::Result<()> {
+/// [`release`] is for "this delivery failed": the attempt stands, so a row that
+/// only ever fails reaches the cap and retires. A rate limit is not that.
+/// Helius stops retrying a delivery after about three tries, so a row retired
+/// here is an event lost for good — and being throttled hits whichever row is
+/// next, so it would retire the backlog from the front, a row every
+/// `WEBHOOK_MAX_ATTEMPTS` polls. Refunding keeps the cap meaning "this
+/// signature is poison" rather than "Helius was busy".
+pub async fn defer<'e>(exec: impl PgExecutor<'e>, row: &Claimed, error: &str) -> sqlx::Result<()> {
     sqlx::query(
         "UPDATE webhook_inbox \
-         SET claimed_at = NULL, attempts = greatest(attempts - 1, 0), last_error = $2 \
-         WHERE id = $1",
+         SET claimed_at = NULL, attempts = greatest(attempts - 1, 0), last_error = $3 \
+         WHERE id = $1 AND claimed_at = $2 AND processed_at IS NULL",
     )
-    .bind(id)
+    .bind(row.id)
+    .bind(row.claimed_at)
     .bind(error)
     .execute(exec)
     .await?;

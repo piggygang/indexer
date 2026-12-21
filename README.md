@@ -634,12 +634,24 @@ addresses. `data-model::raffles_program` parses and validates it, and
 `cargo test` checks that each committed file is read on its own cluster and
 refused on every other.
 
-Turning the program on for a cluster is this file alone: fill it in, merge —
-the ingester watches it and redeploys — and, once the new ingester is the only
-one running, run `indexer-admin webhook` in that environment
-([Registering it](#registering-it)) so the webhook lane delivers the program
-too. In that order: an ingester that does not follow the program retires its
-deliveries unread ([why, and how to reopen them](#the-raffles-program-followed-live-pig-149)).
+**Turning the program on for a cluster**, in this order:
+
+1. **First, the check #27 left open.** The raffles writer has met an address
+   reused within one slot only in histories modelled on the program, never in
+   the program's own. So run the pinned program on a local validator through a
+   cleanup, a close and a new create at one address in one slot, and through an
+   address reused twice in one slot, and replay the resulting log through the
+   writer. No file names the program before that has passed.
+2. Fill the file in, and in the same commit change the test that says no
+   cluster has the program, `the_committed_files_are_valid_and_say_not_deployed`
+   in `crates/data-model/src/raffles_program.rs`: this cluster's file now loads
+   as `Some`, with a deploy slot above 0. The address stays in `config/`.
+3. Merge. The ingester and the admin both watch the file, and each redeploys on
+   its own. Wait until the new admin is up and the new ingester is the only one
+   running: one that does not follow the program retires its deliveries unread
+   ([why, and how to reopen them](#the-raffles-program-followed-live-pig-149)).
+4. Register the program with the webhook, after checking that the command names
+   it ([Registering it](#registering-it)).
 
 ## Data model
 
@@ -699,6 +711,14 @@ short:
   commutes within a slot (counts only grow, the state only moves forward,
   once-only events keep the first), and a slot's events are applied as they
   come in any order.
+- **A rebuild folds a flagged address beside its writers** (PIG-149). They
+  store their events there and apply none, so the address's rows are the
+  rebuild's alone. It reads the log again for what came in meanwhile and goes
+  on with that, and only for the last such reading, once one brought few, does
+  it lock the address and have them wait. An event that belongs among those
+  already folded leaves the address flagged, for the next rebuild. The writers
+  of an address that is *not* flagged do apply, so a rebuild of one has them
+  wait throughout; the ingester never asks for that.
 - **A raffle is the event that created it, not its address**: a closed
   raffle's address can hold a new raffle of the same creator and nonce, and
   one transaction can create several raffles. The closed one keeps its rows.
@@ -1804,10 +1824,13 @@ runs: no filter, no decoder, no task, and the spec is the one it was.
   event the writer cannot apply as it arrives is stored and flags its address,
   and `raffles::rebuild_dirty` refolds the address in a task of its own, woken
   by the write that flagged it and on a 10 s tick besides (which also picks up
-  what a stopped process left). A rebuild refolds the address's whole log, and
-  the WebSocket drops what a stalled consumer cannot take. Each look tries every
-  flagged address once: one that fails stays flagged for the next look and
-  holds up none behind it.
+  what a stopped process left). A rebuild refolds the address's whole log,
+  seconds for a raffle of a thousand claims, and **no live write waits for
+  one**: it stores its event and goes on, or twenty late claims in a row would
+  hold up everything behind them for twenty rebuilds. A look goes on until no
+  flagged address it has not tried is left: one that fails stays flagged for
+  the next look and holds up none behind it, and one flagged again while it was
+  rebuilt takes another turn.
 - **An ingester that does not follow the program retires its deliveries
   unread.** It finds nothing in them, as in any transaction that is not its own,
   and a retired row is not read again. So register the program only once the
@@ -1838,11 +1861,13 @@ runs: no filter, no decoder, no task, and the spec is the one it was.
 `services/ingester/tests/raffles.rs` drives a create, a claim and a draw
 through each lane's payload shape against Postgres, with the program's bytes
 written from the pinned IDL under synthetic keys, and a redelivery from the
-other lane, an out-of-order pair and the rebuild task's wake-up besides. Its
-failures are injected in Postgres: a raffles write that mends between two tries
-and one that never does, an NFT write failing beside a raffle's, the webhook
-lane whole (inbox and consumer) delivering one again while the transfer behind
-it goes through, and more stuck addresses than one listing holds.
+other lane, an out-of-order pair, an event that comes in late while its address
+is rebuilt and the rebuild task's wake-up besides. Its failures are injected in
+Postgres: a raffles write that mends between two tries and one that never does,
+an NFT write failing beside a raffle's, the webhook lane whole (inbox and
+consumer) delivering one again while the transfer behind it goes through, the
+same lane writing a raffle behind a transfer that never does, and more stuck
+addresses than one listing holds.
 
 ### First live run (2026-09-03/04, mainnet)
 
@@ -2381,6 +2406,19 @@ future index-form decoder would read instead of re-fetching.
 - **Claiming is `FOR UPDATE SKIP LOCKED` + a lease + an attempt cap** — for the
   rolling-deploy overlap, for crash recovery, and for the poison row that would
   otherwise be re-claimed forever *and* pin the watermark.
+- **An attempt is counted when it is made, not when its row is claimed**
+  (`begin`). A claim takes a batch, and an NFT write that fails ends the run in
+  the middle of it. Counted at the claim, one delivery that fails every time
+  would spend the attempts of everything behind it in the batch, untried.
+- **A row whose last attempt nobody settled is given up on**: the run ended at
+  it, its process was killed, or the update that should have retired it failed.
+  At the cap no claim takes it again, so once that claim's lease has run out the
+  drain retires it before its next checkpoint (`retire_spent`), with an error
+  `gave_up` counts.
+- **A failure settles a row only while its claim stands.** A worker that
+  outlived its lease may still be at a row another has claimed since, and its
+  failure says nothing about that attempt. Its success does settle the row: the
+  event is written, whoever wrote it.
 - **A row is retired when the consumer is done with it**, not when it was handed
   over. One it hands back keeps its claim, so the next try waits out the lease
   instead of spending the attempts in seconds on a database that needs a minute.
@@ -2451,6 +2489,17 @@ takes one. A missing file stops it before anything is written (`--delete`
 aside, which needs none). A registry with no tracked address is
 enough when the program is there — devnet's four collections are disabled
 placeholders — and a list with neither is refused.
+
+**Check which program it read before it writes.** `admin` and `ingester` deploy
+separately, and the file is in both images: an admin still on the image from
+before the program was turned on reads that image's valid `deployed = false`,
+and its sync leaves the program out, or takes it off the list again, with
+nothing failing. So run it with `--dry-run` first. The line
+`raffles <path> — program <id>` must name the id the ingester logged when it
+started (`raffles program: <id> …`), and not say `not deployed on this
+cluster`. After the sync, `--expect-unchanged` with the same line confirms what
+is registered. A sync that puts the program back brings only the deliveries to
+come: the program's transactions of the gap are the signature sweep's (PIG-120).
 
 Every Helius webhook mutation costs 100 credits **and rewrites the whole address
 list**, so it lists first, diffs, and writes nothing when nothing changed.

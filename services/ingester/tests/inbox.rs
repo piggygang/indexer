@@ -53,6 +53,9 @@ fn delivery(seed: u8, slot: i64, failed: bool) -> Delivery {
     }
 }
 
+/// Scripted for a signature, answers its `getTransaction` with an HTTP 429.
+const THROTTLED: Value = Value::Bool(false);
+
 /// A loopback JSON-RPC that answers `getTransaction` from a script and counts
 /// how many times it was asked — so "this path spent no credits" is assertable.
 struct FakeRpc {
@@ -71,19 +74,20 @@ impl FakeRpc {
             while let Ok((mut stream, _)) = listener.accept().await {
                 let (script, served) = (Arc::clone(&script), Arc::clone(&served));
                 tokio::spawn(async move {
+                    // One request per connection, read until its body is
+                    // whole: a read ends wherever a segment did.
                     let mut buffer = Vec::new();
-                    let mut chunk = [0u8; 8192];
-                    // One request per connection (reqwest sends Connection:
-                    // close is not guaranteed, but a single read of the head +
-                    // body is enough for these small bodies).
-                    if let Ok(read) = stream.read(&mut chunk).await {
-                        buffer.extend_from_slice(&chunk[..read]);
-                    }
-                    let body = String::from_utf8_lossy(&buffer);
-                    let request: Value = body
-                        .split_once("\r\n\r\n")
-                        .and_then(|(_, b)| serde_json::from_str(b).ok())
-                        .unwrap_or(Value::Null);
+                    let request: Value = loop {
+                        let body = String::from_utf8_lossy(&buffer)
+                            .split_once("\r\n\r\n")
+                            .and_then(|(_, b)| serde_json::from_str(b).ok());
+                        if let Some(body) = body {
+                            break body;
+                        }
+                        if stream.read_buf(&mut buffer).await.unwrap_or(0) == 0 {
+                            break Value::Null;
+                        }
+                    };
                     let result = if request["method"] == "getTransaction" {
                         served.fetch_add(1, Ordering::Relaxed);
                         let signature = request["params"][0].as_str().unwrap_or_default();
@@ -91,10 +95,15 @@ impl FakeRpc {
                     } else {
                         Value::Null
                     };
+                    let status = if result == THROTTLED {
+                        "429 Too Many Requests"
+                    } else {
+                        "200 OK"
+                    };
                     let payload =
                         json!({"jsonrpc": "2.0", "id": "indexer", "result": result}).to_string();
                     let response = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n\
                          Content-Length: {}\r\nConnection: close\r\n\r\n{payload}",
                         payload.len()
                     );
@@ -329,6 +338,103 @@ async fn a_poison_delivery_retires_at_the_cap(pool: PgPool) {
         last_error.is_some_and(|e| e.contains("null")),
         "and records why it was given up on"
     );
+}
+
+/// A delivery whose last attempt nobody settled, its process killed at it, is
+/// never claimed again. The drain gives up on it before it checkpoints: left
+/// pending, it would hold the cursor below it with nothing working on it.
+#[sqlx::test(migrations = "../../crates/data-model/migrations")]
+#[ignore = "needs DATABASE_URL"]
+async fn a_delivery_nobody_settled_stops_holding_the_cursor(pool: PgPool) {
+    let rpc = FakeRpc::start(BTreeMap::from([(sig(2), transaction(200))])).await;
+    webhook_inbox::enqueue(&pool, &[delivery(1, 100, false), delivery(2, 200, false)])
+        .await
+        .unwrap();
+    // Two attempts are the cap here, and the lease is a minute.
+    sqlx::query(
+        "UPDATE webhook_inbox SET attempts = 2, claimed_at = now() - interval '2 minutes' \
+          WHERE signature = $1",
+    )
+    .bind(sig(1))
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let source = WebhookInbox::new(pool.clone(), rpc.client(), config());
+    let mut stream = source.subscribe(spec(), ResumeFrom::Latest);
+    assert_eq!(next_transaction(&mut stream).await, sig(2));
+    let after = take(&mut stream, 1).await;
+    assert!(
+        matches!(&after[..], [IngestEvent::SlotCheckpoint(c)] if c.slot == 200),
+        "{after:?}"
+    );
+    assert_eq!(rpc.calls(), 1, "it is not tried again");
+    let (attempts, _, retired, error) = row(&pool, 1).await;
+    assert_eq!((attempts, retired), (2, true));
+    assert_eq!(
+        error.as_deref(),
+        Some("no attempt left, and no worker on it")
+    );
+}
+
+/// A drain that outlived its lease leaves alone what another has claimed since:
+/// it neither fetches the row again nor counts an attempt at it.
+#[sqlx::test(migrations = "../../crates/data-model/migrations")]
+#[ignore = "needs DATABASE_URL"]
+async fn a_drain_leaves_alone_what_another_has_claimed_since(pool: PgPool) {
+    let script = BTreeMap::from([(sig(1), transaction(100)), (sig(2), transaction(200))]);
+    let rpc = FakeRpc::start(script).await;
+    webhook_inbox::enqueue(&pool, &[delivery(1, 100, false), delivery(2, 200, false)])
+        .await
+        .unwrap();
+    let source = WebhookInbox::new(pool.clone(), rpc.client(), config());
+    let mut stream = source.subscribe(spec(), ResumeFrom::Latest);
+    assert_eq!(next_transaction(&mut stream).await, sig(1));
+    sqlx::query("UPDATE webhook_inbox SET claimed_at = now() WHERE signature = $1")
+        .bind(sig(2))
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let after = take(&mut stream, 1).await;
+    assert!(
+        matches!(&after[..], [IngestEvent::SlotCheckpoint(c)] if c.slot == 100),
+        "{after:?}"
+    );
+    assert_eq!(rpc.calls(), 1);
+    assert_eq!(row(&pool, 2).await, (0, true, false, None));
+}
+
+/// A rate limit ends the batch and costs no delivery an attempt: the one it hit
+/// gets its own back, and one behind it, not begun, keeps the count it had. A
+/// refund there would take back a real failure, on every throttled poll.
+#[sqlx::test(migrations = "../../crates/data-model/migrations")]
+#[ignore = "needs DATABASE_URL"]
+async fn a_throttled_drain_costs_no_delivery_an_attempt(pool: PgPool) {
+    let rpc = FakeRpc::start(BTreeMap::from([(sig(1), THROTTLED)])).await;
+    webhook_inbox::enqueue(&pool, &[delivery(1, 100, false), delivery(2, 200, false)])
+        .await
+        .unwrap();
+    sqlx::query("UPDATE webhook_inbox SET attempts = 1 WHERE signature = $1")
+        .bind(sig(2))
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let das = rpc.client().with_max_attempts(1);
+    let source = WebhookInbox::new(pool.clone(), das, config());
+    let mut stream = source.subscribe(spec(), ResumeFrom::Latest);
+    let events = take(&mut stream, 2).await;
+    assert!(
+        matches!(&events[1], IngestEvent::SlotCheckpoint(c) if c.slot == 99),
+        "{events:?}"
+    );
+    assert_eq!(rpc.calls(), 1, "nothing is asked for behind the first 429");
+    for (seed, attempts) in [(1, 0), (2, 1)] {
+        let (counted, claimed, retired, error) = row(&pool, seed).await;
+        assert_eq!((counted, claimed, retired), (attempts, false, false));
+        assert!(error.is_some(), "{seed} says why it waits");
+    }
 }
 
 /// The checkpoint invariant, end to end: with a row still pending, the drain

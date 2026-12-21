@@ -13,7 +13,9 @@ version = 1
 cluster = "mainnet-beta"
 deployed = false
 
-# Once it is deployed, say `deployed = true` and add both:
+# Once it is deployed, follow README.md, "Turning the program on for a cluster":
+# a check comes before this file, and a test changes with it. Then say
+# `deployed = true` and add both:
 #
 #   program_id = "<the program's address>"
 #   deploy_slot = <the slot of its FIRST deployment>
