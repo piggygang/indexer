@@ -19,6 +19,8 @@
 //! already runs in production, and leaves the decoder — the component that must
 //! not be destabilised — untouched.
 
+use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use indexer_config::IngestConfig;
@@ -58,12 +60,32 @@ pub struct WebhookInbox {
     /// of deliveries would otherwise consume the reconcile's whole budget.
     das: DasClient,
     config: IngestConfig,
+    /// The delivery the consumer is working on. One at a time: the stream is
+    /// not polled for the next until it is done with this one.
+    in_hand: Arc<Mutex<Option<InHand>>>,
+}
+
+struct InHand {
+    signature: String,
+    /// Why the consumer handed it back, if it did ([`IngestSource::redeliver`]).
+    handed_back: Option<String>,
 }
 
 impl WebhookInbox {
     pub fn new(pool: PgPool, das: DasClient, config: IngestConfig) -> Self {
-        Self { pool, das, config }
+        Self {
+            pool,
+            das,
+            config,
+            in_hand: Arc::default(),
+        }
     }
+}
+
+/// Nothing panics while holding it, and a value that is only ever replaced
+/// whole has no broken state to inherit.
+fn lock(in_hand: &Mutex<Option<InHand>>) -> MutexGuard<'_, Option<InHand>> {
+    in_hand.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Why this spec cannot be served by a Helius webhook, if it cannot.
@@ -71,26 +93,49 @@ impl WebhookInbox {
 /// Mirrors `ws::unsupported`, and for the same reason: an uncompilable spec is
 /// a configuration error, and the trait says that is one of the few terminal
 /// failures rather than something to retry forever.
+///
+/// Too many addresses is not one: see [`too_many`].
 pub fn unsupported(spec: &SubscriptionSpec) -> Option<String> {
     if !spec.accounts.is_empty() {
         return Some("webhooks have no accountSubscribe equivalent".into());
     }
-    let addresses: usize = spec
+    None
+}
+
+/// How many addresses the spec names, if one webhook cannot hold them.
+///
+/// Nothing for this lane to stop over. The list is Helius's to hold and
+/// `indexer-admin webhook`'s to write, which refuses one this long: what is
+/// registered stays registered, and what it delivers is still to be drained.
+/// Refusing here would trade the addresses past the limit for all of them.
+///
+/// Each address counts once, as that command registers them: a webhook has one
+/// list, so an address two filters name — the raffles program, were it tracked
+/// as well — takes one place in it.
+fn too_many(spec: &SubscriptionSpec) -> Option<usize> {
+    let addresses: BTreeSet<&str> = spec
         .transactions
         .values()
-        .map(|f| f.account_include.len())
-        .sum();
-    if addresses > MAX_ADDRESSES {
-        return Some(format!(
-            "{addresses} addresses exceeds the webhook limit of {MAX_ADDRESSES}"
-        ));
-    }
-    None
+        .flat_map(|f| f.account_include.iter().map(String::as_str))
+        .collect();
+    (addresses.len() > MAX_ADDRESSES).then_some(addresses.len())
 }
 
 impl IngestSource for WebhookInbox {
     fn name(&self) -> &'static str {
         NAME
+    }
+
+    /// The row is the copy: it stays in the table and is delivered again once
+    /// its lease runs out, up to the attempt cap.
+    fn redeliver(&self, signature: &str, reason: &str) -> bool {
+        match lock(&self.in_hand).as_mut() {
+            Some(delivery) if delivery.signature == signature => {
+                delivery.handed_back = Some(reason.to_owned());
+                true
+            }
+            _ => false,
+        }
     }
 
     fn subscribe(
@@ -101,20 +146,31 @@ impl IngestSource for WebhookInbox {
         let pool = self.pool.clone();
         let das = self.das.clone();
         let config = self.config.clone();
+        let in_hand = Arc::clone(&self.in_hand);
 
         Box::pin(async_stream::stream! {
             let grace = Duration::from_secs(config.webhook_grace_secs);
             let lease = Duration::from_secs(config.webhook_lease_secs);
             let poll = Duration::from_millis(config.webhook_poll_ms);
+            let cap = config.webhook_max_attempts;
             let retain = Duration::from_secs(u64::from(config.webhook_retain_days) * 86_400);
 
-            // Bound before the `if let`: an `if let` scrutinee's temporaries
-            // live to the end of its block, and a `watch::Ref` held across the
-            // `yield` below would make the whole stream `!Send`.
-            let unsupported_reason = unsupported(&spec.borrow_and_update().clone());
+            // Read in a block of its own: a `watch::Ref` held across a `yield`
+            // below would make the whole stream `!Send`.
+            let (unsupported_reason, too_many) = {
+                let spec = spec.borrow_and_update();
+                (unsupported(&spec), too_many(&spec))
+            };
             if let Some(reason) = unsupported_reason {
                 yield Err(indexer_ingest::IngestError::UnsupportedSpec(reason));
                 return;
+            }
+            if let Some(count) = too_many {
+                log::error!(
+                    "{count} addresses to watch, and one webhook holds {MAX_ADDRESSES}: \
+                     `indexer-admin webhook` refuses the list, so this lane drains only what \
+                     the registered one delivers"
+                );
             }
 
             // Probe the table before claiming to be connected. Retried, because
@@ -164,14 +220,7 @@ impl IngestSource for WebhookInbox {
                     yield Ok(IngestEvent::Status(StreamStatus::Resubscribed));
                 }
 
-                let claimed = match webhook_inbox::claim(
-                    &pool,
-                    config.webhook_batch,
-                    lease,
-                    config.webhook_max_attempts,
-                )
-                .await
-                {
+                let claimed = match webhook_inbox::claim(&pool, config.webhook_batch, lease).await {
                     Ok(rows) => rows,
                     Err(error) => {
                         // Transient by assumption. `Err` on the stream is
@@ -201,10 +250,10 @@ impl IngestSource for WebhookInbox {
                 let mut throttled = false;
                 let mut deferred = 0usize;
 
-                for row in rows {
+                for mut row in rows {
                     if throttled {
                         if let Err(error) =
-                            webhook_inbox::defer(&pool, row.id, "helius rate limited").await
+                            webhook_inbox::release(&pool, &row, "helius rate limited").await
                         {
                             log::warn!("deferring {}: {error}", row.signature);
                         }
@@ -214,19 +263,61 @@ impl IngestSource for WebhookInbox {
                     if row.failed {
                         // The decoder drops failed transactions, so fetching one
                         // would spend a credit to learn nothing.
-                        if let Err(error) =
-                            webhook_inbox::mark_processed(&pool, row.id, None).await
-                        {
+                        if let Err(error) = webhook_inbox::mark_processed(&pool, row.id).await {
                             log::warn!("retiring failed {}: {error}", row.signature);
                         }
                         continue;
                     }
-                    match das.get_transaction(&row.signature).await {
+                    let fetched = match das.get_transaction(&row.signature).await {
+                        Err(error) if error.is_rate_limited() => {
+                            // Stop the batch here. Draining on through a rate
+                            // limit at one poll per second is how a throttled
+                            // drain retires a whole backlog of real events:
+                            // Helius gives up redelivering after about three
+                            // tries, so a row retired for this is lost.
+                            throttled = true;
+                            if let Err(e) =
+                                webhook_inbox::release(&pool, &row, &error.to_string()).await
+                            {
+                                log::warn!("deferring {}: {e}", row.signature);
+                            }
+                            deferred += 1;
+                            continue;
+                        }
+                        fetched => fetched,
+                    };
+                    // Over, whatever came of it, and only now is it an attempt.
+                    match webhook_inbox::count_attempt(&pool, &mut row, cap, lease).await {
+                        Ok(true) => {}
+                        // This drain outlived its lease, and the row is
+                        // another's by now, or done.
+                        Ok(false) => continue,
+                        Err(error) => {
+                            log::warn!(
+                                "counting an attempt at {}: {error}; it waits out its lease",
+                                row.signature
+                            );
+                            continue;
+                        }
+                    }
+                    match fetched {
                         Ok(Some(transaction)) => {
                             let slot = transaction
                                 .get("slot")
                                 .and_then(Value::as_i64)
                                 .unwrap_or(row.slot);
+                            if row.attempts > cap {
+                                log::warn!(
+                                    "last attempt at {} (attempt {}): given up on unless it is \
+                                     written now",
+                                    row.signature,
+                                    row.attempts
+                                );
+                            }
+                            *lock(&in_hand) = Some(InHand {
+                                signature: row.signature.clone(),
+                                handed_back: None,
+                            });
                             yield Ok(IngestEvent::Transaction(TransactionUpdate {
                                 // A webhook names a webhook, not a spec entry.
                                 filters: Vec::new(),
@@ -238,43 +329,24 @@ impl IngestSource for WebhookInbox {
                                 account_keys: Vec::new(),
                                 raw: RawPayload::Json(transaction),
                             }));
-                            if let Err(error) =
-                                webhook_inbox::mark_processed(&pool, row.id, None).await
+                            // Polled again, so the consumer is done with it:
+                            // whatever it had to say of it has been said.
+                            let handed_back =
+                                lock(&in_hand).take().and_then(|delivery| delivery.handed_back);
+                            if let Some(reason) = handed_back {
+                                retire_or_hold(&pool, &row, cap, &reason).await;
+                            } else if let Err(error) =
+                                webhook_inbox::mark_processed(&pool, row.id).await
                             {
                                 log::warn!("retiring {}: {error}", row.signature);
                             }
                         }
                         Ok(None) => {
-                            retire_or_retry(
-                                &pool,
-                                &row,
-                                config.webhook_max_attempts,
-                                "getTransaction returned null",
-                            )
-                            .await;
-                        }
-                        Err(error) if error.is_rate_limited() => {
-                            // Stop the batch here. Draining on through a rate
-                            // limit at one poll per second is how a throttled
-                            // drain retires a whole backlog of real events:
-                            // Helius gives up redelivering after about three
-                            // tries, so a row retired for this is lost.
-                            throttled = true;
-                            if let Err(e) =
-                                webhook_inbox::defer(&pool, row.id, &error.to_string()).await
-                            {
-                                log::warn!("deferring {}: {e}", row.signature);
-                            }
-                            deferred += 1;
+                            retire_or_retry(&pool, &row, cap, "getTransaction returned null")
+                                .await;
                         }
                         Err(error) => {
-                            retire_or_retry(
-                                &pool,
-                                &row,
-                                config.webhook_max_attempts,
-                                &error.to_string(),
-                            )
-                            .await;
+                            retire_or_retry(&pool, &row, cap, &error.to_string()).await;
                         }
                     }
                 }
@@ -340,23 +412,54 @@ async fn retire_or_retry(
     error: &str,
 ) {
     if row.attempts >= max_attempts {
-        log::error!(
-            "giving up on {} after {} attempt(s): {error}",
-            row.signature,
-            row.attempts
-        );
-        if let Err(e) = webhook_inbox::mark_processed(pool, row.id, Some(error)).await {
-            log::warn!("retiring {}: {e}", row.signature);
-        }
+        give_up(pool, row, error).await;
     } else {
         log::warn!(
             "fetching {} (attempt {}): {error}",
             row.signature,
             row.attempts
         );
-        if let Err(e) = webhook_inbox::release(pool, row.id, error).await {
+        if let Err(e) = webhook_inbox::release(pool, row, error).await {
             log::warn!("releasing {}: {e}", row.signature);
         }
+    }
+}
+
+/// The same for a delivery the consumer handed back: retired at the attempt
+/// cap, and until then held for its lease rather than released for the next
+/// poll. It was fetched, and what failed is a write on this side, which a
+/// second is little time to mend.
+async fn retire_or_hold(
+    pool: &PgPool,
+    row: &webhook_inbox::Claimed,
+    max_attempts: i16,
+    reason: &str,
+) {
+    if row.attempts >= max_attempts {
+        give_up(pool, row, reason).await;
+    } else {
+        log::warn!(
+            "{} was handed back (attempt {}): {reason}; it is delivered again when its lease \
+             runs out",
+            row.signature,
+            row.attempts
+        );
+        if let Err(e) = webhook_inbox::hold(pool, row, reason).await {
+            log::warn!("holding {}: {e}", row.signature);
+        }
+    }
+}
+
+/// Retires a row unsuccessfully, with why. An update that fails here leaves it
+/// another attempt, or, past the cap, settled already.
+async fn give_up(pool: &PgPool, row: &webhook_inbox::Claimed, error: &str) {
+    log::error!(
+        "giving up on {} after {} attempt(s): {error}",
+        row.signature,
+        row.attempts
+    );
+    if let Err(e) = webhook_inbox::give_up(pool, row, error).await {
+        log::warn!("retiring {}: {e}", row.signature);
     }
 }
 
@@ -398,6 +501,7 @@ async fn checkpoint(pool: &PgPool, grace: Duration, last: Option<i64>, floor: i6
 mod tests {
     use super::*;
     use indexer_data_model::webhook_inbox::Delivery;
+    use indexer_ingest::TransactionFilter;
 
     /// In-module rather than in `tests/`, because the property worth pinning
     /// is `checkpoint`'s own filter and that is private. Driving it through
@@ -408,6 +512,30 @@ mod tests {
 
     fn sig(seed: u8) -> String {
         bs58::encode([seed; 64]).into_string()
+    }
+
+    /// The limit is on the one list a webhook has, so an address that two
+    /// filters name counts once, as `indexer-admin webhook` counts it.
+    #[test]
+    fn an_address_in_two_filters_counts_once_towards_the_limit() {
+        let spec = |tracked: usize, raffles: &str| {
+            let filter = |account_include| TransactionFilter {
+                account_include,
+                ..TransactionFilter::default()
+            };
+            let mut spec = SubscriptionSpec::default();
+            spec.transactions.insert(
+                "tracked".into(),
+                filter((0..tracked).map(|i| i.to_string()).collect()),
+            );
+            spec.transactions
+                .insert("raffles".into(), filter(vec![raffles.into()]));
+            spec
+        };
+        assert_eq!(too_many(&spec(MAX_ADDRESSES, "0")), None);
+        assert_eq!(too_many(&spec(MAX_ADDRESSES - 1, "another")), None);
+        let more = Some(MAX_ADDRESSES + 1);
+        assert_eq!(too_many(&spec(MAX_ADDRESSES, "another")), more);
     }
 
     /// The regression, stated as a table.

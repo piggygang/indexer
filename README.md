@@ -112,7 +112,9 @@ authority-check/
 
 `services/ingester` (ALG-623) is the third binary. The `api` service deliberately does not watch `config/**` or
 `services/admin/**` — neither is part of the API image. The `admin` service
-watches both, because the registry seed ships inside *its* image.
+watches both, because the registry seed ships inside *its* image. The ingester
+watches `config/*/raffles.toml` alone: `config/` ships in its image too, and
+that is the one file it reads (PIG-149).
 
 ### The ingest abstraction
 
@@ -136,6 +138,10 @@ contracts:
   adding a collection to the registry updates subscriptions without restart.
 - **Errors are terminal.** `Ok` = data, `Status` = telemetry, `Err` = dead
   stream; restart policy belongs to the service, not the adapter.
+- **Unfinished work is handed back.** A consumer that could not finish with a
+  transaction, for a reason that is no reason to end the stream, calls
+  `redeliver` before it polls again. A transport that keeps a copy (the webhook
+  inbox) delivers it again later; one that keeps none (the WebSocket) says so.
 
 `crates/ingest/tests/consumer_loop.rs` proves the crash/resume/redelivery
 semantics against the mock through the public trait.
@@ -183,7 +189,7 @@ cargo run -p indexer-admin -- seed --expect-unchanged   # the seed is a no-op th
 | `HELIUS_WEBHOOK_SECRET` | ingester (with `webhook`), `admin webhook` | — | the **whole** `Authorization` header value Helius echoes on every delivery, set as the webhook's `authHeader` and compared verbatim. Helius offers no HMAC or signature scheme, so this is the entire authenticity check. On Railway, `admin` reads the ingester's by reference |
 | `WEBHOOK_URL` | `admin webhook` | — | the public HTTPS endpoint to register. Registration only — the receiver never reads it |
 | `HELIUS_WEBHOOK_API` | `admin webhook` | — | the management API host, `https://api-mainnet.helius-rpc.com` **on every cluster**: Helius manages webhooks per account and puts a webhook's cluster in its type (`raw` / `rawDevnet`, derived from `SOLANA_CLUSTER`), and `api-devnet` answers 404 for `/v0/webhooks`. So it is the one endpoint whose host is not checked against the cluster. No default (it had one until PIG-113). Helius's docs and their own SDK disagree on the host — this is the SDK's |
-| `WEBHOOK_POLL_MS` / `WEBHOOK_BATCH` / `WEBHOOK_LEASE_SECS` / `WEBHOOK_MAX_ATTEMPTS` / `WEBHOOK_GRACE_SECS` / `WEBHOOK_RETAIN_DAYS` | no | `1000` / `50` / `60` / `5` / `120` / `30` | drain pacing. `RETAIN_DAYS` must outlast a dual-run evaluation window — `coverage()` reads those rows |
+| `WEBHOOK_POLL_MS` / `WEBHOOK_BATCH` / `WEBHOOK_LEASE_SECS` / `WEBHOOK_MAX_ATTEMPTS` / `WEBHOOK_GRACE_SECS` / `WEBHOOK_RETAIN_DAYS` | no | `1000` / `50` / `60` / `5` / `120` / `30` | drain pacing. A delivery that fails at its `MAX_ATTEMPTS`th attempt or later is given up on; lowering the cap gives up on nothing by itself. `RETAIN_DAYS` must outlast a dual-run evaluation window — `coverage()` reads those rows |
 | `RECONCILE_TIP_INTERVAL_SECS` | no | `30` | ingester only: the tip probe — one `searchAssets` per collection filter, newest-acted-on first. This is the freshness knob; `0` disables it and leaves the hourly sweep as the only correction |
 | `RECONCILE_INTERVAL_SECS` | no | `3600` | ingester only: the periodic state sweep (ALG-624), and with it the read of every unburned mint's supply that finds the burns DAS does not flag (PIG-343). A connect lowers it to `RECONNECT_FLOOR` (600 s) for one run rather than bypassing it. `0` disables the sweep **and** the deep pass outright — there is no longer a separate on-`Connected` reconcile for it to leave behind |
 | `RECONCILE_DEEP_INTERVAL_SECS` | no | `604800` | ingester only: the weekly deep pass — supply, burned assets, attribute changes |
@@ -619,11 +625,45 @@ the floor a cold-start replay walks back to (PIG-159).
 
 Both files say `deployed = false` today. Mainnet gets its program id at launch
 (PIG-67); devnet's address is already decided, but no account existed there on
-2026-11-15. **Nothing reads the file at run time yet**:
-`data-model::raffles_program` parses and validates it, `cargo test` checks both
-committed files, and its first reader is the ingester's raffles
-subscription (PIG-149), which hands the program id to the decoder that the
-raffles projection (PIG-78, below) writes through.
+2026-11-15. **Two binaries read it**, both at `config/<SOLANA_CLUSTER>/raffles.toml`
+relative to their working directory (`/app` in the image), which is why the
+file ships in both images: the ingester at boot, which follows the program
+where it is deployed ([Live pipeline](#the-raffles-program-followed-live-pig-149)),
+and `indexer-admin webhook`, which registers it with Helius beside the tracked
+addresses. `data-model::raffles_program` parses and validates it, and
+`cargo test` checks that each committed file is read on its own cluster and
+refused on every other.
+
+**Turning the program on for a cluster**, in this order:
+
+1. **First, the check #27 left open.** The raffles writer has met an address
+   reused within one slot only in histories modelled on the program, never in
+   the program's own. So run the pinned program on a local validator through a
+   cleanup, a close and a new create at one address in one slot, and through an
+   address reused twice in one slot, and replay the resulting log through the
+   writer. No file names the program before that has passed.
+2. Fill the file in, and in the same commit change the test that says no
+   cluster has the program, `the_committed_files_are_valid_and_say_not_deployed`
+   in `crates/data-model/src/raffles_program.rs`: this cluster's file now loads
+   as `Some`, with a deploy slot above 0. The address stays in `config/`.
+3. Merge. The ingester and the admin both watch the file, and each redeploys on
+   its own. Wait until the new admin is up and the new ingester is the only one
+   running: one that does not follow the program retires its deliveries unread
+   ([why, and how to reopen them](#the-raffles-program-followed-live-pig-149)).
+4. Register the program with the webhook, after checking that the command names
+   it ([Registering it](#registering-it)).
+5. Reopen what the older ingester retired unread since the program was deployed:
+   a transaction of the program that names a tracked NFT was delivered before
+   step 4 too, for the NFT. It is [the statement for a
+   rollback](#the-raffles-program-followed-live-pig-149), with the time of the
+   deployment.
+
+**Do all of it before the first raffle is created.** The program's other
+transactions from before step 4 were never delivered, so nothing here brings
+them in: reading the program's history, from `deploy_slot` on, is
+`backfill-raffles`' job (PIG-159), which is still to come. Until then a raffle
+created too early is missing from the log, and every later event of it waits for
+its create.
 
 ## Data model
 
@@ -683,6 +723,14 @@ short:
   commutes within a slot (counts only grow, the state only moves forward,
   once-only events keep the first), and a slot's events are applied as they
   come in any order.
+- **A rebuild folds a flagged address beside its writers** (PIG-149). They
+  store their events there and apply none, so the address's rows are the
+  rebuild's alone. It reads the log again for what came in meanwhile and goes
+  on with that, and only for the last such reading, once one brought few, does
+  it lock the address and have them wait. An event that belongs among those
+  already folded leaves the address flagged, for the next rebuild. The writers
+  of an address that is *not* flagged do apply, so a rebuild of one has them
+  wait throughout; the ingester never asks for that.
 - **A raffle is the event that created it, not its address**: a closed
   raffle's address can hold a new raffle of the same creator and nonce, and
   one transaction can create several raffles. The closed one keeps its rows.
@@ -693,9 +741,10 @@ short:
   folded** — two changes in one slot do not commute. Their events flag
   `raffle_mirror`, and `raffles::mirror::replace` writes all three from one
   read of the accounts, refusing a read older than the event that flagged
-  it. The read itself (account layouts, `getProgramAccounts` with
-  `minContextSlot`) and the scheduler that runs it and `rebuild_dirty` come
-  with the subscription (PIG-149).
+  it. The ingester runs `rebuild_dirty` as events arrive (PIG-149); the read
+  itself (account layouts, `getProgramAccounts` with `minContextSlot`) and
+  the job that runs it are still to come, and until then `raffle_mirror`
+  stays flagged and the three tables stay empty.
 - **"Ended" is not stored**: `raffles::phase` derives it from `end_ts` for an
   Active raffle. Nothing here writes `ingest_state`.
 
@@ -727,7 +776,10 @@ unfiltered counts and a materialized `facet_counts`.
 Railway, project config in `.railway/railway.ts` (Infrastructure-as-Code).
 Flow: push to `main` → GitHub Actions CI → Railway (**Wait for CI** enabled)
 builds the Dockerfile → `/health` must return 200 → traffic cutover. Rollback:
-`git revert` + push, or dashboard → previous deployment → Redeploy.
+`git revert` + push, or dashboard → previous deployment → Redeploy. One that
+takes the ingester back to a version that does not follow the raffles program
+leaves webhook deliveries to reopen once it is forward again:
+[the statement](#the-raffles-program-followed-live-pig-149).
 
 ### Environments (PIG-116)
 
@@ -827,13 +879,15 @@ domain**: with `healthcheckPath` unset a deployment goes Active as soon as the
 container starts, which is exactly what a service that never binds `$PORT`
 needs. It costs roughly $0.15–$0.25/month idle.
 
-`config/` ships in the **admin image only** — the builder stages it behind a
-`${BIN}` check and the runtime overlays `/app/dist` onto `/app`, so the api
-image stays config-free. It ships whole, both cluster directories: the same
-image serves every environment and `SOLANA_CLUSTER` picks its own. CI asserts
-the `${BIN}` literal still matches `services/admin/Cargo.toml`, because a
-package rename would otherwise produce a green build whose `seed` fails only at
-run time.
+`config/` ships in the **admin and ingester images** — the builder stages it
+behind a `${BIN}` check and the runtime overlays `/app/dist` onto `/app`, so the
+api image stays config-free. The ingester reads `raffles.toml` from it at boot
+(PIG-149), and its `watchPatterns` name `config/*/raffles.toml` alone, so a
+registry edit redeploys `admin` and not the ingester. It ships whole, both
+cluster directories: the same image serves every environment and
+`SOLANA_CLUSTER` picks its own. CI asserts both `${BIN}` literals still match
+their `Cargo.toml`, because a package rename would otherwise produce a green
+build whose `seed` — or whose ingester boot — fails only at run time.
 
 ### Infrastructure-as-Code
 
@@ -1738,6 +1792,109 @@ durable in `ingest_state`, whose `updated_at` moves on every checkpoint even
 when the slot does not — so `now() - updated_at > 2 min` is an external
 "wedged" predicate for ALG-628.
 
+### The raffles program, followed live (PIG-149)
+
+Where a cluster's `raffles.toml` names the program, the ingester follows it
+too: every event `indexer-raffles` decodes goes to the raffles projection
+([Raffles](#raffles-pig-78)) as its transaction arrives, on either lane. Where
+the file says `deployed = false` — mainnet-beta, until PIG-67 — none of it
+runs: no filter, no decoder, no task, and the spec is the one it was.
+
+- **The program is a filter of its own.** The WebSocket spec gains `raffles`,
+  `accountInclude = [program id]`, beside the tracked filter. The tracked list
+  changes whenever the registry does and is re-subscribed then; the program's
+  filter never changes, so registry churn never touches it. The price is that
+  a transaction matching both — a create that escrows a tracked NFT, or any
+  other that names a tracked mint — arrives twice, and the writer makes the
+  second a no-op. The webhook has one list, so the program id joins it
+  (`indexer-admin webhook`, [Registering it](#registering-it)), and the inbox
+  drain re-fetches the program's transactions with `getTransaction` like every
+  other. Both come from `registry::watched`, and a test holds the spec to the
+  webhook's list.
+- **Routing is by content.** Every transaction goes through the ownership path
+  and then the raffles path, whichever lane or filter delivered it — a webhook
+  delivery names no filter. Each finds nothing in what is not its own, and a
+  transaction with none of the program's events costs nothing more: no block
+  time is asked for.
+- **A block time is never invented.** `raffle_events.block_time` is `NOT NULL`.
+  The webhook lane's `getTransaction` answer carries one; the WebSocket's
+  notification does not, so the cache and `getBlockTime`, with the retries
+  above, date it. A transaction that still has none is logged and counted
+  `untimed`, nothing of it is written, and it is handed back like a write that
+  failed.
+- **Neither half of a transaction takes the other down.** The raffles path runs
+  even when the ownership path failed, which still ends the lane's run as it
+  always has. A raffles write that fails never does: it is tried three times
+  within a second and a half, and then the consumer hands the transaction back
+  to its transport (`IngestSource::redeliver`) and goes on to the next. The
+  inbox keeps the row, with the reason in `last_error`, delivers it again when
+  its lease runs out, and gives up on it at the attempt cap like on any other:
+  after four minutes of failures, at the defaults. The WebSocket has no copy to
+  deliver again, says so in the log, and leaves what only it delivered to the
+  signature sweep (PIG-120).
+- **What arrives out of order is folded again, off the consumer's path.** An
+  event the writer cannot apply as it arrives is stored and flags its address,
+  and `raffles::rebuild_dirty` refolds the address in a task of its own, woken
+  by the write that flagged it and on a 10 s tick besides (which also picks up
+  what a stopped process left). A rebuild refolds the address's whole log,
+  seconds for a raffle of a thousand claims, and **a live write does not wait
+  for that**: it stores its event and goes on, or twenty late claims in a row
+  would hold up everything behind them for twenty rebuilds. It waits only if it
+  comes during the rebuild's last reading of the log: the longest wait measured
+  was 14 ms beside a raffle of 1,000 claims, and 161 ms beside one of 20,000,
+  more than there are NFTs to claim with (release build). A look goes on until
+  no flagged address it has not tried is left: one that fails stays flagged for
+  the next look and holds up none behind it, and one flagged again while it was
+  rebuilt takes another turn.
+- **An ingester that does not follow the program retires its deliveries
+  unread.** It finds nothing in them, as in any transaction that is not its own,
+  and a retired row is not read again. So register the program only once the
+  ingester that follows it is the only one running. After a rollback past that
+  version, wait until that is so again, and then reopen what was retired since
+  the rollback was started: the older one drains as soon as it boots.
+
+  ```sql
+  UPDATE webhook_inbox
+     SET id = DEFAULT, processed_at = NULL, claimed_at = NULL, attempts = 0
+   WHERE processed_at >= '<when the rollback was started>' AND NOT failed
+     AND body::text LIKE '%<program id>%';
+  ```
+
+  `body` is what Helius sent, every account the transaction names included, so
+  this picks every delivery of the program's retired since then, the ones given
+  up on among them, and one whose last attempt may still be under way. It does
+  not ask the log which of them were read: an older decoder stores the events it
+  knows and leaves out the rest, so a transaction with one event there may still
+  be missing another. For the same reason it is the statement to run, from the
+  time the program was upgraded, once an ingester whose pin has caught up with it
+  is the only one running. Each delivery costs one `getTransaction`, and both
+  paths make a no-op of what is recorded already. The inbox keeps retired rows
+  for `WEBHOOK_RETAIN_DAYS` (30); past that it is the signature sweep's.
+
+  Reopening adds the events the log lacks and replaces none. If an earlier
+  reading missed an event with others after it, the log has the next one at its
+  index. The full reading contradicts that, so the writer refuses all of it and
+  logs a warning, and the event stays missing however recent the row is.
+  Replacing a signature's events is the signature sweep's too (PIG-120).
+- **What it does not do.** The reconcile's pipelines do not follow the program:
+  an NFT's recovery walk passes only the raffles transactions that touched
+  that NFT. Closing the program's own gaps is the signature sweep's job
+  (PIG-120), which is still to come. So is the chain read that fills the config
+  and the two registries, which are only flagged (`raffle_mirror`). The counters
+  are in the lane's stop line (`raffle_events`, `raffle_redelivered`,
+  `raffle_deferred`, `raffle_unfinished`) and kept out of the NFT drift metric.
+
+`services/ingester/tests/raffles.rs` drives a create, a claim and a draw
+through each lane's payload shape against Postgres, with the program's bytes
+written from the pinned IDL under synthetic keys, and a redelivery from the
+other lane, an out-of-order pair, an event that comes in late while its address
+is rebuilt and the rebuild task's wake-up besides. Its failures are injected in
+Postgres: a raffles write that mends between two tries and one that never does,
+an NFT write failing beside a raffle's, the webhook lane whole (inbox and
+consumer) delivering one again while the transfer behind it goes through, the
+same lane writing a raffle behind a transfer that never does, and more stuck
+addresses than one listing holds.
+
 ### First live run (2026-09-03/04, mainnet)
 
 Connected and subscribed with a single filter carrying 17 821 addresses (the
@@ -2272,9 +2429,53 @@ future index-form decoder would read instead of re-fetching.
   cursor, which is correct and monitorable. It is never `0`: a persisted zero
   would make `seed_cursor` return `Some(0)` and turn the sweep's fallback floor
   into a full archival crawl.
-- **Claiming is `FOR UPDATE SKIP LOCKED` + a lease + an attempt cap** — for the
-  rolling-deploy overlap, for crash recovery, and for the poison row that would
-  otherwise be re-claimed forever *and* pin the watermark.
+- **Claiming is `FOR UPDATE SKIP LOCKED` + a lease** — for the rolling-deploy
+  overlap and for crash recovery. The attempt cap is no part of it: whatever is
+  pending gets another attempt, and a row is given up on for what came of one,
+  never for its count. That may be from a higher cap, or from an ingester from
+  before `count_attempt`, which charged a claim's whole batch.
+- **An attempt is counted when the row's fetch is over, not when the row is
+  claimed** (`count_attempt`), and what was fetched has a whole lease to be
+  written in. A claim takes a batch, and an NFT write that fails ends the run in
+  the middle of it. Counted at the claim, one delivery that fails every time
+  would spend the attempts of everything behind it in the batch, untried.
+- **A rate limit is no attempt.** It is about Helius, not about the row it hit,
+  so nothing is counted for it. Counted before the fetch and given back after,
+  it would still cost the row one whenever the giving back failed.
+- **A row that fails at the cap is given up on, and an attempt past the cap
+  settles its row in advance**: given up on as of the end of its lease, unless the
+  attempt succeeds. A row gets there when nobody settled its attempt at the cap —
+  the run ended at it, its process was killed, or the update that should have
+  retired it failed — and it may go the same way again. Left pending it would be
+  re-claimed forever *and* pin the watermark. The watermark waits for that lease
+  and no longer: until then the attempt may be under way, in the other drain of a
+  rolling deploy.
+- **What was given up on is kept, and can be tried again**, for
+  `WEBHOOK_RETAIN_DAYS`. `gave_up` counts it and `last_error` says why. Once the
+  reason is gone, each row costs one `getTransaction`:
+
+  ```sql
+  UPDATE webhook_inbox
+     SET id = DEFAULT, processed_at = NULL, claimed_at = NULL, attempts = 0
+   WHERE processed_at <= now() AND last_error IS NOT NULL;
+  ```
+
+  A `processed_at` still to come is an attempt past the cap that may be under
+  way: pending until then, for `gave_up` as for the watermark.
+- **A failure settles a row only while its claim stands.** A worker that
+  outlived its lease may still be at a row another has claimed since, and its
+  failure says nothing about that attempt. Its success does settle the row: the
+  event is written, whoever wrote it.
+- **Reopening a row gives it a new `id`**, in both statements that do it, so it is
+  always fetched again: a worker still at an attempt from before can't settle it
+  either way. It also puts the row behind the deliveries already waiting.
+- **A list no webhook holds stops nothing here.** Helius caps one webhook at
+  100,000 addresses, and `indexer-admin webhook` refuses a longer list. The
+  drain says so in the log and goes on with what the registered one delivers.
+- **A row is retired when the consumer is done with it**, not when it was handed
+  over, but for one past the cap (above). One it hands back keeps its claim, so
+  the next try waits out the lease instead of spending the attempts in seconds on
+  a database that needs a minute.
 
 ### Standing it up
 
@@ -2320,8 +2521,9 @@ It needs `HELIUS_WEBHOOK_API` — no longer defaulted, since PIG-113 — alongsi
 `HELIUS_API_KEY`, `WEBHOOK_URL` and `HELIUS_WEBHOOK_SECRET`, and prints the
 cluster, the webhook type and the API host before it lists anything. On
 Railway the `admin` service carries all four (the secret as a reference to the
-ingester's, since PIG-139), so the bare command runs over `railway ssh` in
-either environment.
+ingester's, since PIG-139), so over `railway ssh` the command needs one flag, in
+either environment: `--raffles`, with the absolute path of the file it also reads
+(below).
 
 **The cluster is the webhook's type, not the host.** Helius manages webhooks
 per account through one API, `api-mainnet.helius-rpc.com`, for every cluster
@@ -2333,6 +2535,26 @@ and delivers nothing, with every signal green. One account means one list, so
 `list` returns every environment's webhooks; the subcommand picks its own by
 `WEBHOOK_URL`.
 
+**The raffles program is on the list too** (PIG-149), where the cluster's
+`raffles.toml` names one: the subcommand reads `config/<SOLANA_CLUSTER>/raffles.toml`
+from its working directory, or the file `--raffles` names — over `railway ssh`
+the absolute path, `/app/config/<cluster>/raffles.toml`, for the reason `seed`
+takes one. A missing file stops it before anything is written (`--delete`
+aside, which needs none). A registry with no tracked address is
+enough when the program is there — devnet's four collections are disabled
+placeholders — and a list with neither is refused.
+
+**Check which program it read before it writes.** `admin` and `ingester` deploy
+separately, and the file is in both images: an admin still on the image from
+before the program was turned on reads that image's valid `deployed = false`,
+and its sync leaves the program out, or takes it off the list again, with
+nothing failing. So run it with `--dry-run` first. The line
+`raffles <path> — program <id>` must name the id the ingester logged when it
+started (`raffles program: <id> …`), and not say `not deployed on this
+cluster`. After the sync, `--expect-unchanged` with the same line confirms what
+is registered. A sync that puts the program back brings only the deliveries to
+come: the program's transactions of the gap are the signature sweep's (PIG-120).
+
 Every Helius webhook mutation costs 100 credits **and rewrites the whole address
 list**, so it lists first, diffs, and writes nothing when nothing changed.
 `--expect-unchanged` makes that a CI-style assertion.
@@ -2341,31 +2563,54 @@ list**, so it lists first, diffs, and writes nothing when nothing changed.
 subscription from the registry every 300 s; a webhook's `accountAddresses` is
 server-side state with no refresh, and a drifted list looks perfectly healthy —
 200s, no errors, a quiet inbox — while delivering nothing for the assets it no
-longer covers. Both sides derive from one function, `registry::tracked_addresses`,
-so re-running the subcommand after a backfill is the whole remedy.
+longer covers. Both sides derive from one function, `registry::watched` — the
+tracked addresses plus the cluster's raffles program — so re-running the
+subcommand after a backfill is the whole remedy.
 
 ### Deciding when to retire the WebSocket
 
 **Coverage, not wins.** The WebSocket wins nearly every race — it is sub-second,
 while the webhook path is a poll plus a re-fetch — so `source = 'webhook'` counts
 stay small even if webhooks are perfect. The number that must reach zero is the
-other one:
+other one, `missed`, for the NFTs and for the raffles program apart, whose
+events are in a log of their own:
 
 ```sql
--- Events the WebSocket recorded that the webhook never even delivered.
-SELECT count(*) FROM activity a
+-- Events the WebSocket recorded, and those of them the webhook never even
+-- delivered.
+SELECT 'nft' AS events, count(*) AS recorded,
+       count(*) FILTER (WHERE NOT EXISTS (
+         SELECT 1 FROM webhook_inbox w WHERE w.signature = a.signature)) AS missed
+  FROM activity a
  WHERE a.source = 'live' AND a.block_time > now() - interval '7 days'
-   AND NOT EXISTS (SELECT 1 FROM webhook_inbox w WHERE w.signature = a.signature);
+UNION ALL
+SELECT 'raffles', count(*),
+       count(*) FILTER (WHERE NOT EXISTS (
+         SELECT 1 FROM webhook_inbox w WHERE w.signature = e.signature))
+  FROM raffle_events e
+ WHERE e.source = 'live' AND e.block_time > now() - interval '7 days';
 
 -- And the queue's own health: a pending count that only grows means the drain
--- is behind, or stuck behind a poison row.
-SELECT count(*) FILTER (WHERE processed_at IS NULL) AS pending,
-       count(*) FILTER (WHERE last_error IS NOT NULL) AS gave_up
+-- is behind, or stuck behind a poison row, and `gave_up` is what was delivered
+-- and never processed, so it has to be zero too, or each row accounted for.
+SELECT count(*) FILTER (WHERE processed_at IS NULL OR processed_at > now()) AS pending,
+       count(*) FILTER (WHERE processed_at <= now() AND last_error IS NOT NULL) AS gave_up
   FROM webhook_inbox;
 ```
 
-`webhook_inbox::coverage()` is the same thing in Rust. Retention must outlast the
-evaluation window — pruning processed rows early deletes the evidence.
+A `missed` of zero is evidence only beside a `recorded` that is not: where the
+raffles program is deployed, a week without a raffle event proves nothing about
+its deliveries, and the socket stays until there was one. `webhook_inbox::coverage()`
+counts the misses and the queue in Rust. Retention must outlast the evaluation
+window — pruning processed rows early deletes the evidence.
+
+And it is evidence of what was delivered, not of what the lane read in it. The
+two lanes write one raffles log, and an event is there once either has read it:
+a delivery the webhook lane reads fewer events from than the socket did is
+retired without an error, and neither query shows it. For an NFT the reconcile
+makes up for such a reading; for the program nothing does until the signature
+sweep (PIG-120) is there. So a cluster that has the program and runs both lanes
+keeps both until then, whatever these numbers say.
 
 Cutover is then `INGEST_TRANSPORTS=webhook`, with no code change. Expect
 `ownership_dirty` to rise *after* the cutover rather than during the dual run

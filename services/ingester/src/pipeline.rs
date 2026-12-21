@@ -3,6 +3,13 @@
 //! One transaction per (signature × asset), because the writer contract asks
 //! for it and because holding exactly one asset lock at a time makes
 //! asset↔asset deadlock structurally impossible.
+//!
+//! A pipeline that follows the raffles program (PIG-149) also reads every
+//! transaction for the program's events, after the ownership path and apart
+//! from it: they go to the raffles projection in a Postgres transaction of
+//! their own (one per signature, `indexer_data_model::raffles::record`),
+//! nothing either path writes depends on the other, and neither failing keeps
+//! the other from running.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -17,9 +24,11 @@ use indexer_data_model::types::EventKind;
 use indexer_data_model::PgPool;
 use indexer_ingest::decode::{self, CoreTouch, DecodeContext, DecodedKind};
 use indexer_ingest::TransactionUpdate;
+use indexer_raffles::{projection, Decoded};
 use serde_json::{json, Value};
 
 use crate::blocktime::BlockTimes;
+use crate::raffles::Raffles;
 
 /// How long to keep asking DAS about a freshly minted Core asset before giving
 /// up on its attributes. DAS needs a moment to index a new mint, and the
@@ -31,12 +40,21 @@ use crate::blocktime::BlockTimes;
 /// cannot deliver.
 const HYDRATE_BACKOFF_MS: [u64; 4] = [1_000, 3_000, 7_000, 15_000];
 
+/// The waits between tries of a raffles write that failed. Short, because the
+/// WebSocket drops what a stalled consumer cannot take, and because they only
+/// have to outlast a blip: what they do not, the transport delivers again
+/// ([`RafflesOutcome::unfinished`]).
+const RAFFLES_RETRY_MS: [u64; 2] = [250, 1_000];
+
 pub struct Pipeline {
     pool: PgPool,
     das: DasClient,
     block_times: BlockTimes,
     context: DecodeContext,
     source: &'static str,
+    /// The raffles program, for a pipeline that follows it: the consumer's,
+    /// on a cluster that has one. Never the reconcile's — see `crate::raffles`.
+    raffles: Option<Raffles>,
 }
 
 /// What one transaction produced.
@@ -55,11 +73,16 @@ pub struct Outcome {
     /// See [`activity::contradicts`]. Not a change, so not a correction — but
     /// never zero by accident, and every one is logged.
     pub contradicted: u64,
+    /// What the raffles program's events did. Counted apart, and no part of
+    /// [`Outcome::is_noop`]: the fields above are NFT ownership, which is what
+    /// the reconcile's correction metric measures.
+    pub raffles: RafflesOutcome,
 }
 
 impl Outcome {
-    /// Did this produce any change at all? The reconciliation metric's
-    /// definition of a correction, alongside `BatchCounts::is_noop`.
+    /// Did this produce any change to NFT ownership at all? The
+    /// reconciliation metric's definition of a correction, alongside
+    /// `BatchCounts::is_noop`.
     pub fn is_noop(&self) -> bool {
         self.recorded == 0 && self.dirty == 0 && self.parked == 0 && self.hydrated == 0
     }
@@ -72,6 +95,57 @@ impl Outcome {
         self.hydrated += other.hydrated;
         self.untracked += other.untracked;
         self.contradicted += other.contradicted;
+        self.raffles.add(other.raffles);
+    }
+}
+
+/// What the raffles program's events in one transaction did (PIG-149).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RafflesOutcome {
+    /// Events new to the log.
+    pub recorded: u64,
+    /// Events the log already had: a redelivery, by either lane.
+    pub redelivered: u64,
+    /// New events stored and left for the rebuild: out of order, or with no
+    /// raffle to belong to yet.
+    pub deferred: u64,
+    /// Transactions whose reading contradicts what the log holds of them:
+    /// nothing of it written. Each is logged.
+    pub contradicted: u64,
+    /// Invocations of the program the decoder could not read, and events the
+    /// projection could not take. Each is logged.
+    pub skipped: u64,
+    /// Transactions with events and no block time to file them under: nothing
+    /// written.
+    pub untimed: u64,
+    /// Transactions whose events could not be written, after every try. Each
+    /// is logged, and never an error of the lane's: NFT ingestion goes on.
+    pub failed: u64,
+}
+
+impl RafflesOutcome {
+    pub fn add(&mut self, other: RafflesOutcome) {
+        self.recorded += other.recorded;
+        self.redelivered += other.redelivered;
+        self.deferred += other.deferred;
+        self.contradicted += other.contradicted;
+        self.skipped += other.skipped;
+        self.untimed += other.untimed;
+        self.failed += other.failed;
+    }
+
+    /// Why one transaction's events are not in the log, if a later try could
+    /// still put them there: what the consumer hands the transaction back to
+    /// its transport for. A reading that contradicts the log, or that this
+    /// release cannot make, would only come out the same again.
+    pub fn unfinished(&self) -> Option<&'static str> {
+        if self.failed > 0 {
+            Some("raffles: its events could not be written")
+        } else if self.untimed > 0 {
+            Some("raffles: its slot has no block time yet")
+        } else {
+            None
+        }
     }
 }
 
@@ -83,7 +157,17 @@ impl Pipeline {
             block_times: BlockTimes::new(),
             context,
             source,
+            raffles: None,
         }
+    }
+
+    /// Follows the raffles program as well: every transaction is also read
+    /// for its events, which go to the raffles projection under this
+    /// pipeline's source tag. `None` follows nothing, as [`Pipeline::new`]
+    /// does.
+    pub fn with_raffles(mut self, raffles: Option<Raffles>) -> Self {
+        self.raffles = raffles;
+        self
     }
 
     pub fn block_times(&self) -> &BlockTimes {
@@ -135,7 +219,34 @@ impl Pipeline {
         self.handle_as(&update, "reconcile").await
     }
 
+    /// Both readings of one transaction: NFT ownership, then the raffles
+    /// program's events when this pipeline follows the program.
+    ///
+    /// Every transaction goes through both, whichever filter delivered it —
+    /// a webhook delivery names none — and each path finds nothing in what
+    /// is not its own, so routing is by content and the two lanes behave the
+    /// same.
+    ///
+    /// Neither takes the other down. The raffles path runs whatever became of
+    /// the ownership path, because an ownership error ends the lane's run and
+    /// nothing in this service would read the transaction for the program
+    /// again. And its own failure is a count and never an error, because an
+    /// error here would stop NFT ingestion for a raffle.
     async fn handle_as(&self, update: &TransactionUpdate, source: &str) -> anyhow::Result<Outcome> {
+        let ownership = self.handle_ownership(update, source).await;
+        let raffles = self.handle_raffles(update, source).await;
+        let mut outcome = ownership?;
+        outcome.raffles = raffles;
+        Ok(outcome)
+    }
+
+    /// The NFT ownership path: what this pipeline did before it followed the
+    /// raffles program, unchanged.
+    async fn handle_ownership(
+        &self,
+        update: &TransactionUpdate,
+        source: &str,
+    ) -> anyhow::Result<Outcome> {
         let decoded = decode::decode_transaction(update, &self.context);
         if decoded.is_empty() {
             return Ok(Outcome::default());
@@ -192,20 +303,7 @@ impl Pipeline {
 
         // Resolve the block time once per transaction. Without it no activity
         // row may be written at all, so the signature is parked instead.
-        //
-        // The payload's own `blockTime` wins when it has one — a
-        // `getTransaction` response and a webhook delivery both carry it, and
-        // believing them costs nothing and skips an RPC round trip. Only the
-        // WebSocket, which carries none, still pays for `getBlockTime`.
-        let block_time =
-            match decode::block_time(update).and_then(|secs| Utc.timestamp_opt(secs, 0).single()) {
-                Some(time) => {
-                    self.block_times.insert(slot, time).await;
-                    Some(time)
-                }
-                None => self.block_times.get(&self.das, slot).await,
-            };
-        let Some(block_time) = block_time else {
+        let Some(block_time) = self.block_time(update, slot).await else {
             for asset in known.values() {
                 activity::park_signature(&self.pool, asset.id, &update.signature, slot, false)
                     .await?;
@@ -286,6 +384,134 @@ impl Pipeline {
         }
 
         Ok(outcome)
+    }
+
+    /// The raffles path: the program's events in `update`, written through the
+    /// raffles projection (`indexer_raffles::projection`, PIG-78).
+    ///
+    /// Nothing for a pipeline that does not follow the program, and nothing —
+    /// not even a block time — for a transaction the program emitted no event
+    /// in, which is almost every transaction on the tracked filter. A
+    /// redelivery, by either lane, writes nothing: the log is keyed by
+    /// signature and event index. A write that failed every try is logged and
+    /// counted, and the consumer hands the transaction back to its transport.
+    async fn handle_raffles(&self, update: &TransactionUpdate, source: &str) -> RafflesOutcome {
+        let Some(raffles) = &self.raffles else {
+            return RafflesOutcome::default();
+        };
+        let decoded = raffles.decoder().decode(update);
+        let mut outcome = RafflesOutcome {
+            skipped: decoded.skipped.len() as u64,
+            ..RafflesOutcome::default()
+        };
+        if decoded.events.is_empty() {
+            return outcome;
+        }
+        match self.write_raffles(raffles, update, &decoded, source).await {
+            Ok(written) => outcome.add(written),
+            Err(error) => {
+                log::error!(
+                    "raffles: {}: {error:#}; its {} event(s) are not written",
+                    update.signature,
+                    decoded.events.len()
+                );
+                outcome.failed = 1;
+            }
+        }
+        outcome
+    }
+
+    /// Dates one transaction's events and writes them. An address the write
+    /// flags for a rebuild wakes the rebuild task; it is never rebuilt here.
+    async fn write_raffles(
+        &self,
+        raffles: &Raffles,
+        update: &TransactionUpdate,
+        decoded: &Decoded,
+        source: &str,
+    ) -> anyhow::Result<RafflesOutcome> {
+        let mut outcome = RafflesOutcome::default();
+        let slot = i64::try_from(update.slot).context("slot out of range")?;
+        // `raffle_events.block_time` is NOT NULL, and an invented time would
+        // be a lie in the log for good. There is no parking here, as there is
+        // for an NFT: the inbox delivers the transaction again, and what the
+        // WebSocket cannot is the signature sweep's to bring back (PIG-120).
+        // It is all but always the WebSocket's, since every other payload
+        // carries its own block time.
+        let Some(block_time) = self.block_time(update, slot).await else {
+            log::error!(
+                "raffles: {}: slot {slot} has no block time; its {} event(s) are not written",
+                update.signature,
+                decoded.events.len()
+            );
+            outcome.untimed = 1;
+            return Ok(outcome);
+        };
+
+        let mut waits = RAFFLES_RETRY_MS.into_iter();
+        let projected = loop {
+            let written = projection::record_decoded(
+                &self.pool,
+                decoded,
+                &update.signature,
+                update.slot,
+                block_time,
+                source,
+            )
+            .await;
+            match (written, waits.next()) {
+                (Ok(projected), _) => break projected,
+                (Err(error), None) => return Err(error.into()),
+                (Err(error), Some(wait)) => {
+                    log::warn!(
+                        "raffles: {}: {error}; trying again in {wait} ms",
+                        update.signature
+                    );
+                    tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
+                }
+            }
+        };
+        let recorded = &projected.recorded;
+        outcome.recorded = recorded.inserted as u64;
+        outcome.redelivered = recorded.redelivered as u64;
+        outcome.deferred = recorded.deferred as u64;
+        outcome.contradicted = u64::from(recorded.contradicted.is_some());
+        outcome.skipped = projected.unprojectable.len() as u64;
+        if !recorded.flagged.is_empty() {
+            log::info!(
+                "raffles: {}: {} event(s) out of order at {}; rebuilding",
+                update.signature,
+                recorded.deferred,
+                recorded.flagged.join(", ")
+            );
+            raffles.flagged();
+        }
+        if recorded.inserted > 0 {
+            log::debug!(
+                "raffles: {}: {} event(s) recorded, {} applied",
+                update.signature,
+                recorded.inserted,
+                recorded.applied
+            );
+        }
+        Ok(outcome)
+    }
+
+    /// The transaction's block time, or `None` when the cluster cannot say.
+    ///
+    /// The payload's own `blockTime` wins when it has one — a `getTransaction`
+    /// response and a webhook delivery both carry it, and believing them costs
+    /// nothing and skips an RPC round trip. Only the WebSocket, which carries
+    /// none, still pays for `getBlockTime`, cached per slot once it answers —
+    /// so when both paths of one transaction need it, the second asks nothing.
+    async fn block_time(&self, update: &TransactionUpdate, slot: i64) -> Option<DateTime<Utc>> {
+        match decode::block_time(update).and_then(|secs| Utc.timestamp_opt(secs, 0).single()) {
+            Some(time) => {
+                self.block_times.insert(slot, time).await;
+                Some(time)
+            }
+            None => self.block_times.get(&self.das, slot).await,
+        }
     }
 
     /// The assets for which this decoding contradicts what is already stored
@@ -619,5 +845,38 @@ const fn kind_of(kind: DecodedKind) -> EventKind {
         DecodedKind::Transfer => EventKind::Transfer,
         DecodedKind::Mint => EventKind::Mint,
         DecodedKind::Burn => EventKind::Burn,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Handing a transaction back asks for the same reading again, so only
+    /// what another try can change is worth it: not a contradiction, nor an
+    /// event this release cannot read.
+    #[test]
+    fn only_what_another_try_can_change_is_unfinished() {
+        let settled = RafflesOutcome {
+            recorded: 1,
+            redelivered: 1,
+            deferred: 1,
+            contradicted: 1,
+            skipped: 1,
+            ..RafflesOutcome::default()
+        };
+        assert_eq!(settled.unfinished(), None);
+        for unfinished in [
+            RafflesOutcome {
+                failed: 1,
+                ..settled
+            },
+            RafflesOutcome {
+                untimed: 1,
+                ..settled
+            },
+        ] {
+            assert!(unfinished.unfinished().is_some(), "{unfinished:?}");
+        }
     }
 }

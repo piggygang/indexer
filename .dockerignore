@@ -33,7 +33,7 @@ asset-backup/
 # The PIG-182 authority check: a Python script, its tests and the report of
 # what it read. It runs from a workstation against an RPC; no image reads it.
 # (The one file it adds under config/, programs.toml, does ship in the admin
-# image with the rest of that directory, where nothing opens it.)
+# and ingester images with the rest of that directory, where nothing opens it.)
 authority-check/
 # The PIG-119 fixture recorder: a Rust workspace of its own (the Solana client
 # and Anchor, on Rust 1.95) that runs on a workstation against a local

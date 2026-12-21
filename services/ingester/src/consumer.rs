@@ -16,6 +16,7 @@ use indexer_ingest::{IngestEvent, IngestSource, ResumeFrom, StreamStatus, Subscr
 use tokio::sync::watch;
 
 use crate::pipeline::{Outcome, Pipeline};
+use crate::raffles::Raffles;
 use crate::{reconcile, spec};
 
 /// The durable identity of one transport on one cluster.
@@ -105,6 +106,10 @@ pub struct Consumer {
     pub nudge: Arc<tokio::sync::Notify>,
     pub source: Arc<dyn IngestSource>,
     pub lane: Lane,
+    /// The raffles program, on a cluster that has it (PIG-149): its filter
+    /// joins this lane's subscription and its events are read from every
+    /// transaction the lane delivers. `None` leaves the lane exactly as it was.
+    pub raffles: Option<Raffles>,
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -127,10 +132,12 @@ impl Consumer {
             self.das.clone(),
             reconcile::context(&self.pool).await?,
             self.lane.source,
-        );
+        )
+        .with_raffles(self.raffles.clone());
+        let raffles_program = self.raffles.as_ref().map(Raffles::program);
 
         let resume = reconcile::seed_cursor(&self.pool, self.lane.stream).await?;
-        let (spec_tx, spec_rx) = watch::channel(spec::build(&self.pool).await?);
+        let (spec_tx, spec_rx) = watch::channel(spec::build(&self.pool, raffles_program).await?);
         log::info!(
             "resuming {} from {} with {} filter(s)",
             self.lane.stream,
@@ -166,7 +173,9 @@ impl Consumer {
                 _ = poll.tick() => {
                     // A registry change (a new collection, or Core assets the
                     // backfill added) reaches the socket without a restart.
-                    match spec::build(&self.pool).await {
+                    // The raffles program is the one the process booted with:
+                    // a change to its file is a deploy.
+                    match spec::build(&self.pool, raffles_program).await {
                         Ok(next) => {
                             spec_tx.send_if_modified(|current| {
                                 let changed = *current != next;
@@ -203,7 +212,12 @@ impl Consumer {
                         IngestEvent::Transaction(update) => {
                             stats.events += 1;
                             match pipeline.handle(&update).await {
-                                Ok(outcome) => stats.outcome.add(outcome),
+                                Ok(outcome) => {
+                                    stats.outcome.add(outcome);
+                                    if let Some(reason) = outcome.raffles.unfinished() {
+                                        self.hand_back(&update.signature, reason);
+                                    }
+                                }
                                 Err(error) => {
                                     log::error!("{}: {error:#}", update.signature);
                                     return Err(error);
@@ -258,6 +272,19 @@ impl Consumer {
         Ok(stats)
     }
 
+    /// Asks the transport for a transaction again whose raffles events are not
+    /// written yet. Never a reason to end the run: the NFT half is done, and a
+    /// restart would hold up every transaction behind this one.
+    fn hand_back(&self, signature: &str, reason: &str) {
+        if !self.source.redeliver(signature, reason) {
+            log::error!(
+                "{signature}: {reason}, and {} has no copy to deliver again: unless the other \
+                 lane brings it, the signature sweep (PIG-120) has to",
+                self.source.name()
+            );
+        }
+    }
+
     async fn checkpoint(&self, pending: &mut Option<u64>) -> anyhow::Result<()> {
         if let Some(slot) = pending.take() {
             ingest_state::checkpoint(&self.pool, self.lane.stream, slot).await?;
@@ -286,7 +313,8 @@ pub async fn supervise(consumer: Consumer, mut shutdown: watch::Receiver<bool>) 
             Ok(stats) => {
                 log::info!(
                     "{} stopped: events={} recorded={} redelivered={} dirty={} \
-                     parked={} reconnects={} nudges={}",
+                     parked={} reconnects={} nudges={} raffle_events={} \
+                     raffle_redelivered={} raffle_deferred={} raffle_unfinished={}",
                     lane.stream,
                     stats.events,
                     stats.outcome.recorded,
@@ -295,6 +323,10 @@ pub async fn supervise(consumer: Consumer, mut shutdown: watch::Receiver<bool>) 
                     stats.outcome.parked,
                     stats.reconnects,
                     stats.nudges,
+                    stats.outcome.raffles.recorded,
+                    stats.outcome.raffles.redelivered,
+                    stats.outcome.raffles.deferred,
+                    stats.outcome.raffles.failed + stats.outcome.raffles.untimed,
                 );
             }
             Err(error) => log::error!("{} failed: {error:#}", lane.stream),
@@ -346,8 +378,11 @@ pub fn shutdown_signal() -> watch::Receiver<bool> {
 }
 
 /// Builds the spec once, for callers that want it without a consumer.
-pub async fn current_spec(pool: &PgPool) -> anyhow::Result<SubscriptionSpec> {
-    spec::build(pool).await
+pub async fn current_spec(
+    pool: &PgPool,
+    raffles: Option<&Raffles>,
+) -> anyhow::Result<SubscriptionSpec> {
+    spec::build(pool, raffles.map(Raffles::program)).await
 }
 
 #[cfg(test)]

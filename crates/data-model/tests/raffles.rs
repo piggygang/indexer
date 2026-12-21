@@ -3907,6 +3907,291 @@ async fn readings_of_one_signature_take_turns(pool: PgPool) {
     assert_eq!(slots, [50]);
 }
 
+/// Stops a fold at `wallet`'s claim until the transaction returned here ends:
+/// a trigger waits there for the lock that transaction holds.
+async fn hold_the_claim_of(
+    pool: &PgPool,
+    wallet: u8,
+) -> sqlx::Transaction<'static, sqlx::Postgres> {
+    for statement in [
+        "CREATE OR REPLACE FUNCTION wait_there() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN PERFORM pg_advisory_xact_lock_shared(999, hashtext(NEW.wallet)); RETURN NEW; END $$",
+        "CREATE OR REPLACE TRIGGER wait_there BEFORE INSERT ON entry_positions \
+           FOR EACH ROW EXECUTE FUNCTION wait_there()",
+    ] {
+        sqlx::query(statement).execute(pool).await.unwrap();
+    }
+    let mut gate = pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(999, hashtext($1))")
+        .bind(pk(wallet))
+        .execute(&mut *gate)
+        .await
+        .unwrap();
+    gate
+}
+
+/// Until `query`, which takes `text`, is true.
+async fn until(pool: &PgPool, query: &str, text: &str) {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !sqlx::query_scalar::<_, bool>(query)
+        .bind(text)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "nothing waits at {text:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
+/// Until a fold stands where [`hold_the_claim_of`] `wallet` stops it.
+async fn until_folding_the_claim_of(pool: &PgPool, wallet: u8) {
+    until(
+        pool,
+        "SELECT EXISTS (SELECT 1 FROM pg_locks \
+            WHERE locktype = 'advisory' AND NOT granted \
+              AND classid = 999 AND objid = hashtext($1)::oid \
+              AND database = (SELECT oid FROM pg_database WHERE datname = current_database()))",
+        &pk(wallet),
+    )
+    .await;
+}
+
+/// Until a statement that contains `text` waits for a lock, here in this
+/// test's own database.
+async fn until_waiting(pool: &PgPool, text: &str) {
+    until(
+        pool,
+        "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+            WHERE datname = current_database() AND pid <> pg_backend_pid() \
+              AND wait_event_type = 'Lock' AND strpos(query, $1) > 0)",
+        text,
+    )
+    .await;
+}
+
+/// `transaction` recorded while a rebuild is at the address: stored there and
+/// left to it, without waiting for it.
+async fn record_beside_the_rebuild(pool: &PgPool, transaction: &Transaction) {
+    let write = raffles::record(pool, transaction);
+    let recorded = tokio::time::timeout(std::time::Duration::from_secs(5), write)
+        .await
+        .expect("the write waits for the rebuild")
+        .unwrap();
+    assert_eq!(
+        recorded,
+        Recorded {
+            inserted: 1,
+            deferred: 1,
+            ..Recorded::default()
+        }
+    );
+}
+
+/// `(applied_slot, dirty)` of the address.
+async fn address(pool: &PgPool) -> (Option<i64>, bool) {
+    sqlx::query_as("SELECT applied_slot, dirty FROM raffle_addresses WHERE address = $1")
+        .bind(pk(RAFFLE))
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// A flagged address is folded beside its writers. One that comes by while it
+/// is stores its event and goes on, though the fold holds the raffle it
+/// created, and the fold takes that event in at its end: the address comes out
+/// clean, with what the same events give in order.
+#[sqlx::test]
+#[ignore = "needs DATABASE_URL"]
+async fn a_live_write_does_not_wait_for_a_rebuild(pool: PgPool) {
+    let life = drawn_raffle();
+    record_all(&pool, &life[..4].iter().collect::<Vec<_>>()).await;
+    let expected = snapshot(&pool, false).await;
+    clear(&pool).await;
+
+    // The claim before the create: the raffle is in no projection yet.
+    record_all(&pool, &[&life[1], &life[0]]).await;
+    let gate = hold_the_claim_of(&pool, 20).await;
+    let rebuild = tokio::spawn({
+        let pool = pool.clone();
+        async move { raffles::rebuild_flagged(&pool, &pk(RAFFLE)).await }
+    });
+    until_folding_the_claim_of(&pool, 20).await;
+    for transaction in &life[2..4] {
+        record_beside_the_rebuild(&pool, transaction).await;
+    }
+    gate.rollback().await.unwrap();
+
+    let rebuilt = rebuild.await.unwrap().unwrap().unwrap();
+    assert_eq!((rebuilt.events, rebuilt.flagged), (4, false));
+    assert_eq!(address(&pool).await, (Some(20), false));
+    assert_eq!(snapshot(&pool, false).await, expected);
+}
+
+/// However long the log, writers wait for its last reading alone: what came in
+/// while the rebuild folded a long one is folded beside them as well.
+#[sqlx::test]
+#[ignore = "needs DATABASE_URL"]
+async fn a_long_rebuild_catches_up_beside_its_writers(pool: PgPool) {
+    let claim = |i: u8| {
+        let entry = claimed(20 + i, u32::from(i), 1, 100 + i);
+        tx(10 + i, 11 + i64::from(i), vec![entry])
+    };
+    let mut life = vec![tx(1, 10, vec![created("long")])];
+    life.extend((0..30).map(claim));
+    record_all(&pool, &life.iter().collect::<Vec<_>>()).await;
+    let expected = snapshot(&pool, false).await;
+    clear(&pool).await;
+
+    // The first claim before the create, and all but the last two.
+    record_all(&pool, &[&life[1], &life[0]]).await;
+    record_all(&pool, &life[2..29].iter().collect::<Vec<_>>()).await;
+    let (first, second) = (
+        hold_the_claim_of(&pool, 20).await,
+        hold_the_claim_of(&pool, 48).await,
+    );
+    let rebuild = tokio::spawn({
+        let pool = pool.clone();
+        async move { raffles::rebuild_flagged(&pool, &pk(RAFFLE)).await }
+    });
+    until_folding_the_claim_of(&pool, 20).await;
+    record_beside_the_rebuild(&pool, &life[29]).await;
+    first.rollback().await.unwrap();
+    // Now at what came in during the first reading.
+    until_folding_the_claim_of(&pool, 48).await;
+    record_beside_the_rebuild(&pool, &life[30]).await;
+    second.rollback().await.unwrap();
+
+    let rebuilt = rebuild.await.unwrap().unwrap().unwrap();
+    assert_eq!((rebuilt.events, rebuilt.flagged), (31, false));
+    assert_eq!(address(&pool).await, (Some(40), false));
+    assert_eq!(snapshot(&pool, false).await, expected);
+}
+
+/// What changes the part of the log a rebuild has folded cannot be added at its
+/// end: an event older than its newest, one of the same slot, or another
+/// reading of a folded one, as the signature sweep writes it (PIG-120). What
+/// was folded stands, and the address stays flagged for the next rebuild, which
+/// places it: behind the addresses flagged meanwhile, so that one busy raffle
+/// holds up no other.
+#[sqlx::test]
+#[ignore = "needs DATABASE_URL"]
+async fn an_event_that_comes_in_late_during_a_rebuild_takes_another(pool: PgPool) {
+    let create = tx(1, 10, vec![created("late")]);
+    let folded = tx(3, 12, vec![claimed(21, 2, 1, 31)]);
+    for (what, late, replaces) in [
+        ("older", tx(4, 11, vec![claimed(20, 0, 2, 30)]), false),
+        ("same slot", tx(4, 12, vec![claimed(20, 0, 2, 30)]), false),
+        ("replaced", tx(3, 13, vec![claimed(21, 2, 1, 31)]), true),
+    ] {
+        clear(&pool).await;
+        let life: &[&Transaction] = if replaces {
+            &[&create, &late]
+        } else {
+            &[&create, &late, &folded]
+        };
+        record_all(&pool, life).await;
+        let expected = snapshot(&pool, false).await;
+        clear(&pool).await;
+
+        record_all(&pool, &[&folded, &create]).await;
+        let gate = hold_the_claim_of(&pool, 21).await;
+        let rebuild = tokio::spawn({
+            let pool = pool.clone();
+            async move { raffles::rebuild_flagged(&pool, &pk(RAFFLE)).await }
+        });
+        until_folding_the_claim_of(&pool, 21).await;
+        // Nothing but the one it replaces has its signature.
+        sqlx::query("DELETE FROM raffle_events WHERE signature = $1")
+            .bind(&late.signature)
+            .execute(&pool)
+            .await
+            .unwrap();
+        record_beside_the_rebuild(&pool, &late).await;
+        sqlx::query(
+            "INSERT INTO raffle_addresses (address, dirty, flagged_at) VALUES ($1, true, now())",
+        )
+        .bind(pk(9))
+        .execute(&pool)
+        .await
+        .unwrap();
+        gate.rollback().await.unwrap();
+
+        let rebuilt = rebuild.await.unwrap().unwrap().unwrap();
+        assert_eq!((rebuilt.events, rebuilt.flagged), (2, true), "{what}");
+        assert_eq!(address(&pool).await, (Some(12), true), "{what}");
+        let queue = raffles::dirty_addresses(&pool, 10, &[]).await.unwrap();
+        assert_eq!(queue, [pk(9), pk(RAFFLE)], "{what}");
+        let ranges: Vec<i64> = sqlx::query_scalar("SELECT range_start FROM entry_ranges")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert_eq!(ranges, [2], "{what}: what it folded is there");
+
+        settle(&pool).await;
+        assert!(!address(&pool).await.1, "{what}");
+        assert_eq!(snapshot(&pool, false).await, expected, "{what}");
+    }
+}
+
+/// The writers of an address that is not flagged apply their events, so a
+/// rebuild of one has them wait for all of it: a claim applied to rows being
+/// folded again would count twice, or not at all.
+#[sqlx::test]
+#[ignore = "needs DATABASE_URL"]
+async fn a_rebuild_of_an_address_not_flagged_holds_its_writers(pool: PgPool) {
+    let life = drawn_raffle();
+    record_all(&pool, &life[..3].iter().collect::<Vec<_>>()).await;
+    let expected = snapshot(&pool, false).await;
+    clear(&pool).await;
+
+    record_all(&pool, &[&life[0], &life[1]]).await;
+    assert_eq!(address(&pool).await, (Some(11), false));
+    let gate = hold_the_claim_of(&pool, 20).await;
+    let rebuild = tokio::spawn({
+        let pool = pool.clone();
+        async move { raffles::rebuild(&pool, &pk(RAFFLE)).await }
+    });
+    until_folding_the_claim_of(&pool, 20).await;
+    let write = tokio::spawn({
+        let (pool, claim) = (pool.clone(), life[2].clone());
+        async move { raffles::record(&pool, &claim).await }
+    });
+    until_waiting(&pool, "FROM raffle_addresses").await;
+    gate.rollback().await.unwrap();
+
+    let rebuilt = rebuild.await.unwrap().unwrap();
+    assert_eq!((rebuilt.events, rebuilt.flagged), (2, false));
+    assert_eq!(write.await.unwrap().unwrap().applied, 1);
+    assert_eq!(snapshot(&pool, false).await, expected);
+}
+
+/// Two rebuilds of one address, two processes' during a deploy, never fold it
+/// at once: the second waits its turn, and finds nothing left to do.
+#[sqlx::test]
+#[ignore = "needs DATABASE_URL"]
+async fn rebuilds_of_one_address_take_turns(pool: PgPool) {
+    let life = drawn_raffle();
+    record_all(&pool, &[&life[1], &life[0]]).await;
+    let gate = hold_the_claim_of(&pool, 20).await;
+    let rebuild = || {
+        let pool = pool.clone();
+        tokio::spawn(async move { raffles::rebuild_flagged(&pool, &pk(RAFFLE)).await })
+    };
+    let first = rebuild();
+    until_folding_the_claim_of(&pool, 20).await;
+    let second = rebuild();
+    until_waiting(&pool, "SELECT pg_advisory_xact_lock").await;
+    gate.rollback().await.unwrap();
+
+    assert_eq!(first.await.unwrap().unwrap().unwrap().events, 2);
+    assert_eq!(second.await.unwrap().unwrap(), None);
+    assert_eq!(raffles_at(&pool).await, [("active".into(), 2, false)]);
+}
+
 /// A raffle's state only moves forward, and the once-only events keep the
 /// first: an event the program would refuse to emit twice changes nothing
 /// the second time, even under another signature.
@@ -3951,18 +4236,24 @@ async fn the_log_only_grows(pool: PgPool) {
     record(&pool, &tx(2, 11, vec![claimed(20, 0, 2, 30)])).await;
     let before = snapshot(&pool, true).await;
 
-    // The same signature read another way: a different event at index 0,
-    // and one more after it. Nothing of it is written.
-    let other = tx(2, 11, vec![claimed(21, 0, 2, 30), claimed(22, 2, 1, 31)]);
-    let recorded = record(&pool, &other).await;
-    assert_eq!(recorded.contradicted, Some(0));
-    assert_eq!((recorded.inserted, recorded.applied), (0, 0));
-    let stored: i64 = sqlx::query_scalar("SELECT count(*) FROM raffle_events")
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-    assert_eq!(stored, 2);
-    assert_eq!(snapshot(&pool, true).await, before);
+    // The same signature read another way, a different event at index 0 and
+    // one more after it: nothing of it is written. Nor is it when the one
+    // after is the stored event, which is how a whole reading looks beside
+    // one that was short of its first event. That event isn't stored twice.
+    for events in [
+        vec![claimed(21, 0, 2, 30), claimed(22, 2, 1, 31)],
+        vec![claimed(21, 2, 1, 31), claimed(20, 0, 2, 30)],
+    ] {
+        let recorded = record(&pool, &tx(2, 11, events)).await;
+        assert_eq!(recorded.contradicted, Some(0));
+        assert_eq!((recorded.inserted, recorded.applied), (0, 0));
+        let stored: i64 = sqlx::query_scalar("SELECT count(*) FROM raffle_events")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(stored, 2);
+        assert_eq!(snapshot(&pool, true).await, before);
+    }
 
     // A reading that only adds to the stored one is a redelivery and more.
     let more = tx(2, 11, vec![claimed(20, 0, 2, 30), claimed(22, 2, 1, 31)]);

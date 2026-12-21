@@ -16,8 +16,9 @@ version = 1
 cluster = "devnet"
 deployed = false
 
-# Once `scripts/deploy-devnet.sh` has run there, say `deployed = true` and add
-# both:
+# Once `scripts/deploy-devnet.sh` has run there, follow README.md, "Turning the
+# program on for a cluster": a check comes before this file, and a test changes
+# with it. Then say `deployed = true` and add both:
 #
 #   program_id = "RAFA9shRkA8Q9h2bSzCHGtaXNTE39yHV8DtxdguSsYM"
 #   deploy_slot = <the slot of its FIRST deployment>

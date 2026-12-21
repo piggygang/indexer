@@ -76,7 +76,7 @@ use super::event::{to_time, EntriesClaimed, EntryAccountsClosed, Event};
 use crate::types::{CancelReason, RaffleState};
 
 /// Where an event sits on the chain.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct At {
     pub signature: String,
     pub event_index: i32,

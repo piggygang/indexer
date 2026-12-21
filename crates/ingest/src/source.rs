@@ -46,6 +46,10 @@ pub enum IngestError {
 /// - Three channels, one meaning each: `Ok(event)` is data,
 ///   [`crate::StreamStatus`] is telemetry, `Err` is a dead stream. The
 ///   restart policy is the service's decision, not the adapter's.
+/// - A consumer that finished only part of its work on a transaction, for a
+///   reason that is no reason to end the stream, hands it back with
+///   [`IngestSource::redeliver`]. Only a transport that keeps a copy can
+///   deliver it again.
 pub trait IngestSource: Send + Sync {
     /// `"mock"` | `"helius-ws"` | `"laserstream-grpc"`.
     fn name(&self) -> &'static str;
@@ -56,4 +60,17 @@ pub trait IngestSource: Send + Sync {
     /// emits [`crate::StreamStatus::Resubscribed`] when applied).
     fn subscribe(&self, spec: watch::Receiver<SubscriptionSpec>, resume: ResumeFrom)
         -> EventStream;
+
+    /// Hands back the transaction just delivered, to be delivered again later:
+    /// the consumer could not finish with it, and `reason` is why.
+    ///
+    /// To be called before the stream is polled again. That poll is what tells
+    /// a transport that keeps a copy that the consumer is done with it.
+    ///
+    /// `false`, the default, is a transport with no copy to deliver again — a
+    /// socket without replay — and what was not finished is then the
+    /// consumer's to report.
+    fn redeliver(&self, _signature: &str, _reason: &str) -> bool {
+        false
+    }
 }

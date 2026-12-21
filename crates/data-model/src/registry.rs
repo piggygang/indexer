@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 
 use sqlx::{FromRow, PgPool};
 
+use crate::raffles_program::RafflesProgram;
 use crate::types::{MembershipRule, Standard};
 
 #[derive(Debug, Clone, PartialEq, Eq, FromRow)]
@@ -103,7 +104,9 @@ pub async fn list_tokens(pool: &PgPool, enabled_only: bool) -> sqlx::Result<Vec<
     .await
 }
 
-/// Every on-chain address the pipeline wants transactions for.
+/// Every on-chain address whose NFTs the pipeline follows: the ownership half
+/// of what the live lanes watch, which [`watched`] completes with the raffles
+/// program.
 ///
 /// **One definition, three consumers**: the WebSocket's `SubscriptionSpec`, the
 /// Helius webhook's `accountAddresses`, and the assertion that compares them.
@@ -143,4 +146,86 @@ pub async fn tracked_addresses(pool: &PgPool) -> sqlx::Result<Vec<String>> {
         }
     }
     Ok(addresses.into_iter().collect())
+}
+
+/// Everything the live lanes watch (PIG-149): the tracked addresses, and the
+/// raffles program on a cluster that has it.
+///
+/// The two halves stay apart because the WebSocket subscribes them apart — the
+/// program as a filter of its own, which a registry change never resubscribes
+/// — while the webhook registers them as one list, [`Watched::addresses`].
+/// Both come from [`watched`], so the two lanes cannot be told different
+/// things.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Watched {
+    /// [`tracked_addresses`], sorted.
+    pub tracked: Vec<String>,
+    /// The raffles program's address: every transaction that runs the program
+    /// names it. `None` on a cluster whose `raffles.toml` says it has none.
+    pub raffles_program: Option<String>,
+}
+
+impl Watched {
+    /// Both halves as one sorted list without duplicates: what the webhook
+    /// registers as its `accountAddresses`.
+    pub fn addresses(&self) -> Vec<String> {
+        let mut all: BTreeSet<&str> = self.tracked.iter().map(String::as_str).collect();
+        all.extend(self.raffles_program.as_deref());
+        all.into_iter().map(str::to_owned).collect()
+    }
+}
+
+/// [`Watched`], read now: the tracked addresses from the registry, and the
+/// raffles program as `raffles_program::load` read it for this cluster.
+pub async fn watched(pool: &PgPool, raffles: Option<&RafflesProgram>) -> sqlx::Result<Watched> {
+    Ok(Watched {
+        tracked: tracked_addresses(pool).await?,
+        raffles_program: raffles.map(|program| program.program_id.clone()),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pk(seed: u8) -> String {
+        bs58::encode([seed; 32]).into_string()
+    }
+
+    /// The webhook's list is both halves, once each, in one order: a program
+    /// that were also tracked would otherwise be registered twice, and the
+    /// diff against Helius's copy would never settle.
+    #[test]
+    fn the_webhook_list_is_both_halves_once_each() {
+        let watched = Watched {
+            tracked: vec![pk(3), pk(1)],
+            raffles_program: Some(pk(2)),
+        };
+        let mut expected = vec![pk(1), pk(2), pk(3)];
+        expected.sort();
+        assert_eq!(watched.addresses(), expected);
+
+        let overlapping = Watched {
+            tracked: vec![pk(1), pk(2)],
+            raffles_program: Some(pk(2)),
+        };
+        assert_eq!(overlapping.addresses().len(), 2);
+    }
+
+    /// A cluster without the program watches exactly what it did before
+    /// PIG-149: the tracked addresses and nothing else.
+    #[test]
+    fn without_a_program_the_list_is_the_tracked_addresses() {
+        let tracked = {
+            let mut keys = vec![pk(5), pk(4)];
+            keys.sort();
+            keys
+        };
+        let watched = Watched {
+            tracked: tracked.clone(),
+            raffles_program: None,
+        };
+        assert_eq!(watched.addresses(), tracked);
+        assert!(Watched::default().addresses().is_empty());
+    }
 }

@@ -22,11 +22,12 @@
 //! share that rule, which is also why the cluster arrives as a `&str`: this
 //! crate does not depend on `indexer-config`.
 //!
-//! Nothing reads it at run time yet — its readers arrive with the raffles
-//! pipeline. The loader is here first so that the committed files are checked
-//! from the day they exist.
+//! Two binaries read it, from [`path`] (PIG-149): the ingester at boot, which
+//! subscribes to the program and decodes its transactions, and `indexer-admin
+//! webhook`, which registers the program with the Helius webhook. Both images
+//! ship `config/`, so a missing file is a broken image, and both stop on it.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{bail, ensure, Context};
 use serde::Deserialize;
@@ -57,6 +58,16 @@ struct RafflesFile {
     program_id: Option<String>,
     #[serde(default)]
     deploy_slot: Option<u64>,
+}
+
+/// Where `cluster`'s file is: `config/<cluster>/raffles.toml`, relative to the
+/// working directory — the repository root on a workstation, `/app` in the
+/// admin and ingester images.
+///
+/// Named by the `SOLANA_CLUSTER` spelling itself, like the registry beside it,
+/// so there is no table to keep in step and nothing to fall back to.
+pub fn path(cluster: &str) -> PathBuf {
+    Path::new("config").join(cluster).join("raffles.toml")
 }
 
 /// Reads one cluster's `raffles.toml`.
@@ -115,12 +126,13 @@ fn parse(text: &str, path: &Path, cluster: &str) -> anyhow::Result<Option<Raffle
 mod tests {
     use super::*;
 
-    /// The file committed for `cluster`: `config/<cluster>/raffles.toml`.
-    fn committed_config(cluster: &str) -> std::path::PathBuf {
+    /// The file committed for `cluster`, found where the binaries look for it:
+    /// [`path`], from the repository root, which is where they run on a
+    /// workstation (a test runs from the package directory).
+    fn committed_config(cluster: &str) -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../config")
-            .join(cluster)
-            .join("raffles.toml")
+            .join("../..")
+            .join(path(cluster))
     }
 
     /// Obviously synthetic 32-byte keys (never a real on-chain address).
@@ -136,8 +148,10 @@ mod tests {
     ///
     /// Both clusters say "not deployed" today, and both are pinned on purpose:
     /// a file that starts naming a program should change this test in the same
-    /// commit. When one does, assert `is_some()` and a non-zero slot here — the
-    /// address itself stays in `config/`, never in a test.
+    /// commit, and only once the check that comes first has passed (README,
+    /// "Turning the program on for a cluster"). When one does, assert
+    /// `is_some()` and a non-zero slot here — the address itself stays in
+    /// `config/`, never in a test.
     #[test]
     fn the_committed_files_are_valid_and_say_not_deployed() {
         for cluster in ["mainnet-beta", "devnet"] {
@@ -145,7 +159,8 @@ mod tests {
                 .unwrap_or_else(|e| panic!("config/{cluster}/raffles.toml: {e:#}"));
             assert_eq!(
                 program, None,
-                "{cluster} has the raffles program now: update this test with it"
+                "{cluster} has the raffles program now: once the check in README's \
+                 \"Turning the program on for a cluster\" has passed, update this test with it"
             );
         }
     }

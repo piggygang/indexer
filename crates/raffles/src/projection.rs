@@ -72,18 +72,39 @@ pub async fn record(
     source: &str,
 ) -> Result<Projected, ProjectError> {
     let decoded = decoder.decode(update);
-    let slot = i64::try_from(update.slot).map_err(|_| ProjectError::Slot {
-        signature: update.signature.clone(),
-        slot: update.slot,
+    record_decoded(
+        pool,
+        &decoded,
+        &update.signature,
+        update.slot,
+        block_time,
+        source,
+    )
+    .await
+}
+
+/// [`record`], for a transaction its caller has already decoded: one that
+/// has to look at the events before it can write them. The ingester does
+/// (PIG-149): it asks for a block time only for a transaction the program
+/// emitted something in, and the WebSocket's payload carries none.
+pub async fn record_decoded(
+    pool: &PgPool,
+    decoded: &Decoded,
+    signature: &str,
+    slot: u64,
+    block_time: DateTime<Utc>,
+    source: &str,
+) -> Result<Projected, ProjectError> {
+    let slot = i64::try_from(slot).map_err(|_| ProjectError::Slot {
+        signature: signature.to_owned(),
+        slot,
     })?;
-    let (transaction, unprojectable) =
-        transaction(&decoded, &update.signature, slot, block_time, source);
+    let (transaction, unprojectable) = transaction(decoded, signature, slot, block_time, source);
     let recorded = store::record(pool, &transaction).await?;
     if let Some(index) = recorded.contradicted {
         log::warn!(
-            "raffles: {}, event {index}: the log holds another event at this index, \
-             or this signature at another slot; nothing written",
-            update.signature
+            "raffles: {signature}, event {index}: the log holds another event at this index, \
+             or this signature at another slot; nothing written"
         );
     }
     Ok(Projected {
