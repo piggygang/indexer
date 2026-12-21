@@ -144,21 +144,27 @@ pub async fn claim<'e>(
 ///   stops before it.
 ///
 /// **An attempt past `max_attempts` settles the row in advance**: it is given up
-/// on already, unless the attempt succeeds ([`mark_processed`]). A worker gives
-/// up on a row that *fails* at the cap, so one that got past it may be ending
-/// every run it is handed to, before anybody can settle it. Left pending, that
-/// row would be claimed after every lease forever *and* pin [`watermark`]
-/// forever, freezing the cursor behind one bad row.
+/// on as of the end of its lease, unless the attempt succeeds
+/// ([`mark_processed`]). A worker gives up on a row that *fails* at the cap, so
+/// one that got past it may be ending every run it is handed to, before anybody
+/// can settle it. Left pending, that row would be claimed after every lease
+/// forever *and* pin [`watermark`] forever, freezing the cursor behind one bad
+/// row. Until the lease runs out the attempt may be under way, and another
+/// drain's watermark stays below it as below any other.
+///
+/// The count stops at the most the column holds, which a cap may be too: one
+/// more would fail this statement, and with it every attempt at the row.
 pub async fn count_attempt<'e>(
     exec: impl PgExecutor<'e>,
     row: &mut Claimed,
     max_attempts: i16,
+    lease: std::time::Duration,
 ) -> sqlx::Result<bool> {
     let counted: Option<(i16, DateTime<Utc>)> = sqlx::query_as(
         "UPDATE webhook_inbox \
-            SET attempts = attempts + 1, \
+            SET attempts = least(attempts + 1, $5), \
                 claimed_at = now(), \
-                processed_at = CASE WHEN attempts >= $3 THEN now() END, \
+                processed_at = CASE WHEN attempts >= $3 THEN now() + $4::interval END, \
                 last_error = CASE WHEN attempts >= $3 \
                              THEN concat_ws('; the error before it: ', \
                                             'nobody settled its last attempt', last_error) \
@@ -169,6 +175,8 @@ pub async fn count_attempt<'e>(
     .bind(row.id)
     .bind(row.claimed_at)
     .bind(max_attempts)
+    .bind(lease)
+    .bind(i16::MAX)
     .fetch_optional(exec)
     .await?;
     let Some((attempts, claimed_at)) = counted else {
@@ -262,7 +270,8 @@ pub async fn hold<'e>(exec: impl PgExecutor<'e>, row: &Claimed, error: &str) -> 
 /// * `min(pending) - 1` — never claim past a row we know we still owe. This is
 ///   why a stuck row *pins* the cursor, which is correct and is a monitorable
 ///   condition: `ingest_state.updated_at` advances while `last_processed_slot`
-///   does not.
+///   does not. A row settled in advance ([`count_attempt`]) is owed until its
+///   lease runs out: the attempt may be under way, in another drain.
 /// * `max(processed older than grace)` — the margin against the delivery we
 ///   cannot see at all, for a slot below the current maximum. Helius neither
 ///   orders webhooks nor documents when it gives up retrying.
@@ -280,7 +289,8 @@ pub async fn watermark<'e>(
 ) -> sqlx::Result<Option<i64>> {
     sqlx::query_scalar(
         "SELECT least( \
-            (SELECT min(slot) - 1 FROM webhook_inbox WHERE processed_at IS NULL), \
+            (SELECT min(slot) - 1 FROM webhook_inbox \
+              WHERE processed_at IS NULL OR processed_at > now()), \
             (SELECT max(slot) FROM webhook_inbox \
               WHERE processed_at IS NOT NULL AND processed_at < now() - $1::interval))",
     )
@@ -331,7 +341,9 @@ pub struct Coverage {
     /// is not keeping up, or is stuck behind a poison row.
     pub pending: i64,
     /// Deliveries retired unsuccessfully, over everything retained: delivered,
-    /// and still not processed. Must be zero too, or be accounted for.
+    /// and still not processed. Must be zero too, or be accounted for. One that
+    /// is settled in advance ([`count_attempt`]) counts while its last attempt
+    /// is under way.
     pub gave_up: i64,
 }
 

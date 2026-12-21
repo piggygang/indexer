@@ -348,12 +348,14 @@ async fn a_poison_delivery_retires_at_the_cap(pool: PgPool) {
 
 /// A run that ends at a delivery's last attempt leaves it given up on, and says
 /// that nobody settled it. Left pending, it would hold the cursor below it, and
-/// end the next run as well.
+/// end the next run as well. While its lease lasts another drain can't tell
+/// whether the attempt is still under way, so its checkpoints stay below it
+/// until then.
 #[sqlx::test(migrations = "../../crates/data-model/migrations")]
 #[ignore = "needs DATABASE_URL"]
 async fn a_delivery_nobody_settled_stops_holding_the_cursor(pool: PgPool) {
-    let script = BTreeMap::from([(sig(1), transaction(100)), (sig(2), transaction(200))]);
-    let rpc = FakeRpc::start(script).await;
+    let script = [(1, 100), (2, 200), (3, 300)].map(|(seed, slot)| (sig(seed), transaction(slot)));
+    let rpc = FakeRpc::start(BTreeMap::from(script)).await;
     webhook_inbox::enqueue(&pool, &[delivery(1, 100, false)])
         .await
         .unwrap();
@@ -378,12 +380,27 @@ async fn a_delivery_nobody_settled_stops_holding_the_cursor(pool: PgPool) {
     let source = WebhookInbox::new(pool.clone(), rpc.client(), config());
     let mut stream = source.subscribe(spec(), ResumeFrom::Latest);
     assert_eq!(next_transaction(&mut stream).await, sig(2));
+    let during = take(&mut stream, 1).await;
+    assert!(
+        matches!(&during[..], [IngestEvent::SlotCheckpoint(c)] if c.slot == 99),
+        "{during:?}"
+    );
+
+    // The lease runs out.
+    sqlx::query("UPDATE webhook_inbox SET processed_at = processed_at - interval '1 minute'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    webhook_inbox::enqueue(&pool, &[delivery(3, 300, false)])
+        .await
+        .unwrap();
+    assert_eq!(next_transaction(&mut stream).await, sig(3));
     let after = take(&mut stream, 1).await;
     assert!(
-        matches!(&after[..], [IngestEvent::SlotCheckpoint(c)] if c.slot == 200),
+        matches!(&after[..], [IngestEvent::SlotCheckpoint(c)] if c.slot == 300),
         "{after:?}"
     );
-    assert_eq!(rpc.calls(), 2, "the first is not tried again");
+    assert_eq!(rpc.calls(), 3, "the first is not tried again");
 }
 
 /// A cap lowered below what a pending delivery has used up gives up on nothing

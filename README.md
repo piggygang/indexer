@@ -1838,12 +1838,13 @@ runs: no filter, no decoder, no task, and the spec is the one it was.
   unread.** It finds nothing in them, as in any transaction that is not its own,
   and a retired row is not read again. So register the program only once the
   ingester that follows it is the only one running. After a rollback past that
-  version, reopen the deliveries once it is again:
+  version, wait until that is so again, and then reopen what was retired since
+  the rollback was started: the older one drains as soon as it boots.
 
   ```sql
   UPDATE webhook_inbox
      SET processed_at = NULL, claimed_at = NULL, attempts = 0
-   WHERE processed_at >= '<when the older version took over>' AND NOT failed
+   WHERE processed_at >= '<when the rollback was started>' AND NOT failed
      AND body::text LIKE '%<program id>%';
   ```
 
@@ -2424,11 +2425,13 @@ future index-form decoder would read instead of re-fetching.
   so nothing is counted for it. Counted before the fetch and given back after,
   it would still cost the row one whenever the giving back failed.
 - **A row that fails at the cap is given up on, and an attempt past the cap
-  settles its row in advance**: given up on already, unless the attempt succeeds.
-  A row gets there when nobody settled its attempt at the cap — the run ended at
-  it, its process was killed, or the update that should have retired it failed —
-  and it may go the same way again. Left pending it would be re-claimed forever
-  *and* pin the watermark.
+  settles its row in advance**: given up on as of the end of its lease, unless the
+  attempt succeeds. A row gets there when nobody settled its attempt at the cap —
+  the run ended at it, its process was killed, or the update that should have
+  retired it failed — and it may go the same way again. Left pending it would be
+  re-claimed forever *and* pin the watermark. The watermark waits for that lease
+  and no longer: until then the attempt may be under way, in the other drain of a
+  rolling deploy.
 - **What was given up on is kept, and can be tried again**, for
   `WEBHOOK_RETAIN_DAYS`. `gave_up` counts it and `last_error` says why. Once the
   reason is gone, each row costs one `getTransaction`:
@@ -2588,25 +2591,36 @@ own.
 
 ```sh
 # $LIVE is the dual run's database, $ALONE a new one with `indexer-admin migrate`
-# run on it.
-events="SELECT signature, event_index, slot, name, raffle, data FROM raffle_events
-         WHERE signature IN (SELECT signature FROM webhook_inbox)
-         ORDER BY signature, event_index"
-psql "$LIVE" -Atc "$events" > live.txt
-psql "$LIVE" -c "COPY (SELECT signature, slot, '{}'::jsonb FROM webhook_inbox
-         WHERE signature IN (SELECT signature FROM raffle_events)) TO STDOUT" |
-  psql "$ALONE" -c "COPY webhook_inbox (signature, slot, body) FROM STDIN"
+# run on it. It gets what the dual run recorded of the deliveries, and then the
+# deliveries, if all of that came through.
+set -o pipefail
+psql "$ALONE" -c "CREATE TABLE dual_run (LIKE raffle_events)" &&
+  psql "$LIVE" -c "COPY (SELECT e.* FROM raffle_events e
+         JOIN webhook_inbox w USING (signature)) TO STDOUT" |
+  psql "$ALONE" -c "COPY dual_run FROM STDIN" &&
+  psql "$ALONE" -c "INSERT INTO webhook_inbox (signature, slot, body)
+         SELECT DISTINCT signature, slot, '{}'::jsonb FROM dual_run"
 
-# Stop it once nothing is pending in its inbox. The rest of its environment is
-# the live ingester's.
+# The rest of its environment is the live ingester's.
 DATABASE_URL="$ALONE" INGEST_TRANSPORTS=webhook cargo run -p indexer-ingester
-
-psql "$ALONE" -Atc "$events" | diff live.txt -
 ```
 
-A line marked `<` is an event the webhook lane alone does not read, or reads
-differently, and the socket stays until there is none. What neither lane can
-read is in neither database: the decoder logs a warning for each event it skips.
+```sql
+-- In $ALONE: the events the dual run recorded, and those of them the webhook
+-- lane alone does not read, or reads differently. Final once nothing is pending.
+SELECT count(*) AS recorded,
+       count(*) FILTER (WHERE NOT EXISTS (
+         SELECT 1 FROM raffle_events a
+          WHERE (a.signature, a.event_index, a.slot, a.name, a.data)
+              = (d.signature, d.event_index, d.slot, d.name, d.data))) AS unread,
+       (SELECT count(*) FROM webhook_inbox WHERE processed_at IS NULL) AS pending
+  FROM dual_run d;
+```
+
+`unread` has to be zero too, and like `missed` it is evidence only beside a
+`recorded` that is not: an export that failed leaves nothing to compare. What
+neither lane can read is in neither database: the decoder logs a warning for each
+event it skips.
 
 Cutover is then `INGEST_TRANSPORTS=webhook`, with no code change. Expect
 `ownership_dirty` to rise *after* the cutover rather than during the dual run

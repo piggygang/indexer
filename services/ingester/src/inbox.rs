@@ -287,7 +287,7 @@ impl IngestSource for WebhookInbox {
                         fetched => fetched,
                     };
                     // Over, whatever came of it, and only now is it an attempt.
-                    match webhook_inbox::count_attempt(&pool, &mut row, cap).await {
+                    match webhook_inbox::count_attempt(&pool, &mut row, cap, lease).await {
                         Ok(true) => {}
                         // This drain outlived its lease, and the row is
                         // another's by now, or done.
