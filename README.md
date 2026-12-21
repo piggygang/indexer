@@ -1179,13 +1179,16 @@ Only a maintainer's dispatch runs the pilot, never a pull request, so no fork's
 code reaches the RunsOn runner. A copy of the repository skips the whole run,
 because it has no RunsOn runner to give it.
 
-**The legs run only on a commit that `main` doesn't have**, so a pilot run
-can't block or hold up a commit that Railway is waiting to deploy. The ref
-alone doesn't tell: a branch just cut from `main`, or a tag, can be on
-`main`'s commit. So a first job on GitHub's runner, `gate`, asks GitHub to
-compare the commit with `main`. The legs run when it is `ahead` or has
-`diverged`. On any other answer, or none, they are skipped, and a warning on
-the run says why. A dispatch on `main` itself skips `gate` too.
+**The legs run only on a commit that `main` doesn't have**, so no leg fails or
+waits for a runner on a commit that Railway is waiting to deploy. The ref alone
+doesn't tell: a branch just cut from `main`, or a tag, can be on `main`'s
+commit. So a first job on GitHub's runner, `gate`, asks GitHub to compare the
+commit with `main`. The legs run when it is `ahead` or has `diverged`, and are
+skipped on `main`'s commit, where a warning on the run says so. They are
+skipped as well when the gate itself fails, and the run still passes
+(`continue-on-error`), because Railway reads the run's result and not a job's.
+What such a run can cost a waiting deploy is the few seconds the gate takes. A
+dispatch on `main` itself skips `gate` too.
 
 A merged branch leaves its pilot runs behind. `main`'s history has to be
 linear, so a merge is a squash or a rebase, and GitHub makes new commits for

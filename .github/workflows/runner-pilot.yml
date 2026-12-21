@@ -32,25 +32,26 @@ jobs:
   # check suite of a main commit, so a leg there that failed, or waited for a
   # runner, would block that commit's deploy. The ref alone doesn't tell, since
   # a branch just cut from main, or a tag, can be on main's commit, so this job
-  # asks GitHub before either leg asks for a runner. Without a clear answer no
-  # leg runs, and the job still passes: its failure would block the deploy too
+  # asks GitHub before either leg asks for a runner
   gate:
     # a copy of the repository has no RunsOn runner, and main needs no asking
     if: github.repository == 'piggygang/indexer' && github.ref != 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    # a gate that fails lets no leg run, and the run still passes: its suite can
+    # be a main commit's too, and Railway reads the run's result, not a job's
+    continue-on-error: true
     outputs:
       off-main: ${{ steps.commit.outputs.off-main }}
     steps:
       - name: commit
         id: commit
         run: |
-          status=$(gh api "repos/$GITHUB_REPOSITORY/compare/main...$GITHUB_SHA" --jq .status) || status=unknown
+          status=$(gh api "repos/$GITHUB_REPOSITORY/compare/main...$GITHUB_SHA" --jq .status)
           echo "main...$GITHUB_SHA: $status"
           case "$status" in
             ahead | diverged) echo "off-main=true" >> "$GITHUB_OUTPUT" ;;
-            identical | behind) echo "::warning::main has this commit, so neither leg runs: Railway waits on every check suite of a main commit. Dispatch on a branch with a commit of its own" ;;
-            *) echo "::warning::GitHub did not say whether main has this commit, so neither leg runs. Dispatch again" ;;
+            *) echo "::warning::main has this commit ($status), so neither leg runs: Railway waits on every check suite of a main commit. Dispatch on a branch with a commit of its own" ;;
           esac
         env:
           GH_TOKEN: ${{ github.token }}
