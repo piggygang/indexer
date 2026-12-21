@@ -152,6 +152,7 @@ impl IngestSource for WebhookInbox {
             let grace = Duration::from_secs(config.webhook_grace_secs);
             let lease = Duration::from_secs(config.webhook_lease_secs);
             let poll = Duration::from_millis(config.webhook_poll_ms);
+            let cap = config.webhook_max_attempts;
             let retain = Duration::from_secs(u64::from(config.webhook_retain_days) * 86_400);
 
             // Read in a block of its own: a `watch::Ref` held across a `yield`
@@ -219,14 +220,7 @@ impl IngestSource for WebhookInbox {
                     yield Ok(IngestEvent::Status(StreamStatus::Resubscribed));
                 }
 
-                let claimed = match webhook_inbox::claim(
-                    &pool,
-                    config.webhook_batch,
-                    lease,
-                    config.webhook_max_attempts,
-                )
-                .await
-                {
+                let claimed = match webhook_inbox::claim(&pool, config.webhook_batch, lease).await {
                     Ok(rows) => rows,
                     Err(error) => {
                         // Transient by assumption. `Err` on the stream is
@@ -293,7 +287,7 @@ impl IngestSource for WebhookInbox {
                         fetched => fetched,
                     };
                     // Over, whatever came of it, and only now is it an attempt.
-                    match webhook_inbox::count_attempt(&pool, &mut row).await {
+                    match webhook_inbox::count_attempt(&pool, &mut row, cap).await {
                         Ok(true) => {}
                         // This drain outlived its lease, and the row is
                         // another's by now, or done.
@@ -312,6 +306,14 @@ impl IngestSource for WebhookInbox {
                                 .get("slot")
                                 .and_then(Value::as_i64)
                                 .unwrap_or(row.slot);
+                            if row.attempts > cap {
+                                log::warn!(
+                                    "last attempt at {} (attempt {}): given up on unless it is \
+                                     written now",
+                                    row.signature,
+                                    row.attempts
+                                );
+                            }
                             *lock(&in_hand) = Some(InHand {
                                 signature: row.signature.clone(),
                                 handed_back: None,
@@ -332,13 +334,7 @@ impl IngestSource for WebhookInbox {
                             let handed_back =
                                 lock(&in_hand).take().and_then(|delivery| delivery.handed_back);
                             if let Some(reason) = handed_back {
-                                retire_or_hold(
-                                    &pool,
-                                    &row,
-                                    config.webhook_max_attempts,
-                                    &reason,
-                                )
-                                .await;
+                                retire_or_hold(&pool, &row, cap, &reason).await;
                             } else if let Err(error) =
                                 webhook_inbox::mark_processed(&pool, row.id).await
                             {
@@ -346,22 +342,11 @@ impl IngestSource for WebhookInbox {
                             }
                         }
                         Ok(None) => {
-                            retire_or_retry(
-                                &pool,
-                                &row,
-                                config.webhook_max_attempts,
-                                "getTransaction returned null",
-                            )
-                            .await;
+                            retire_or_retry(&pool, &row, cap, "getTransaction returned null")
+                                .await;
                         }
                         Err(error) => {
-                            retire_or_retry(
-                                &pool,
-                                &row,
-                                config.webhook_max_attempts,
-                                &error.to_string(),
-                            )
-                            .await;
+                            retire_or_retry(&pool, &row, cap, &error.to_string()).await;
                         }
                     }
                 }
@@ -374,9 +359,6 @@ impl IngestSource for WebhookInbox {
                 }
 
                 if drained || last_beat.elapsed() >= HEARTBEAT {
-                    // First, or a row nobody will settle any more would hold
-                    // the checkpoint below it for good.
-                    retire_spent(&pool, lease, config.webhook_max_attempts).await;
                     match checkpoint(&pool, grace, last_checkpoint, floor).await {
                         Some(slot) => {
                             last_checkpoint = Some(slot);
@@ -469,7 +451,7 @@ async fn retire_or_hold(
 }
 
 /// Retires a row unsuccessfully, with why. An update that fails here leaves it
-/// to [`retire_spent`].
+/// another attempt, or, past the cap, settled already.
 async fn give_up(pool: &PgPool, row: &webhook_inbox::Claimed, error: &str) {
     log::error!(
         "giving up on {} after {} attempt(s): {error}",
@@ -478,25 +460,6 @@ async fn give_up(pool: &PgPool, row: &webhook_inbox::Claimed, error: &str) {
     );
     if let Err(e) = webhook_inbox::give_up(pool, row, error).await {
         log::warn!("retiring {}: {e}", row.signature);
-    }
-}
-
-/// Gives up on the rows whose last attempt nobody settled: the run ended at it,
-/// its process was killed, or the update that should have retired the row
-/// failed.
-async fn retire_spent(pool: &PgPool, lease: Duration, max_attempts: i16) {
-    match webhook_inbox::retire_spent(pool, lease, max_attempts).await {
-        Ok(rows) => {
-            for row in rows {
-                log::error!(
-                    "giving up on {} after {} attempt(s): {}",
-                    row.signature,
-                    row.attempts,
-                    row.last_error
-                );
-            }
-        }
-        Err(error) => log::warn!("retiring deliveries with no attempt left: {error}"),
     }
 }
 

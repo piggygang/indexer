@@ -346,31 +346,35 @@ async fn a_poison_delivery_retires_at_the_cap(pool: PgPool) {
     );
 }
 
-/// A delivery at the cap whose last attempt nobody settled, its process killed
-/// at it, is tried once more: nothing says it cannot be read, nor that it ever
-/// was tried, where a claim used to charge its whole batch. One past that is
-/// given up on before the checkpoint: left pending, it would hold the cursor
-/// below it with nothing working on it.
+/// A run that ends at a delivery's last attempt leaves it given up on, and says
+/// that nobody settled it. Left pending, it would hold the cursor below it, and
+/// end the next run as well.
 #[sqlx::test(migrations = "../../crates/data-model/migrations")]
 #[ignore = "needs DATABASE_URL"]
 async fn a_delivery_nobody_settled_stops_holding_the_cursor(pool: PgPool) {
-    let rpc = FakeRpc::start(BTreeMap::from([(sig(2), transaction(200))])).await;
-    webhook_inbox::enqueue(&pool, &[delivery(1, 100, false), delivery(2, 200, false)])
+    let script = BTreeMap::from([(sig(1), transaction(100)), (sig(2), transaction(200))]);
+    let rpc = FakeRpc::start(script).await;
+    webhook_inbox::enqueue(&pool, &[delivery(1, 100, false)])
         .await
         .unwrap();
-    // Two attempts are the cap here, and the lease is a minute.
-    for (seed, attempts) in [(1, 3_i16), (2, 2)] {
-        sqlx::query(
-            "UPDATE webhook_inbox SET attempts = $2, claimed_at = now() - interval '2 minutes' \
-              WHERE signature = $1",
-        )
-        .bind(sig(seed))
-        .bind(attempts)
+    // Two attempts are the cap here, and the lease is a minute. The first two
+    // runs ended at it.
+    sqlx::query("UPDATE webhook_inbox SET attempts = 2, claimed_at = now() - interval '2 minutes'")
         .execute(&pool)
         .await
         .unwrap();
-    }
 
+    // And so does the third: the consumer never comes back for more.
+    let source = WebhookInbox::new(pool.clone(), rpc.client(), config());
+    let mut stream = source.subscribe(spec(), ResumeFrom::Latest);
+    assert_eq!(next_transaction(&mut stream).await, sig(1));
+    drop(stream);
+    let given_up = "nobody settled its last attempt".to_string();
+    assert_eq!(row(&pool, 1).await, (3, true, true, Some(given_up)));
+
+    webhook_inbox::enqueue(&pool, &[delivery(2, 200, false)])
+        .await
+        .unwrap();
     let source = WebhookInbox::new(pool.clone(), rpc.client(), config());
     let mut stream = source.subscribe(spec(), ResumeFrom::Latest);
     assert_eq!(next_transaction(&mut stream).await, sig(2));
@@ -379,10 +383,44 @@ async fn a_delivery_nobody_settled_stops_holding_the_cursor(pool: PgPool) {
         matches!(&after[..], [IngestEvent::SlotCheckpoint(c)] if c.slot == 200),
         "{after:?}"
     );
-    assert_eq!(rpc.calls(), 1, "the first is not tried again");
-    let given_up = "no attempt left, and no worker on it".to_string();
-    assert_eq!(row(&pool, 1).await, (3, true, true, Some(given_up)));
-    assert_eq!(row(&pool, 2).await, (3, true, true, None));
+    assert_eq!(rpc.calls(), 2, "the first is not tried again");
+}
+
+/// A cap lowered below what a pending delivery has used up gives up on nothing
+/// by itself. The count is from another cap, so the delivery gets an attempt
+/// under this one, and what becomes of it decides.
+#[sqlx::test(migrations = "../../crates/data-model/migrations")]
+#[ignore = "needs DATABASE_URL"]
+async fn a_lower_cap_gives_up_on_nothing_untried(pool: PgPool) {
+    let rpc = FakeRpc::start(BTreeMap::from([(sig(1), transaction(100))])).await;
+    for (seed, slot) in [(1, 100), (2, 200)] {
+        webhook_inbox::enqueue(&pool, &[delivery(seed, slot, false)])
+            .await
+            .unwrap();
+    }
+    // Two attempts are the cap here. The first was released after its fourth,
+    // the second handed back.
+    sqlx::query(
+        "UPDATE webhook_inbox SET attempts = 4, last_error = 'not written', claimed_at = \
+         CASE WHEN signature = $1 THEN NULL ELSE now() - interval '2 minutes' END",
+    )
+    .bind(sig(1))
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let source = WebhookInbox::new(pool.clone(), rpc.client(), config());
+    let mut stream = source.subscribe(spec(), ResumeFrom::Latest);
+    assert_eq!(next_transaction(&mut stream).await, sig(1));
+    let after = take(&mut stream, 1).await;
+    assert!(
+        matches!(&after[..], [IngestEvent::SlotCheckpoint(c)] if c.slot == 200),
+        "{after:?}"
+    );
+    assert_eq!(rpc.calls(), 2, "one attempt each");
+    assert_eq!(row(&pool, 1).await, (5, true, true, None));
+    let null = "getTransaction returned null".to_string();
+    assert_eq!(row(&pool, 2).await, (5, true, true, Some(null)));
 }
 
 /// More addresses to watch than one webhook holds stop nothing here: the list

@@ -189,7 +189,7 @@ cargo run -p indexer-admin -- seed --expect-unchanged   # the seed is a no-op th
 | `HELIUS_WEBHOOK_SECRET` | ingester (with `webhook`), `admin webhook` | — | the **whole** `Authorization` header value Helius echoes on every delivery, set as the webhook's `authHeader` and compared verbatim. Helius offers no HMAC or signature scheme, so this is the entire authenticity check. On Railway, `admin` reads the ingester's by reference |
 | `WEBHOOK_URL` | `admin webhook` | — | the public HTTPS endpoint to register. Registration only — the receiver never reads it |
 | `HELIUS_WEBHOOK_API` | `admin webhook` | — | the management API host, `https://api-mainnet.helius-rpc.com` **on every cluster**: Helius manages webhooks per account and puts a webhook's cluster in its type (`raw` / `rawDevnet`, derived from `SOLANA_CLUSTER`), and `api-devnet` answers 404 for `/v0/webhooks`. So it is the one endpoint whose host is not checked against the cluster. No default (it had one until PIG-113). Helius's docs and their own SDK disagree on the host — this is the SDK's |
-| `WEBHOOK_POLL_MS` / `WEBHOOK_BATCH` / `WEBHOOK_LEASE_SECS` / `WEBHOOK_MAX_ATTEMPTS` / `WEBHOOK_GRACE_SECS` / `WEBHOOK_RETAIN_DAYS` | no | `1000` / `50` / `60` / `5` / `120` / `30` | drain pacing. A delivery that fails `MAX_ATTEMPTS` times is given up on; one whose last attempt nobody settled gets one more. `RETAIN_DAYS` must outlast a dual-run evaluation window — `coverage()` reads those rows |
+| `WEBHOOK_POLL_MS` / `WEBHOOK_BATCH` / `WEBHOOK_LEASE_SECS` / `WEBHOOK_MAX_ATTEMPTS` / `WEBHOOK_GRACE_SECS` / `WEBHOOK_RETAIN_DAYS` | no | `1000` / `50` / `60` / `5` / `120` / `30` | drain pacing. A delivery that fails at its `MAX_ATTEMPTS`th attempt or later is given up on; lowering the cap gives up on nothing by itself. `RETAIN_DAYS` must outlast a dual-run evaluation window — `coverage()` reads those rows |
 | `RECONCILE_TIP_INTERVAL_SECS` | no | `30` | ingester only: the tip probe — one `searchAssets` per collection filter, newest-acted-on first. This is the freshness knob; `0` disables it and leaves the hourly sweep as the only correction |
 | `RECONCILE_INTERVAL_SECS` | no | `3600` | ingester only: the periodic state sweep (ALG-624), and with it the read of every unburned mint's supply that finds the burns DAS does not flag (PIG-343). A connect lowers it to `RECONNECT_FLOOR` (600 s) for one run rather than bypassing it. `0` disables the sweep **and** the deep pass outright — there is no longer a separate on-`Connected` reconcile for it to leave behind |
 | `RECONCILE_DEEP_INTERVAL_SECS` | no | `604800` | ingester only: the weekly deep pass — supply, burned assets, attribute changes |
@@ -2407,9 +2407,11 @@ future index-form decoder would read instead of re-fetching.
   cursor, which is correct and monitorable. It is never `0`: a persisted zero
   would make `seed_cursor` return `Some(0)` and turn the sweep's fallback floor
   into a full archival crawl.
-- **Claiming is `FOR UPDATE SKIP LOCKED` + a lease + an attempt cap** — for the
-  rolling-deploy overlap, for crash recovery, and for the poison row that would
-  otherwise be re-claimed forever *and* pin the watermark.
+- **Claiming is `FOR UPDATE SKIP LOCKED` + a lease** — for the rolling-deploy
+  overlap and for crash recovery. The attempt cap is no part of it: whatever is
+  pending gets another attempt, and a row is given up on for what came of one,
+  never for its count. That may be from a higher cap, or from an ingester from
+  before `count_attempt`, which charged a claim's whole batch.
 - **An attempt is counted when the row's fetch is over, not when the row is
   claimed** (`count_attempt`), and what was fetched has a whole lease to be
   written in. A claim takes a batch, and an NFT write that fails ends the run in
@@ -2418,13 +2420,21 @@ future index-form decoder would read instead of re-fetching.
 - **A rate limit is no attempt.** It is about Helius, not about the row it hit,
   so nothing is counted for it. Counted before the fetch and given back after,
   it would still cost the row one whenever the giving back failed.
-- **A row whose last attempt nobody settled gets one more, and is then given up
-  on.** The run ended at it, its process was killed, or the update that should
-  have retired it failed, and the row does not say which. (Nor that it was tried
-  at all, if an ingester from before `count_attempt` counted: it charged a
-  claim's whole batch.) Past that no claim takes it again, so once the lease has
-  run out the drain retires it before its next checkpoint (`retire_spent`), with
-  an error `gave_up` counts.
+- **A row that fails at the cap is given up on, and an attempt past the cap
+  settles its row in advance**: given up on already, unless the attempt succeeds.
+  A row gets there when nobody settled its attempt at the cap — the run ended at
+  it, its process was killed, or the update that should have retired it failed —
+  and it may go the same way again. Left pending it would be re-claimed forever
+  *and* pin the watermark.
+- **What was given up on is kept, and can be tried again**, for
+  `WEBHOOK_RETAIN_DAYS`. `gave_up` counts it and `last_error` says why. Once the
+  reason is gone, each row costs one `getTransaction`:
+
+  ```sql
+  UPDATE webhook_inbox
+     SET processed_at = NULL, claimed_at = NULL, attempts = 0
+   WHERE processed_at IS NOT NULL AND last_error IS NOT NULL;
+  ```
 - **A failure settles a row only while its claim stands.** A worker that
   outlived its lease may still be at a row another has claimed since, and its
   failure says nothing about that attempt. Its success does settle the row: the
@@ -2433,8 +2443,9 @@ future index-form decoder would read instead of re-fetching.
   100,000 addresses, and `indexer-admin webhook` refuses a longer list. The
   drain says so in the log and goes on with what the registered one delivers.
 - **A row is retired when the consumer is done with it**, not when it was handed
-  over. One it hands back keeps its claim, so the next try waits out the lease
-  instead of spending the attempts in seconds on a database that needs a minute.
+  over, but for one past the cap (above). One it hands back keeps its claim, so
+  the next try waits out the lease instead of spending the attempts in seconds on
+  a database that needs a minute.
 
 ### Standing it up
 
