@@ -38,8 +38,8 @@ use sqlx::{PgConnection, PgPool};
 
 pub use event::{Event, InvalidEvent};
 pub use settle::{
-    holds, remove, settle, signatures_between, slots_of, witness, Finalized, Removal, Replacement,
-    Settled, Settlement,
+    holds, remove, settle, signatures_between, slots_of, Finalized, Removal, Replacement, Settled,
+    Settlement,
 };
 
 use crate::types::RaffleState;

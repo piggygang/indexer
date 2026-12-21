@@ -33,11 +33,11 @@
 --     and read like any other. "Does not have" is about the execution the log
 --     held when the chain was asked: where the log holds the signature in
 --     another slot by the time its lock is had, nothing is deleted. And it is
---     a node's word only while that node's history is shown to reach the
---     signature's slot: the answer that does not know the signature has to
---     know a transaction the sweep has already read from the finalized chain,
---     in that slot or an earlier one (`raffles::witness`). A node that is
---     missing its older history says "not there" of everything in it.
+--     never a node's "I do not know that signature" alone, which a node says
+--     of everything in a part of the chain's history it does not keep: the
+--     caller has it from a finalized block, the one of the slot the log holds
+--     the signature in, which does not list it, or the first one after that
+--     slot, built on a block from before it.
 --   * The sweep reads a slot once, so nothing the log holds in a slot its
 --     checkpoint has passed may go unasked. The checkpoint moves past a slot
 --     in one transaction with putting on the list of what is still to be

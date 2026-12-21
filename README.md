@@ -2154,27 +2154,39 @@ signatures every `RAFFLES_SWEEP_INTERVAL_SECS` (600):
   that it has the whole listing of: `getSignatureStatuses` with the history
   searched, then `getTransaction` at `finalized`. A transaction that is served
   is settled like a listed one. One that a node which has seen the run's
-  finalized slot, and the slot the log holds the signature in, does not know,
-  and does not serve, emitted nothing: its events are deleted, its addresses
-  flagged, and it is counted `removed`. (The second slot is the higher one
-  when a run's finalized slot came from a node that was behind: a signature on
-  the list is behind the checkpoint, which an earlier run's node took further.)
-  **And only a node whose history reaches that slot is believed.** A node that
-  keeps nothing older than some slot knows no transaction from before it, and
-  says so of one the chain has in the words it uses for one the chain dropped.
-  So every `getSignatureStatuses` request carries one more signature: the
-  newest transaction the sweep has itself read from the finalized chain at the
-  asked-after slot or before it (behind the checkpoint, and not on the list).
-  "Not known" counts only from an answer that calls that one finalized in its
-  slot; from any other, nothing is fetched and nothing removed, and the run
-  says so in a `warn`.
+  finalized slot, and the slot the log holds the signature in, does not know
+  and does not serve is held against the finalized blocks, and where they show
+  that slot without it, it emitted nothing: its events are deleted, its
+  addresses flagged, and it is counted `removed`. (The second slot is the
+  higher one when a run's finalized slot came from a node that was behind: a
+  signature on the list is behind the checkpoint, which an earlier run's node
+  took further.)
+  **The node's "I do not know it" removes nothing by itself.** A node says
+  that of a transaction that was dropped with its fork, and in the same words
+  of every transaction in a part of the chain's history it does not keep:
+  everything before some slot, or a stretch in the middle, with older and
+  newer transactions known all the same. What a removal rests on is a
+  finalized block, which is a statement about its own slot whatever else the
+  node keeps (`getBlocksWithLimit` from the slot the log holds the signature
+  in, then `getBlock` of the slot that names, the signatures alone). Either it
+  is that slot's block, and does not list the signature. Or that slot has no
+  block and the first finalized block after it was built on one from before
+  it (`parentSlot`): the chain skipped the slot, which is what a dropped fork
+  leaves, and one block says so on its own. A node that does not have the
+  slot's block answers with a later one, built on that slot or on one after
+  it, and that shows nothing; neither does a refusal, or a block that lists a
+  signature the node says it does not know. Then nothing is removed, the run
+  says why in a `warn`, and the signature goes to the back of the list. Each
+  signature is held against its own slot, so one the node cannot decide holds
+  back no other, and a slot's blocks are read once a run however many
+  signatures the log holds in it.
   Only the execution the node was asked about
   goes: if another writer has stored the signature in another slot meanwhile,
   that is the execution it got once its fork was dropped, and it stays. If a
   removed transaction runs later after all, that execution is listed and read
-  like any other. Anything short of both answers — the node knows it and has
-  not finalized it, the node is behind, the two answers disagree — changes
-  nothing, and the next run asks again.
+  like any other. Anything short of all of it — the node knows the signature
+  and has not finalized it, the node is behind, its answers disagree, its
+  blocks do not show the slot — changes nothing, and the next run asks again.
 - **The checkpoint passes nothing unasked.** No run reads a slot behind the
   checkpoint again, so a signature goes on the list of what is still to be
   asked after (`raffle_sweep_pending`, a row each) in the transaction that
@@ -2206,7 +2218,12 @@ signatures every `RAFFLES_SWEEP_INTERVAL_SECS` (600):
   listing. A run reads the cluster's finalized slot first and takes up nothing
   the listing has above it. The first run starts at `deploy_slot`.
 - **Nothing is skipped.** A transaction the node does not serve, an answer
-  without its meta or its inner instructions, another slot or another outcome
+  without its meta or its inner instructions, or with an instruction that
+  cannot be read whole (no program, an account or data the answer does not
+  carry, an instruction of the program itself given as names without its
+  bytes: the reader passes over such an instruction or takes it for something
+  else, and it may have been an event, which a reading that replaces the
+  stored one would then delete), another slot or another outcome
   than the listing gave it, an event with no block time (the payload's, the
   listing's, then `getBlockTime`; never an invented one): the run ends there
   with the checkpoint before it, its row says `failed` with the reason in
@@ -2226,9 +2243,15 @@ signatures every `RAFFLES_SWEEP_INTERVAL_SECS` (600):
   lasts. And it goes in turns: the signatures no run has fetched yet, oldest
   slot first, then the ones fetched for nothing, longest ago first
   (`raffle_sweep_pending.asked_at`), so the ones a node gives no last word on
-  cannot take every run's budget ahead of the rest. (A run that spent its
+  cannot take every run's budget ahead of the rest. One the run fails on (an
+  answer it cannot read) goes to the back the same way before the run ends, or
+  every run would begin with it and end on it. (A run that spent its
   budget and got a last word on none of what it fetched is not due at once: it
   would go round the same list for nothing, so it waits for the interval.)
+  The block reads are on top of the budget: two requests for each slot a
+  signature the node neither knows nor serves is held in, so never more than
+  two for each transaction fetched by name, and none on a chain that dropped
+  nothing.
   Every turn
   lists all that is still unread to find its oldest 250. That is fine for the
   weeks a program has run before its cluster is turned on, and no way to read
@@ -2254,8 +2277,10 @@ log line (`warn`) names its signature. `progress.pending` is what the run
 had to ask after and got no last word on, and `raffle_sweep_pending` is the
 list itself, with when each signature was put there (`flagged_at`) and when a
 run last fetched it for nothing (`asked_at`): one that stays run after
-run is one the node will neither finalize nor disown, or one from before the
-history the node keeps, which the run's `warn` tells apart. `status = 'running'` with no
+run is one the node will neither finalize nor disown, or one in a slot the
+node has no block of, which the run's `warn` tells apart: the second kind
+goes once a node that keeps that part of the chain's history is asked
+(`SOLANA_RPC_URL`). `status = 'running'` with no
 `finished_at` is a run under way or one that left a backlog, and `failed` with
 the same `last_error` every time is a sweep stuck on one transaction: nothing
 past that slot is mended until it is read, so the fix is whatever makes it
@@ -2295,14 +2320,17 @@ is an error the next run reports.
 
 **What it leaves.** The sweep reads what the node lists and serves. A
 transaction its `getSignaturesForAddress` omits, which no lane delivered
-either, is not in the log, and nothing here finds it. A removal is a node's
-word, checked as far as an answer can be: the node has seen the slot, and its
-history reaches it. A node with a hole in the middle of its history, around
-the signature asked after and not around the older one it is held against, is
-not told apart from the chain not having the transaction. And a signature
-older than everything the sweep has read from the chain has nothing to be held
-against, so the sweep never removes it: it stays in the log and on the list,
-for someone to look at. What the log holds is
+either, is not in the log, and nothing here finds it. A removal rests on a
+finalized block as the node serves it: that the block is the chain's is the
+node's word, and nothing here verifies a block (its hash, its leader's
+signature). What a block shows is that the chain did not run the transaction
+in the slot the log holds it in. If the chain ran it in another slot, that
+execution is the listing's to bring, or the answers by name; a node that
+omits it from the one and does not know it by the other leaves it missing,
+and once the stored execution is removed nothing asks after that signature
+again. And a signature in a part of the chain's history the configured node
+has no blocks of is never removed by that node: it stays in the log and on
+the list until a node that keeps that history is asked. What the log holds is
 held against the chain's transactions, never against its accounts: that check
 is the snapshot diff's (PIG-156).
 
@@ -2315,10 +2343,14 @@ transactions, a signature the chain lacks, one the listing lacks and the node
 serves, each answer a run stops at, a run that ends past a slot with a
 signature there still to ask after, deliveries that come after the sweep has
 read their slot, a node that answers from behind the slot a signature is held
-in, a node whose history does not reach it, a backlog read in turns, what is
-asked after by name kept within the run's budget and given its share of it,
-signatures with no last word taking turns with the rest, and the schedule
-running it where there is a program.
+in, a node without the block of that slot (a hole around it, nothing that old,
+a block that lists what the node says it does not know), a slot the chain
+skipped shown by the block built past it, a signature the node cannot decide
+beside one it can, an answer with an instruction that cannot be read, a
+backlog read in turns, what is asked after by name kept within the run's
+budget and given its share of it, signatures with no last word, and one the
+run fails on, taking turns with the rest, and the schedule running it where
+there is a program.
 `crates/data-model/tests/raffles.rs` holds the writer to the contract: among
 the rest, a bare `INSERT` behind the checkpoint, as a release from before the
 sweep would make it, lands on the list, and a signature a delivery added to

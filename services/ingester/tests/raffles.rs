@@ -11,7 +11,7 @@
 //! And the signature sweep (PIG-120), at the end: what the lanes dropped or
 //! misread, mended from a finalized chain that a loopback node serves.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -1253,11 +1253,19 @@ struct Chain {
     /// `getSignatureStatuses`' answer for a signature the listing lacks,
     /// which is `null` without one here.
     statuses: BTreeMap<String, Value>,
-    /// The slot that answer is given at, where it is not the finalized one.
+    /// The slot the node that is asked after signatures has seen, where it
+    /// is not the finalized one: its statuses are given at it, and its
+    /// blocks end there.
     status_slot: Option<u64>,
-    /// The oldest slot the node keeps a transaction of, where it does not
-    /// keep them all: of an older one it knows nothing, by either answer.
-    history_from: Option<u64>,
+    /// The slots the node keeps nothing of, both included, where it does not
+    /// keep everything: no transaction of them by either answer, and no
+    /// block.
+    lacks: Option<(u64, u64)>,
+    /// Slots the chain took no block in: the block after them was built on
+    /// the one before.
+    skipped: BTreeSet<u64>,
+    /// What a slot's block holds besides the listed transactions.
+    in_blocks: BTreeMap<u64, Vec<String>>,
     /// The most signatures one page of the listing carries.
     page: usize,
     /// Whether the listing dates its entries.
@@ -1276,7 +1284,9 @@ impl Chain {
             answers: BTreeMap::new(),
             statuses: BTreeMap::new(),
             status_slot: None,
-            history_from: None,
+            lacks: None,
+            skipped: BTreeSet::new(),
+            in_blocks: BTreeMap::new(),
             page: 1_000,
             listing_times: true,
             block_time: None,
@@ -1313,11 +1323,27 @@ impl Chain {
         listed.answer["meta"]["err"] = failure();
     }
 
+    /// Whether the node keeps what the chain has in `slot`.
+    fn keeps(&self, slot: u64) -> bool {
+        self.lacks
+            .is_none_or(|(from, through)| slot < from || slot > through)
+    }
+
+    /// The newest slot the node that is asked after signatures has seen.
+    fn seen(&self) -> u64 {
+        self.status_slot.unwrap_or(self.tip)
+    }
+
+    /// Whether the chain has a block in `slot`, as far as that node has seen.
+    fn block_in(&self, slot: u64) -> bool {
+        slot <= self.seen() && !self.skipped.contains(&slot)
+    }
+
     fn result(&self, method: &str, params: &Value) -> Result<Value, &'static str> {
         let known = |signature: &str| {
-            self.listed.iter().find(|l| {
-                l.signature == signature && self.history_from.is_none_or(|from| l.slot >= from)
-            })
+            self.listed
+                .iter()
+                .find(|l| l.signature == signature && self.keeps(l.slot))
         };
         match method {
             "getSlot" => Ok(json!(self.tip)),
@@ -1383,8 +1409,58 @@ impl Chain {
                     })
                     .collect();
                 Ok(json!({
-                    "context": {"slot": self.status_slot.unwrap_or(self.tip)},
+                    "context": {"slot": self.seen()},
                     "value": statuses,
+                }))
+            }
+            // The first blocks the node keeps from a slot on: a node that
+            // does not have that slot's answers with a later one, as if
+            // nothing lay between.
+            "getBlocksWithLimit" => {
+                let start = params[0].as_u64().ok_or("no slot")?;
+                let limit = params[1].as_u64().ok_or("no limit")? as usize;
+                if params[2]["commitment"] != "finalized" {
+                    return Err("not at finalized");
+                }
+                let blocks: Vec<u64> = (start..=self.seen())
+                    .filter(|slot| self.block_in(*slot) && self.keeps(*slot))
+                    .take(limit)
+                    .collect();
+                Ok(json!(blocks))
+            }
+            "getBlock" => {
+                let slot = params[0].as_u64().ok_or("no slot")?;
+                let options = &params[1];
+                if options["commitment"] != "finalized"
+                    || options["transactionDetails"] != "signatures"
+                {
+                    return Err("not the block read the sweep makes");
+                }
+                if slot > self.seen() {
+                    return Err("Block not available for slot");
+                }
+                // One answer for both, as a node gives it.
+                if !self.block_in(slot) || !self.keeps(slot) {
+                    return Err(
+                        "Slot was skipped, or missing due to ledger jump to recent snapshot",
+                    );
+                }
+                let parent = (0..slot)
+                    .rev()
+                    .find(|slot| !self.skipped.contains(slot))
+                    .unwrap_or(0);
+                let mut signatures: Vec<&str> = self
+                    .listed
+                    .iter()
+                    .filter(|l| l.slot == slot)
+                    .map(|l| l.signature.as_str())
+                    .collect();
+                if let Some(more) = self.in_blocks.get(&slot) {
+                    signatures.extend(more.iter().map(String::as_str));
+                }
+                Ok(json!({
+                    "blockHeight": slot, "blockTime": at(slot).timestamp(),
+                    "parentSlot": parent, "signatures": signatures,
                 }))
             }
             _ => Err("a method this node does not have"),
@@ -1430,10 +1506,21 @@ async fn node(chain: Chain) -> (DasClient, Node) {
                         .push((method.clone(), request["params"].clone()));
                     match chain.result(&method, &request["params"]) {
                         Ok(result) => json!({"jsonrpc": "2.0", "id": "indexer", "result": result}),
-                        Err(message) => json!({
-                            "jsonrpc": "2.0", "id": "indexer",
-                            "error": {"code": -32602, "message": message},
-                        }),
+                        Err(message) => {
+                            // The codes a node gives for a slot it has no
+                            // block of; anything else is a refused request.
+                            let code = if message.starts_with("Slot was skipped") {
+                                -32007
+                            } else if message.starts_with("Block not available") {
+                                -32004
+                            } else {
+                                -32602
+                            };
+                            json!({
+                                "jsonrpc": "2.0", "id": "indexer",
+                                "error": {"code": code, "message": message},
+                            })
+                        }
                     }
                     .to_string()
                 };
@@ -1863,8 +1950,10 @@ async fn a_failed_transaction_is_fetched_only_where_the_log_holds_it(pool: PgPoo
 
 /// Events of a transaction the finalized chain does not have at all are
 /// deleted, and counted apart — but only on the word of a node that has seen
-/// the slot the run began at, given twice. Short of that the events stay and
-/// the signature is asked after again, although the checkpoint has passed it.
+/// the slot the run began at, given twice, and on the finalized block of the
+/// slot the log holds them in, which does not hold the transaction. Short of
+/// that the events stay and the signature is asked after again, although the
+/// checkpoint has passed it.
 #[sqlx::test(migrations = "../../crates/data-model/migrations")]
 #[ignore = "needs DATABASE_URL"]
 async fn events_of_a_transaction_the_finalized_chain_lacks_are_removed(pool: PgPool) {
@@ -1914,11 +2003,12 @@ async fn events_of_a_transaction_the_finalized_chain_lacks_are_removed(pool: PgP
     let statuses = asked(&node, "getSignatureStatuses");
     assert_eq!(statuses.len(), 2);
     for params in statuses {
-        // With the claim of its slot, which the sweep read from the chain:
-        // what the answer has to know for its "not known" to count.
-        assert_eq!(params[0], json!([stray.signature, claim.signature]));
+        assert_eq!(params[0], json!([stray.signature]));
         assert_eq!(params[1]["searchTransactionHistory"], true);
     }
+    // No block was read yet: a block is what a removal rests on, and no
+    // answer so far has been "it is not there".
+    assert!(asked(&node, "getBlock").is_empty());
 
     // Finalized by one answer, and not there by the next: no last word.
     {
@@ -1937,10 +2027,20 @@ async fn events_of_a_transaction_the_finalized_chain_lacks_are_removed(pool: PgP
         std::slice::from_ref(&stray.signature)
     );
 
-    // A node that is caught up knows nothing of it, by either answer.
+    // A node that is caught up knows nothing of it, by either answer, and
+    // the finalized block of its slot holds the claim and not it.
     node.lock().unwrap().statuses.clear();
     let report = sweep::run(&pool, &das, &raffles).await.unwrap();
     assert_eq!(left(&report), (0, 1, 1));
+    assert_eq!(
+        asked(&node, "getBlocksWithLimit"),
+        [json!([SLOT + 1, 1, {"commitment": "finalized"}])]
+    );
+    let blocks = asked(&node, "getBlock");
+    assert_eq!(blocks.len(), 1);
+    assert_eq!(blocks[0][0], json!(SLOT + 1));
+    assert_eq!(blocks[0][1]["commitment"], "finalized");
+    assert_eq!(blocks[0][1]["transactionDetails"], "signatures");
     assert_eq!(
         (report.events_deleted, report.replaced, report.recovered),
         (1, 0, 0)
@@ -2651,14 +2751,17 @@ async fn what_is_asked_after_by_name_is_fetched_within_the_runs_budget(pool: PgP
     assert_eq!(swept(&pool).await.status, "done");
     assert!(!sweep::due(&pool, &program, hour).await);
 
-    // With the budget for both, both get their turn.
+    // With the budget for both, both get their turn. They were held in one
+    // slot, and its block is read once for the two.
     node.lock().unwrap().statuses.clear();
+    let blocks = asked(&node, "getBlock").len();
     let report = sweep::run_with(&pool, &das, &raffles, 5).await.unwrap();
     assert_eq!(
         (report.pending, report.removed, report.behind),
         (0, 2, false)
     );
     assert_eq!(fetched(&node).len(), 9);
+    assert_eq!(asked(&node, "getBlock").len(), blocks + 1);
     assert_eq!(held().await, 0);
     assert!(to_ask_after(&pool).await.is_empty());
     raffles::drain(&pool).await;
@@ -2739,17 +2842,16 @@ async fn signatures_with_no_last_word_do_not_keep_the_rest_from_their_turn(pool:
     assert_eq!(rows(&pool, false).await, complete);
 }
 
-/// A node that keeps no history older than some slot does not know a
-/// transaction from before it, and says so of one the chain has in the words
-/// it uses for one the chain dropped. So "I do not know it" counts only from
-/// an answer that knows another transaction the sweep has read from the
-/// finalized chain, in that slot or an earlier one. Without that nothing is
-/// removed: here a transaction the chain has, which a lane delivered behind
-/// the checkpoint, is kept through a node's gap and settled once the node
-/// has its history back.
+/// A node says "I do not know it" of a transaction the chain dropped, and in
+/// the same words of one the chain has, in a part of its history the node
+/// does not keep. Knowing older and newer transactions does not tell the two
+/// apart, so nothing is removed on those words: only on the finalized block
+/// of the slot the log holds the signature in. Here a transaction the chain
+/// has, which a lane delivered behind the checkpoint, is kept through every
+/// gap a node can have around it, and settled once the node has it back.
 #[sqlx::test(migrations = "../../crates/data-model/migrations")]
 #[ignore = "needs DATABASE_URL"]
-async fn a_node_whose_history_does_not_reach_a_signature_has_no_word_on_it(pool: PgPool) {
+async fn a_node_without_the_block_of_a_signatures_slot_removes_nothing(pool: PgPool) {
     let [create, claim, request, fulfill] = lifecycle();
     let all = [&create, &claim, &request, &fulfill];
     let complete = complete_log(&pool, &all).await;
@@ -2769,39 +2871,71 @@ async fn a_node_whose_history_does_not_reach_a_signature_has_no_word_on_it(pool:
 
     // It arrives late, behind the checkpoint, and is to be asked after.
     deliver(&pool, &[&request]).await;
-    assert_eq!(
-        to_ask_after(&pool).await,
-        std::slice::from_ref(&request.signature)
-    );
+    let kept = || async {
+        assert_eq!(logged(&pool, &request.signature).await.len(), 1);
+        assert_eq!(
+            to_ask_after(&pool).await,
+            std::slice::from_ref(&request.signature)
+        );
+    };
+    kept().await;
+    let block_reads = |node: &Node| {
+        (
+            asked(node, "getBlocksWithLimit").last().cloned(),
+            asked(node, "getBlock")
+                .last()
+                .map(|params| params[0].clone()),
+        )
+    };
 
-    // The node that answers is at the tip and has nothing from before the
-    // checkpoint's slot: it knows neither the request nor the claim before
-    // it, which the sweep read from the finalized chain.
+    // The node is at the tip and knows the transactions before and after it,
+    // which the sweep read from the finalized chain. It knows nothing of the
+    // request's slot, by either answer, and does not have that slot's block:
+    // the first block it has from there on was built on the very slot.
     let fetches = fetched(&node).len();
-    node.lock().unwrap().history_from = Some(SLOT + 3);
+    node.lock().unwrap().lacks = Some((SLOT + 2, SLOT + 2));
     let report = sweep::run(&pool, &das, &raffles).await.unwrap();
     assert_eq!(
         (report.signatures, report.pending, report.removed),
         (0, 1, 0)
     );
-    assert_eq!(logged(&pool, &request.signature).await.len(), 1);
+    kept().await;
+    // Asked for by name, and then for the blocks.
+    assert_eq!(fetched(&node).len(), fetches + 1);
+    assert_eq!(fetched(&node).last(), Some(&request.signature));
     assert_eq!(
-        to_ask_after(&pool).await,
-        std::slice::from_ref(&request.signature)
+        block_reads(&node),
+        (
+            Some(json!([SLOT + 2, 1, {"commitment": "finalized"}])),
+            Some(json!(SLOT + 3))
+        )
     );
-    // Asked together with the claim, in one request: one answer, one node.
-    let statuses = asked(&node, "getSignatureStatuses");
-    assert_eq!(
-        statuses.last().unwrap()[0],
-        json!([request.signature, claim.signature])
-    );
-    // And not fetched: there was no first word to confirm.
-    assert_eq!(fetched(&node).len(), fetches);
+
+    // A node that keeps nothing from before the checkpoint's slot answers
+    // the same way, with the first block it keeps.
+    node.lock().unwrap().lacks = Some((0, SLOT + 2));
+    let report = sweep::run(&pool, &das, &raffles).await.unwrap();
+    assert_eq!((report.pending, report.removed), (1, 0));
+    kept().await;
+    assert_eq!(block_reads(&node).1, Some(json!(SLOT + 3)));
+
+    // And one that serves the slot's block, with the request in it, while it
+    // neither knows nor serves the request: its answers disagree.
+    {
+        let mut chain = node.lock().unwrap();
+        chain.lacks = None;
+        chain
+            .in_blocks
+            .insert(SLOT + 2, vec![request.signature.clone()]);
+    }
+    let report = sweep::run(&pool, &das, &raffles).await.unwrap();
+    assert_eq!((report.pending, report.removed), (1, 0));
+    kept().await;
+    assert_eq!(block_reads(&node).1, Some(json!(SLOT + 2)));
 
     // A node with its history, which has the request where the log holds it.
     {
         let mut chain = node.lock().unwrap();
-        chain.history_from = None;
         chain
             .answers
             .insert(request.signature.clone(), request.answer());
@@ -2818,4 +2952,235 @@ async fn a_node_whose_history_does_not_reach_a_signature_has_no_word_on_it(pool:
     assert!(to_ask_after(&pool).await.is_empty());
     raffles::drain(&pool).await;
     assert_eq!(rows(&pool, false).await, complete);
+}
+
+/// A fork that was dropped leaves its slots without a block, and a node has
+/// one answer for a slot the chain skipped and for a block it does not keep.
+/// What tells them apart is the first finalized block after the slot: built
+/// on a block from before it, it says the chain did not take that slot.
+#[sqlx::test(migrations = "../../crates/data-model/migrations")]
+#[ignore = "needs DATABASE_URL"]
+async fn a_slot_the_chain_skipped_is_shown_by_the_block_built_past_it(pool: PgPool) {
+    let [create, claim, request, fulfill] = lifecycle();
+    let all = [&create, &claim, &request, &fulfill];
+    let complete = complete_log(&pool, &all).await;
+    // Read by a lane on a fork of two slots, which the chain then skipped.
+    let stray = claim_by(7, SLOT + 5, 21, 1);
+    deliver(&pool, &[&create, &claim, &request, &fulfill, &stray]).await;
+    raffles::drain(&pool).await;
+
+    let raffles = follower(PROGRAM);
+    let mut chain = Chain::of(&all);
+    chain.skipped = BTreeSet::from([SLOT + 5, SLOT + 6]);
+    // The node does not keep the two blocks after them either, so the first
+    // one it has from there on says nothing of the slots in between.
+    chain.lacks = Some((SLOT + 7, SLOT + 8));
+    let (das, node) = node(chain).await;
+    let report = sweep::run(&pool, &das, &raffles).await.unwrap();
+    assert_eq!(
+        (report.signatures, report.pending, report.removed),
+        (4, 1, 0)
+    );
+    assert_eq!(logged(&pool, &stray.signature).await.len(), 1);
+    assert_eq!(asked(&node, "getBlock").last().unwrap()[0], json!(SLOT + 9));
+
+    // With the block that was built past them, on the one before them.
+    node.lock().unwrap().lacks = None;
+    let report = sweep::run(&pool, &das, &raffles).await.unwrap();
+    assert_eq!((report.pending, report.removed), (0, 1));
+    assert!(logged(&pool, &stray.signature).await.is_empty());
+    assert_eq!(
+        asked(&node, "getBlocksWithLimit").last().unwrap()[0],
+        json!(SLOT + 5)
+    );
+    assert_eq!(asked(&node, "getBlock").last().unwrap()[0], json!(SLOT + 7));
+    assert!(to_ask_after(&pool).await.is_empty());
+    raffles::drain(&pool).await;
+    assert_eq!(rows(&pool, false).await, complete);
+}
+
+/// Each signature is held against the block of its own slot. One in a part
+/// of the chain's history the node does not keep stays where it is, and does
+/// not keep a newer one, asked after in the same breath, from being removed
+/// on a block the node does have.
+#[sqlx::test(migrations = "../../crates/data-model/migrations")]
+#[ignore = "needs DATABASE_URL"]
+async fn a_signature_the_node_cannot_decide_holds_back_no_other(pool: PgPool) {
+    let [create, claim, request, fulfill] = lifecycle();
+    let all = [&create, &claim, &request, &fulfill];
+    let complete = complete_log(&pool, &all).await;
+    deliver(&pool, &all).await;
+    raffles::drain(&pool).await;
+
+    let raffles = follower(PROGRAM);
+    let (das, node) = node(Chain::of(&all)).await;
+    let report = sweep::run(&pool, &das, &raffles).await.unwrap();
+    assert!(report.is_noop());
+
+    // Two from a lane, minutes late, of forks that were dropped: behind the
+    // checkpoint, so both are to be asked after.
+    let (older, newer) = (claim_by(7, SLOT + 1, 21, 1), claim_by(8, SLOT + 3, 22, 2));
+    deliver(&pool, &[&older, &newer]).await;
+    assert_eq!(to_ask_after(&pool).await.len(), 2);
+
+    // The node keeps nothing from before the newer one's slot.
+    let statuses = asked(&node, "getSignatureStatuses").len();
+    node.lock().unwrap().lacks = Some((0, SLOT + 2));
+    let report = sweep::run(&pool, &das, &raffles).await.unwrap();
+    assert_eq!(
+        (report.signatures, report.pending, report.removed),
+        (0, 1, 1)
+    );
+    assert_eq!(logged(&pool, &older.signature).await.len(), 1);
+    assert!(logged(&pool, &newer.signature).await.is_empty());
+    assert_eq!(
+        to_ask_after(&pool).await,
+        std::slice::from_ref(&older.signature)
+    );
+    // One request for the two, the older first.
+    let asked_after = asked(&node, "getSignatureStatuses");
+    assert_eq!(asked_after.len(), statuses + 1);
+    assert_eq!(
+        asked_after.last().unwrap()[0],
+        json!([older.signature, newer.signature])
+    );
+
+    // Once the node has the older one's block, that one goes too.
+    node.lock().unwrap().lacks = None;
+    let report = sweep::run(&pool, &das, &raffles).await.unwrap();
+    assert_eq!((report.pending, report.removed), (0, 1));
+    assert!(to_ask_after(&pool).await.is_empty());
+    raffles::drain(&pool).await;
+    assert_eq!(rows(&pool, false).await, complete);
+}
+
+/// A reading takes the place of what the log holds, and the events it has no
+/// place for are deleted. So it is taken only from an answer every
+/// instruction of which was read whole: one the reader had to pass over may
+/// have been the event, and an answer short of it would delete an event the
+/// chain has. The run stops there, with the log as it was.
+#[sqlx::test(migrations = "../../crates/data-model/migrations")]
+#[ignore = "needs DATABASE_URL"]
+async fn an_answer_with_an_instruction_that_cannot_be_read_deletes_nothing(pool: PgPool) {
+    let [create, claim, request, fulfill] = lifecycle();
+    let all = [&create, &claim, &request, &fulfill];
+    let complete = complete_log(&pool, &all).await;
+    deliver(&pool, &all).await;
+    raffles::drain(&pool).await;
+    assert_eq!(rows(&pool, false).await, complete);
+
+    let raffles = follower(PROGRAM);
+    let (das, node) = node(Chain::of(&all)).await;
+    // The claim's event, as the last inner instruction of its answer.
+    let with_event = |change: &dyn Fn(&mut Value)| {
+        let mut answer = claim.answer();
+        let inner = answer["meta"]["innerInstructions"][0]["instructions"]
+            .as_array_mut()
+            .unwrap();
+        change(inner.last_mut().unwrap());
+        answer
+    };
+    let cases = [
+        (
+            // Passed over by the reader: the transaction reads as one that
+            // emitted nothing.
+            "does not say what became of it",
+            with_event(&|event| {
+                event.as_object_mut().unwrap().remove("programId");
+            }),
+        ),
+        (
+            // Read, and taken for something other than an event.
+            "does not say what became of it",
+            with_event(&|event| event["accounts"] = json!([7])),
+        ),
+        (
+            "does not say what became of it",
+            with_event(&|event| {
+                event.as_object_mut().unwrap().remove("data");
+            }),
+        ),
+        (
+            // As a node gives an instruction of a program it knows: names,
+            // and no bytes.
+            "an instruction of the program without its data",
+            with_event(&|event| {
+                *event = json!({
+                    "program": "raffles", "programId": pk(PROGRAM),
+                    "parsed": {"type": "event", "info": {}}, "stackHeight": 2,
+                })
+            }),
+        ),
+    ];
+    for (why, answer) in cases {
+        node.lock()
+            .unwrap()
+            .answers
+            .insert(claim.signature.clone(), answer);
+        let error = sweep::run(&pool, &das, &raffles).await.unwrap_err();
+        let error = format!("{error:#}");
+        assert!(error.contains(why), "{why}: {error}");
+        assert!(error.contains(&claim.signature), "{why}: {error}");
+        // The slot before it, and the log as it was.
+        let state = swept(&pool).await;
+        assert_eq!(state.status, "failed", "{why}");
+        assert_eq!(state.checkpoint.unwrap().slot, SLOT as i64, "{why}");
+        assert_eq!(logged(&pool, &claim.signature).await.len(), 1, "{why}");
+        raffles::drain(&pool).await;
+        assert_eq!(rows(&pool, false).await, complete, "{why}");
+    }
+
+    node.lock().unwrap().answers.clear();
+    let report = sweep::run(&pool, &das, &raffles).await.unwrap();
+    assert!(report.is_noop());
+    assert_eq!((report.signatures, report.unchanged), (3, 3));
+    assert_eq!(rows(&pool, false).await, complete);
+}
+
+/// A signature the run fails on goes to the back like one the node gave no
+/// last word on, before the run ends. The next run would begin with it
+/// otherwise, and a signature that fails every time would be all any run
+/// ever asked after.
+#[sqlx::test(migrations = "../../crates/data-model/migrations")]
+#[ignore = "needs DATABASE_URL"]
+async fn a_signature_the_run_fails_on_does_not_keep_the_rest_from_their_turn(pool: PgPool) {
+    let [create, claim, request, fulfill] = lifecycle();
+    let all = [&create, &claim, &request, &fulfill];
+    let strays = [claim_by(7, SLOT + 1, 21, 1), claim_by(8, SLOT + 1, 22, 2)];
+    deliver(&pool, &all).await;
+    deliver(&pool, &strays.iter().collect::<Vec<_>>()).await;
+    raffles::drain(&pool).await;
+    // In the order a run takes signatures nobody has asked after.
+    let mut order: Vec<&Tx> = strays.iter().collect();
+    order.sort_by(|a, b| a.signature.cmp(&b.signature));
+    let [first, second] = [order[0], order[1]];
+
+    let raffles = follower(PROGRAM);
+    let mut chain = Chain::of(&all);
+    // The node serves the first one without its meta, every time.
+    let mut unreadable = first.answer();
+    unreadable["meta"] = Value::Null;
+    chain.answers.insert(first.signature.clone(), unreadable);
+    let (das, node) = node(chain).await;
+
+    let error = sweep::run(&pool, &das, &raffles).await.unwrap_err();
+    assert!(format!("{error:#}").contains(&first.signature));
+    assert_eq!(fetched(&node).last(), Some(&first.signature));
+    assert_eq!(swept(&pool).await.status, "failed");
+    assert_eq!(to_ask_after(&pool).await.len(), 2);
+
+    // The next run fails on it too, after the other has had its turn.
+    let error = sweep::run(&pool, &das, &raffles).await.unwrap_err();
+    assert!(format!("{error:#}").contains(&first.signature));
+    let fetches = fetched(&node);
+    assert_eq!(
+        fetches[fetches.len() - 2..],
+        [second.signature.clone(), first.signature.clone()]
+    );
+    assert!(logged(&pool, &second.signature).await.is_empty());
+    assert_eq!(logged(&pool, &first.signature).await.len(), 1);
+    assert_eq!(
+        to_ask_after(&pool).await,
+        std::slice::from_ref(&first.signature)
+    );
 }

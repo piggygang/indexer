@@ -49,20 +49,24 @@
 //!   over what it cannot read has an event missing behind its checkpoint,
 //!   where nothing looks again.
 //! - **"Emitted nothing" is only ever the node's word.** The stored events of
-//!   a transaction are deleted when its finalized reading has none, so a
-//!   reading is taken only from a payload that is all there
-//!   (`indexer_ingest::decode::execution`), and a signature is given up as
-//!   absent only when a node that has seen the run's finalized slot, and
-//!   the slot the log holds the signature in, says it does not know it, twice
-//!   over: by `getSignatureStatuses` with its history searched, and by
-//!   `getTransaction` at `finalized`.
-//! - **And only the word of a node whose history reaches that far back.** A
-//!   node that keeps no history older than some slot does not know anything
-//!   before it either, and says so in the same words. So the answer that does
-//!   not know a signature has to know another one, in the same breath: a
-//!   transaction the sweep has already read from the finalized chain, in that
-//!   slot or an earlier one (`raffles::witness`). Without it nothing is
-//!   removed, and the signature keeps its place on the list.
+//!   a transaction are deleted when its finalized reading has none, and the
+//!   ones past the number it has. So a reading is taken only from a payload
+//!   that is all there, every instruction of it read whole
+//!   (`indexer_ingest::decode::execution`): one the reader had to pass over
+//!   may have been an event.
+//! - **A signature is given up as absent on the block of its slot, never on
+//!   what a node does not know.** A node says "I do not know it" of a
+//!   transaction that was dropped with its fork, and in the same words of
+//!   every transaction in a part of the chain's history it does not keep,
+//!   everything before some slot or a stretch in the middle. So that answer,
+//!   given twice by a node that has seen the run's finalized slot and the
+//!   slot the log holds the signature in (`getSignatureStatuses` with its
+//!   history searched, `getTransaction` at `finalized`), only sends the sweep
+//!   to the blocks ([`shown`]): the finalized block of that slot, which does
+//!   not hold the signature, or the first finalized block after it, built on
+//!   a block from before it, which makes the slot one the chain skipped.
+//!   Each signature is held against its own slot. A node that cannot show
+//!   either removes nothing, and the signature keeps its place on the list.
 //! - **What gets no last word is asked after again.** A signature the node
 //!   knows and has not finalized, or one asked of a node that was behind,
 //!   keeps its events and its place on the list. It leaves the list only in
@@ -79,9 +83,10 @@
 //!   of it whatever the listing took, so a backlog of the one cannot keep the
 //!   other waiting, and they take turns: the ones never asked after first,
 //!   then the ones asked longest ago, so the ones a node gives no last word
-//!   on cannot hold up the rest. A run that leaves some of either behind says
-//!   so (`behind`) and is due again at once, so a backlog is read in turns
-//!   with the schedule's other jobs.
+//!   on cannot hold up the rest — nor can one the run fails on, which goes to
+//!   the back before the run ends. A run that leaves some of either behind
+//!   says so (`behind`) and is due again at once, so a backlog is read in
+//!   turns with the schedule's other jobs.
 //! - **It does not read NFTs.** The transactions go to the raffles decoder
 //!   alone: an NFT's own gaps are the reconcile's, by other means.
 //!
@@ -90,12 +95,12 @@
 //! drift metric: transactions recovered, replaced or removed by the run. On a
 //! healthy deployment it stays at 0.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, ensure, Context};
 use chrono::{DateTime, Utc};
-use indexer_das::{DasClient, SignatureInfo, SignatureStatus, MAX_SIGNATURE_STATUSES};
+use indexer_das::{DasClient, DasError, SignatureInfo, SignatureStatus, MAX_SIGNATURE_STATUSES};
 use indexer_data_model::raffles::sweep::{self as state, Checkpoint, Finished, LastRun, Verified};
 use indexer_data_model::raffles::{self as store, Removal, Settled};
 use indexer_data_model::PgPool;
@@ -112,6 +117,11 @@ use super::Raffles;
 /// run past it: a slot's listed transactions are never split between two
 /// runs, and the ones asked after by name have their share ([`reserve`])
 /// even when the listing took all of it.
+///
+/// The blocks are read on top of it, and only for a signature the node
+/// neither knows nor serves: two requests for each slot such a signature is
+/// held in ([`shown`]), so never more than two for each transaction fetched,
+/// and none on a chain that dropped nothing.
 pub const BUDGET: usize = 250;
 
 /// Of a run's budget, what the asking by name may fetch whatever the listing
@@ -162,10 +172,10 @@ pub struct Report {
     /// Events stored by `replaced`, in place of the deleted ones.
     pub events_restored: u64,
     /// Signatures the run had to ask after by name and got no last word on:
-    /// the node has not finalized them, or it was behind, or its history was
-    /// not shown to reach them, or the log holds another execution than the
-    /// one asked after, or the run's budget was spent before their turn. Left
-    /// as they are, and asked after again by the next run.
+    /// the node has not finalized them, or it was behind, or its blocks do
+    /// not show their slot without them, or the log holds another execution
+    /// than the one asked after, or the run's budget was spent before their
+    /// turn. Left as they are, and asked after again by the next run.
     pub pending: u64,
     /// Invocations of the program the decoder could not read.
     pub skipped: u64,
@@ -416,7 +426,6 @@ async fn sweep(
     let asked = Unlisted {
         slots: (passed + 1, through),
         tip,
-        since: i64::try_from(program.deploy_slot).context("deploy_slot does not fit a bigint")?,
         // What the listing left of the run's allowance, and its own share
         // of it where that is more.
         budget: budget
@@ -601,7 +610,22 @@ async fn settle(
                     "{signature}: listed as failed and fetched as succeeded"
                 );
             }
-            raffles.decoder().decode(&update)
+            let invocations = decode::invocations(&update);
+            // The node turns an instruction of a program it knows into named
+            // fields and drops the bytes. It does not know this one, and if
+            // it ever did, every reading would be of a transaction that
+            // emitted nothing.
+            let program_id = &raffles.program().program_id;
+            ensure!(
+                invocations
+                    .iter()
+                    .all(|invocation| invocation.program_id != *program_id
+                        || invocation.data.is_some()),
+                "{signature}: the node's answer has an instruction of the program without its data"
+            );
+            raffles
+                .decoder()
+                .decode_invocations(signature, &invocations)
         }
     };
 
@@ -664,8 +688,6 @@ struct Unlisted {
     slots: (i64, i64),
     /// The cluster's finalized slot when the run began.
     tip: i64,
-    /// The program's first slot.
-    since: i64,
     /// Transactions it may still fetch.
     budget: usize,
 }
@@ -689,6 +711,72 @@ struct Candidate {
     asked_at: Option<DateTime<Utc>>,
 }
 
+/// What a node's finalized blocks show of one slot.
+enum Shown {
+    /// The slot's own block, by the signatures of its transactions.
+    Block(HashSet<String>),
+    /// No block: the first finalized block after the slot (`next`) was built
+    /// on one from before it (`parent`), so the chain skipped the slot.
+    Skipped { next: i64, parent: i64 },
+    /// Neither, and why: nothing the node's blocks say is about this slot.
+    Nothing(String),
+}
+
+/// What the node's finalized blocks show of `slot`.
+///
+/// This is what a removal rests on, and not the node's "I do not know that
+/// signature": a node says that of a transaction that was dropped with its
+/// fork, and of every transaction in a part of the chain's history it does
+/// not keep. A block is a statement about its own slot. The slot's block
+/// lists what ran in it. And a block names the one it was built on, so the
+/// first finalized block after `slot`, if it was built on one from before
+/// `slot`, says the chain did not take that slot — on the word of that one
+/// block, whatever else the node has or lacks. A node that does not have the
+/// slot's block answers with a later one, built on that slot or on one after
+/// it, and that shows nothing; so does a node that lists a block and does not
+/// serve it, or refuses the question.
+///
+/// A refusal is the node's answer, and shows nothing. No answer at all, or
+/// one of another shape, is an error like any other read's.
+async fn shown(das: &DasClient, slot: i64) -> anyhow::Result<Shown> {
+    let refused = |error: DasError| match error {
+        DasError::Rpc { code: Some(_), .. } => Ok(Shown::Nothing(error.to_string())),
+        error => Err(error).with_context(|| format!("reading the finalized block of slot {slot}")),
+    };
+    let next = match das.get_first_finalized_block(slot).await {
+        Ok(Some(next)) => next,
+        Ok(None) => {
+            return Ok(Shown::Nothing(
+                "the node has no finalized block from there on".into(),
+            ))
+        }
+        Err(error) => return refused(error),
+    };
+    let block = match das.get_finalized_block(next).await {
+        Ok(Some(block)) => block,
+        Ok(None) => {
+            return Ok(Shown::Nothing(format!(
+                "the node lists a block in slot {next} and has none"
+            )))
+        }
+        Err(error) => return refused(error),
+    };
+    Ok(if next == slot {
+        Shown::Block(block.signatures.into_iter().collect())
+    } else if block.parent_slot < slot {
+        Shown::Skipped {
+            next,
+            parent: block.parent_slot,
+        }
+    } else {
+        Shown::Nothing(format!(
+            "the node's first block from there on is in slot {next}, built on slot {}: it does \
+             not have the blocks in between",
+            block.parent_slot
+        ))
+    })
+}
+
 /// Asks after every signature on the list of what is still to be asked after
 /// (`sweep::pending`), and after every one the log holds in the slots above
 /// the checkpoint that the run has the whole listing of.
@@ -701,16 +789,14 @@ struct Candidate {
 /// are deleted. If it runs later after all, that execution is listed and read
 /// like any other.
 ///
-/// Deleted only on a node's word that it is not there, given twice by one
-/// that has seen the slot the run began at and the slot the log holds the
-/// signature in, whose history is shown to reach that slot by the same answer
-/// knowing an older transaction of the finalized chain (`raffles::witness`),
-/// and only where the log still holds what it held when the node was asked.
-/// Anything short of that — the node has it and it is not final, the node is
-/// behind, it does not know the older transaction either, the two answers
-/// disagree — leaves the events where they are. A signature on the list stays
-/// there, and one above the checkpoint is in the next run's slots, or goes on
-/// the list when the checkpoint passes it.
+/// Deleted only where a node that has seen the slot the run began at and the
+/// slot the log holds the signature in says twice that it is not there, the
+/// finalized blocks show that slot without it ([`shown`]), and the log still
+/// holds what it held when the node was asked. Anything short of that — the
+/// node has it and it is not final, the node is behind, it does not have the
+/// slot's block, the answers disagree — leaves the events where they are. A
+/// signature on the list stays there, and one above the checkpoint is in the
+/// next run's slots, or goes on the list when the checkpoint passes it.
 ///
 /// Each transaction it fetches is one of the run's budget, and they are
 /// fetched in turns: the signatures no run has fetched yet, oldest slot
@@ -779,29 +865,19 @@ async fn unlisted(
     // A transaction was fetched and the node had a last word on it.
     let mut resolved = false;
     let mut waiting = candidates.len() as u64;
-    let mut unvouched = false;
-    // One place in each request is the witness's.
-    'asking: for chunk in candidates.chunks(MAX_SIGNATURE_STATUSES - 1) {
+    // What the blocks show of each slot a signature had to be held against:
+    // read once a run, since a fork that was dropped took a block's worth of
+    // transactions with it.
+    let mut blocks: HashMap<i64, Shown> = HashMap::new();
+    'asking: for chunk in candidates.chunks(MAX_SIGNATURE_STATUSES) {
         if budget == 0 {
             break;
         }
-        // A transaction the finalized chain has, as old as the oldest one
-        // asked after here or older: what the answer has to know for its
-        // "I do not know it" to be about the chain and not about how far
-        // back the node's history goes.
-        let oldest = chunk.iter().map(|c| c.slot).min().unwrap_or(i64::MAX);
-        let witness = store::witness(pool, oldest, asked.since, from - 1).await?;
-        let mut signatures: Vec<String> = chunk.iter().map(|c| c.signature.clone()).collect();
-        signatures.extend(witness.iter().map(|(signature, _)| signature.clone()));
+        let signatures: Vec<String> = chunk.iter().map(|c| c.signature.clone()).collect();
         let answer = das
             .get_signature_statuses(&signatures)
             .await
             .context("asking after signatures the finalized listing lacks")?;
-        // The slot from which the node's "I do not know it" counts.
-        let reaches = match (&witness, answer.statuses.get(chunk.len())) {
-            (Some((_, at)), Some(SignatureStatus::Finalized { slot })) if slot == at => Some(*at),
-            _ => None,
-        };
         for (candidate, status) in chunk.iter().zip(answer.statuses) {
             let Candidate {
                 signature, slot, ..
@@ -822,15 +898,6 @@ async fn unlisted(
                     left += 1;
                     continue;
                 }
-                // And one that does not know a transaction the finalized
-                // chain has from that slot or before it does not keep its
-                // history that far back.
-                SignatureStatus::Unknown if reaches.is_none_or(|at| at > *slot) => {
-                    unvouched = true;
-                    waiting -= 1;
-                    left += 1;
-                    continue;
-                }
                 SignatureStatus::Unknown | SignatureStatus::Finalized { .. } => {}
             }
             if budget == 0 {
@@ -838,62 +905,115 @@ async fn unlisted(
             }
             budget -= 1;
             waiting -= 1;
-            // Either way the transaction itself is the last word, and where
-            // there is one it is settled.
-            if settle(pool, das, raffles, signature, None, report).await? != Reading::Missing {
-                resolved = true;
-                continue;
-            }
-            if status != SignatureStatus::Unknown {
-                // Finalized by one answer and not there by the next: no last
-                // word, so nothing is done on it but to let the others go
-                // first next time.
-                state::asked(pool, signature).await?;
-                left += 1;
-                continue;
-            }
-            let removal = store::remove(pool, signature, Some(*slot))
-                .await
-                .with_context(|| format!("removing {signature}"))?;
-            match removal {
-                Removal::Removed(gone) => {
-                    resolved = true;
-                    report.removed += 1;
-                    report.events_deleted += gone.removed as u64;
-                    log::warn!(
-                        "raffles sweep: {signature}: the log held {} event(s) of it in slot \
-                         {slot} and the finalized chain has no such transaction; deleted, and {} \
-                         address(es) flagged for a rebuild",
-                        gone.removed,
-                        gone.flagged.len()
-                    );
-                    raffles.flagged();
-                }
-                Removal::NotHeld => resolved = true,
-                Removal::Moved => {
-                    // Another writer stored another execution of it while
-                    // the node was asked about this one.
-                    log::info!(
-                        "raffles sweep: {signature}: no longer in slot {slot} of the log; left \
-                         for the next run"
-                    );
+            match ask(pool, das, raffles, candidate, status, &mut blocks, report).await {
+                Ok(true) => resolved = true,
+                // No last word, so nothing is done on it but to let the
+                // others go first next time.
+                Ok(false) => {
                     state::asked(pool, signature).await?;
                     left += 1;
                 }
+                // The run ends on it. To the back first, all the same: the
+                // next run would begin with it otherwise, and one that fails
+                // every time would be all any run ever asked after.
+                Err(error) => {
+                    if let Err(unmarked) = state::asked(pool, signature).await {
+                        log::warn!(
+                            "raffles sweep: {signature} keeps its turn after a failed asking: \
+                             {unmarked}"
+                        );
+                    }
+                    return Err(error);
+                }
             }
         }
-    }
-    if unvouched {
-        log::warn!(
-            "raffles sweep: the node does not know a signature the log holds, and does not know \
-             an older transaction of the finalized chain either: taken for a history that does \
-             not reach that far back, and nothing removed on it"
-        );
     }
     // Whoever is still waiting for a turn was not asked, or was not fetched.
     Ok(AskedAfter {
         left: left + waiting,
         more: waiting > 0 && resolved,
+    })
+}
+
+/// Fetches one signature the node did not call pending, and settles it or
+/// removes it. `true` for a last word: settled, removed, or nothing of it in
+/// the log any more. `false` where the node gave none, with nothing changed.
+async fn ask(
+    pool: &PgPool,
+    das: &DasClient,
+    raffles: &Raffles,
+    candidate: &Candidate,
+    status: SignatureStatus,
+    blocks: &mut HashMap<i64, Shown>,
+    report: &mut Report,
+) -> anyhow::Result<bool> {
+    let Candidate {
+        signature, slot, ..
+    } = candidate;
+    // Whatever the status said, the transaction itself is the last word, and
+    // where there is one it is settled.
+    if settle(pool, das, raffles, signature, None, report).await? != Reading::Missing {
+        return Ok(true);
+    }
+    if status != SignatureStatus::Unknown {
+        // Finalized by one answer and not there by the next.
+        return Ok(false);
+    }
+    // The node neither knows it nor serves it, which is as much a statement
+    // about what the node keeps as about the chain. The chain's is in the
+    // blocks.
+    if !blocks.contains_key(slot) {
+        let shown = shown(das, *slot).await?;
+        if let Shown::Nothing(why) = &shown {
+            log::warn!(
+                "raffles sweep: the node does not know a signature the log holds in slot {slot}, \
+                 and its blocks do not show that slot without it ({why}): nothing removed on it"
+            );
+        }
+        blocks.insert(*slot, shown);
+    }
+    let evidence = match &blocks[slot] {
+        Shown::Block(signatures) if signatures.contains(signature) => {
+            log::warn!(
+                "raffles sweep: {signature}: the node's block of slot {slot} holds it, and the \
+                 node neither knows nor serves it: left as it is"
+            );
+            return Ok(false);
+        }
+        Shown::Block(_) => format!("the finalized block of slot {slot} does not hold it"),
+        Shown::Skipped { next, parent } => format!(
+            "the finalized chain skipped slot {slot}: its block in slot {next} was built on slot \
+             {parent}"
+        ),
+        Shown::Nothing(_) => return Ok(false),
+    };
+    let removal = store::remove(pool, signature, Some(*slot))
+        .await
+        .with_context(|| format!("removing {signature}"))?;
+    Ok(match removal {
+        Removal::Removed(gone) => {
+            report.removed += 1;
+            report.events_deleted += gone.removed as u64;
+            log::warn!(
+                "raffles sweep: {signature}: the log held {} event(s) of it in slot {slot}, the \
+                 node has no such transaction and {evidence}; deleted, and {} address(es) flagged \
+                 for a rebuild",
+                gone.removed,
+                gone.flagged.len()
+            );
+            raffles.flagged();
+            true
+        }
+        Removal::NotHeld => true,
+        Removal::Moved => {
+            // Another writer stored another execution of it while the node
+            // was asked about this one.
+            log::info!(
+                "raffles sweep: {signature}: no longer in slot {slot} of the log; left for the \
+                 next run"
+            );
+            false
+        }
     })
 }
 
