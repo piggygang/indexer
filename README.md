@@ -2209,7 +2209,9 @@ signatures every `RAFFLES_SWEEP_INTERVAL_SECS` (600):
   checkpoint is on the list all the same; what it stores above it is in the
   slots the next run reads. So a rollback past this release needs no step for
   the sweep: it stops, its checkpoint and its list stay, and the ingester that
-  has it again goes on from both.
+  has it again goes on from both. What the older release's rebuild makes of an
+  address the sweep deleted from is a delay and never a loss ("After a rollback
+  past the sweep", below).
 - **The checkpoint is a completed slot.** `cursor` is `{"signature", "slot"}`:
   every signature the finalized chain lists for the program in that slot or an
   earlier one is settled, and the next run reads the slots after it. It moves
@@ -2323,6 +2325,33 @@ is a table of its own (`raffle_sweep_pending`) and stays as it is: it names
 signatures that may lie behind wherever the checkpoint is put, so leave it
 alone. A cursor has both `signature` and `slot` or neither; half a checkpoint
 is an error the next run reports.
+
+**After a rollback past the sweep.** The rebuild of a release from before the
+sweep never lowers an address's `applied_slot`: it keeps the greater of the
+stored one and the log's newest, the log having only grown until this release.
+So an address the sweep took the newest event from, when the older release is
+the one that rebuilds it, comes out clean with the deleted event's slot as the
+newest one applied. No event is lost by that and no row is wrong. An event
+that then arrives at a slot below it is stored, flagged and folded by one more
+rebuild, where it would have been applied as it arrived. It ends by itself,
+with the address's first event at that slot or a later one, or with the first
+rebuild of the address by this release, which sets `applied_slot` to the
+newest slot left in the log. To have that at once when this release is back,
+flag the addresses whose `applied_slot` is ahead of their log, and the rebuild
+task takes them up within its tick:
+
+```sql
+UPDATE raffle_addresses a
+   SET dirty = true, flagged_at = now()
+ WHERE NOT a.dirty
+   AND a.applied_slot > coalesce(
+           (SELECT max(e.slot) FROM raffle_events e WHERE e.raffle = a.address),
+           -1);
+```
+
+The ingester stays up for it: a flag is what a write behind an address's
+newest slot sets too. Run on the older release it changes nothing that lasts,
+since that rebuild leaves the same slot again.
 
 **What it leaves.** The sweep reads what the node lists and serves. A
 transaction its `getSignaturesForAddress` omits, which no lane delivered

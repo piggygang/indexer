@@ -5487,6 +5487,86 @@ async fn the_checkpoint_is_moved_back_by_hand_without_losing_the_list(pool: PgPo
     );
 }
 
+/// README's statement for the addresses a rollback past the sweep leaves with
+/// an `applied_slot` ahead of their log ("After a rollback past the sweep"),
+/// as written there. The rebuild of a release from before the sweep keeps the
+/// greater slot, the log having only grown until then, so an address the
+/// sweep took the newest event from comes out of it clean with that event's
+/// slot. That is a delay and no loss: an event arriving at a slot below it is
+/// stored and folded by one more rebuild. And the statement flags such an
+/// address, and no other, for the rebuild that puts it right, after which an
+/// event of a slot in between is applied as it arrives.
+#[sqlx::test]
+#[ignore = "needs DATABASE_URL"]
+async fn an_applied_slot_left_ahead_of_the_log_is_put_right_by_a_rebuild(pool: PgPool) {
+    const FLAG_THE_ONES_AHEAD: &str = "UPDATE raffle_addresses a \
+           SET dirty = true, flagged_at = now() \
+         WHERE NOT a.dirty \
+           AND a.applied_slot > coalesce( \
+                   (SELECT max(e.slot) FROM raffle_events e WHERE e.raffle = a.address), \
+                   -1)";
+    // As the older release's rebuild leaves the address: clean, at the slot
+    // of the event the sweep removed.
+    let left_ahead = |slot: i64| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query("UPDATE raffle_addresses SET applied_slot = $2 WHERE address = $1")
+                .bind(pk(RAFFLE))
+                .bind(slot)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+    };
+    let flag = || async {
+        sqlx::query(FLAG_THE_ONES_AHEAD)
+            .execute(&pool)
+            .await
+            .unwrap()
+            .rows_affected()
+    };
+
+    // What the rows come to with the log in order.
+    let life = drawn_raffle();
+    record_all(&pool, &[&life[0], &life[1], &life[2]]).await;
+    let in_order = snapshot(&pool, false).await;
+    clear(&pool).await;
+
+    // A claim at slot 20 that the chain does not have, removed and rebuilt.
+    let stray = tx(9, 20, vec![claimed(22, 3, 1, 32)]);
+    record_all(&pool, &[&life[0], &life[1], &stray]).await;
+    assert_eq!(address(&pool).await, (Some(20), false));
+    raffles::remove(&pool, &sig(9), Some(20)).await.unwrap();
+    settle(&pool).await;
+    assert_eq!(address(&pool).await, (Some(11), false));
+    // Nothing is ahead of its log, so the statement flags nothing.
+    assert_eq!(flag().await, 0);
+
+    // Left ahead, the address sends an event of a slot in between to a
+    // rebuild, where it would have been applied. Nothing of it is lost.
+    left_ahead(20).await;
+    let late = record(&pool, &life[2]).await;
+    assert_eq!((late.applied, late.deferred), (0, 1));
+    assert_eq!(late.flagged, [pk(RAFFLE)]);
+    settle(&pool).await;
+    assert_eq!(snapshot(&pool, false).await, in_order);
+    assert_eq!(address(&pool).await, (Some(12), false));
+
+    // The statement, before any such event comes: the address is flagged and
+    // rebuilt, and the next event of a slot in between is applied as it
+    // arrives.
+    left_ahead(20).await;
+    assert_eq!(flag().await, 1);
+    assert_eq!(address(&pool).await, (Some(20), true));
+    // One already flagged has its rebuild due and is left as it is.
+    assert_eq!(flag().await, 0);
+    settle(&pool).await;
+    assert_eq!(address(&pool).await, (Some(12), false));
+    let next = record(&pool, &tx(10, 15, vec![claimed(22, 3, 1, 32)])).await;
+    assert_eq!((next.applied, next.deferred), (1, 0));
+    assert_eq!(address(&pool).await, (Some(15), false));
+}
+
 /// What is still to be asked after is asked in turns. A signature fetched for
 /// nothing goes to the back, behind every one not asked after since, so the
 /// ones a node gives no last word on cannot keep a run's budget from the
