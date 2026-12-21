@@ -2410,18 +2410,21 @@ future index-form decoder would read instead of re-fetching.
 - **Claiming is `FOR UPDATE SKIP LOCKED` + a lease + an attempt cap** — for the
   rolling-deploy overlap, for crash recovery, and for the poison row that would
   otherwise be re-claimed forever *and* pin the watermark.
-- **An attempt is counted when it is made, not when its row is claimed**
-  (`begin`), and has a whole lease to itself. A claim takes a batch, and an NFT
-  write that fails ends the run in the middle of it. Counted at the claim, one
-  delivery that fails every time would spend the attempts of everything behind
-  it in the batch, untried.
+- **An attempt is counted when the row's fetch is over, not when the row is
+  claimed** (`count_attempt`), and what was fetched has a whole lease to be
+  written in. A claim takes a batch, and an NFT write that fails ends the run in
+  the middle of it. Counted at the claim, one delivery that fails every time
+  would spend the attempts of everything behind it in the batch, untried.
+- **A rate limit is no attempt.** It is about Helius, not about the row it hit,
+  so nothing is counted for it. Counted before the fetch and given back after,
+  it would still cost the row one whenever the giving back failed.
 - **A row whose last attempt nobody settled gets one more, and is then given up
   on.** The run ended at it, its process was killed, or the update that should
   have retired it failed, and the row does not say which. (Nor that it was tried
-  at all, if an ingester from before `begin` counted: it charged a claim's whole
-  batch.) Past that no claim takes it again, so once the lease has run out the
-  drain retires it before its next checkpoint (`retire_spent`), with an error
-  `gave_up` counts.
+  at all, if an ingester from before `count_attempt` counted: it charged a
+  claim's whole batch.) Past that no claim takes it again, so once the lease has
+  run out the drain retires it before its next checkpoint (`retire_spent`), with
+  an error `gave_up` counts.
 - **A failure settles a row only while its claim stands.** A worker that
   outlived its lease may still be at a row another has claimed since, and its
   failure says nothing about that attempt. Its success does settle the row: the

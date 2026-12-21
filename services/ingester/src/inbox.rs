@@ -258,7 +258,6 @@ impl IngestSource for WebhookInbox {
 
                 for mut row in rows {
                     if throttled {
-                        // Not begun, so there is no attempt to refund.
                         if let Err(error) =
                             webhook_inbox::release(&pool, &row, "helius rate limited").await
                         {
@@ -275,20 +274,39 @@ impl IngestSource for WebhookInbox {
                         }
                         continue;
                     }
-                    match webhook_inbox::begin(&pool, &mut row).await {
+                    let fetched = match das.get_transaction(&row.signature).await {
+                        Err(error) if error.is_rate_limited() => {
+                            // Stop the batch here. Draining on through a rate
+                            // limit at one poll per second is how a throttled
+                            // drain retires a whole backlog of real events:
+                            // Helius gives up redelivering after about three
+                            // tries, so a row retired for this is lost.
+                            throttled = true;
+                            if let Err(e) =
+                                webhook_inbox::release(&pool, &row, &error.to_string()).await
+                            {
+                                log::warn!("deferring {}: {e}", row.signature);
+                            }
+                            deferred += 1;
+                            continue;
+                        }
+                        fetched => fetched,
+                    };
+                    // Over, whatever came of it, and only now is it an attempt.
+                    match webhook_inbox::count_attempt(&pool, &mut row).await {
                         Ok(true) => {}
                         // This drain outlived its lease, and the row is
                         // another's by now, or done.
                         Ok(false) => continue,
                         Err(error) => {
                             log::warn!(
-                                "starting on {}: {error}; it waits out its lease",
+                                "counting an attempt at {}: {error}; it waits out its lease",
                                 row.signature
                             );
                             continue;
                         }
                     }
-                    match das.get_transaction(&row.signature).await {
+                    match fetched {
                         Ok(Some(transaction)) => {
                             let slot = transaction
                                 .get("slot")
@@ -335,20 +353,6 @@ impl IngestSource for WebhookInbox {
                                 "getTransaction returned null",
                             )
                             .await;
-                        }
-                        Err(error) if error.is_rate_limited() => {
-                            // Stop the batch here. Draining on through a rate
-                            // limit at one poll per second is how a throttled
-                            // drain retires a whole backlog of real events:
-                            // Helius gives up redelivering after about three
-                            // tries, so a row retired for this is lost.
-                            throttled = true;
-                            if let Err(e) =
-                                webhook_inbox::defer(&pool, &row, &error.to_string()).await
-                            {
-                                log::warn!("deferring {}: {e}", row.signature);
-                            }
-                            deferred += 1;
                         }
                         Err(error) => {
                             retire_or_retry(

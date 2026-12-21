@@ -14,8 +14,8 @@
 //! stands.** A worker that outlives its lease — the old container of a rolling
 //! deploy, stalled — may still be at a row another has claimed since. If it
 //! wrote the event, the row is done. If it failed, that says nothing about the
-//! attempt that took over: [`release`], [`hold`], [`defer`] and [`give_up`]
-//! change nothing then.
+//! attempt that took over: [`release`], [`hold`] and [`give_up`] change nothing
+//! then.
 
 use chrono::{DateTime, Utc};
 use sqlx::{FromRow, PgExecutor};
@@ -44,11 +44,11 @@ pub struct Claimed {
     pub slot: i64,
     pub block_time: Option<DateTime<Utc>>,
     pub failed: bool,
-    /// The attempts made at it, this claim's own included once [`begin`] has
-    /// counted it.
+    /// The attempts made at it, this claim's own included once
+    /// [`count_attempt`] has counted it.
     pub attempts: i16,
     /// Since when this claim stands, and so which claim it is: a row claimed
-    /// again carries another. [`begin`] renews it.
+    /// again carries another. [`count_attempt`] renews it.
     pub claimed_at: DateTime<Utc>,
 }
 
@@ -105,12 +105,12 @@ pub async fn enqueue<'e>(exec: impl PgExecutor<'e>, deliveries: &[Delivery]) -> 
 /// * **`attempts <= max_attempts`** — a signature `getTransaction` never
 ///   returns would otherwise be re-claimed every lease forever *and* pin
 ///   [`watermark`] forever, freezing the cursor behind one bad row. The claim
-///   is not an attempt yet: [`begin`] counts those.
+///   is not an attempt yet: [`count_attempt`] counts those.
 ///
 /// A worker gives up on a row that fails at the cap, so one still pending there
 /// had nobody to settle its last attempt: the run ended at it, or the process
-/// was killed. That proves nothing about the row, and neither does a count from
-/// before [`begin`], when a claim charged its whole batch. So such a row gets
+/// was killed. That proves nothing about the row, and neither does a count an
+/// older ingester left, which charged a claim's whole batch. So such a row gets
 /// one more attempt, and is [`retire_spent`]'s if nobody settles that one
 /// either.
 ///
@@ -140,18 +140,28 @@ pub async fn claim<'e>(
     .await
 }
 
-/// Counts an attempt at `row`, which is about to be made, and says whether the
-/// claim still stands: `false` when the row is another worker's by now, or
-/// done, and there is nothing to attempt. The lease starts anew with it: the
-/// rows ahead in the batch may have used up the claim's.
+/// Counts an attempt at `row`, and says whether the claim still stands: `false`
+/// when the row is another worker's by now, or done, and there is nothing left
+/// to do with it. The lease starts anew: the rows ahead in the batch may have
+/// used up the claim's.
 ///
-/// [`claim`] does not count it, because it takes a batch and a run can end in
-/// the middle of one: a write that fails ends it, and so does a kill. Counted
-/// there, a delivery that fails every time would spend the attempts of every
-/// row behind it in the batch, and [`retire_spent`] would give up on rows
-/// nobody had tried.
-pub async fn begin<'e>(exec: impl PgExecutor<'e>, row: &mut Claimed) -> sqlx::Result<bool> {
-    let begun: Option<(i16, DateTime<Utc>)> = sqlx::query_as(
+/// Called when the row's fetch is over, and not at all if it was rate limited:
+///
+/// * Not at the [`claim`], which takes a batch, and a run can end in the middle
+///   of one: a write that fails ends it, and so does a kill. Counted there, a
+///   delivery that fails every time would spend the attempts of every row behind
+///   it in the batch, and [`retire_spent`] would give up on rows nobody had
+///   tried.
+/// * Not for a rate limit, which is Helius being busy and not this signature
+///   being poison. It hits whichever row is next, so it would retire the backlog
+///   from the front, a row every `WEBHOOK_MAX_ATTEMPTS` polls — and Helius stops
+///   retrying a delivery after about three tries, so a row retired for it is an
+///   event lost for good.
+/// * Nor before the fetch, to be given back after a rate limit. That costs the
+///   row an attempt all the same whenever the giving back fails, or the process
+///   stops before it.
+pub async fn count_attempt<'e>(exec: impl PgExecutor<'e>, row: &mut Claimed) -> sqlx::Result<bool> {
+    let counted: Option<(i16, DateTime<Utc>)> = sqlx::query_as(
         "UPDATE webhook_inbox SET attempts = attempts + 1, claimed_at = now() \
           WHERE id = $1 AND claimed_at = $2 AND processed_at IS NULL \
         RETURNING attempts, claimed_at",
@@ -160,7 +170,7 @@ pub async fn begin<'e>(exec: impl PgExecutor<'e>, row: &mut Claimed) -> sqlx::Re
     .bind(row.claimed_at)
     .fetch_optional(exec)
     .await?;
-    let Some((attempts, claimed_at)) = begun else {
+    let Some((attempts, claimed_at)) = counted else {
         return Ok(false);
     };
     row.attempts = attempts;
@@ -230,9 +240,9 @@ pub async fn retire_spent<'e>(
 /// immediately instead of waiting out the lease.
 ///
 /// For the transient case — DAS was unreachable, the pool was exhausted. The
-/// attempt [`begin`] counted stands, so a row that only ever fails still
-/// reaches the cap and retires. And for a row not begun at all, which has none
-/// to give back.
+/// attempt [`count_attempt`] counted stands, so a row that only ever fails still
+/// reaches the cap and retires. And for a rate limit, which counts as none: the
+/// row keeps the attempts it had.
 pub async fn release<'e>(
     exec: impl PgExecutor<'e>,
     row: &Claimed,
@@ -261,30 +271,6 @@ pub async fn hold<'e>(exec: impl PgExecutor<'e>, row: &Claimed, error: &str) -> 
     sqlx::query(
         "UPDATE webhook_inbox SET last_error = $3 \
           WHERE id = $1 AND claimed_at = $2 AND processed_at IS NULL",
-    )
-    .bind(row.id)
-    .bind(row.claimed_at)
-    .bind(error)
-    .execute(exec)
-    .await?;
-    Ok(())
-}
-
-/// Releases a claim *and refunds the attempt* [`begin`] counted, for a failure
-/// that says nothing about the row.
-///
-/// [`release`] is for "this delivery failed": the attempt stands, so a row that
-/// only ever fails reaches the cap and retires. A rate limit is not that.
-/// Helius stops retrying a delivery after about three tries, so a row retired
-/// here is an event lost for good — and being throttled hits whichever row is
-/// next, so it would retire the backlog from the front, a row every
-/// `WEBHOOK_MAX_ATTEMPTS` polls. Refunding keeps the cap meaning "this
-/// signature is poison" rather than "Helius was busy".
-pub async fn defer<'e>(exec: impl PgExecutor<'e>, row: &Claimed, error: &str) -> sqlx::Result<()> {
-    sqlx::query(
-        "UPDATE webhook_inbox \
-         SET claimed_at = NULL, attempts = greatest(attempts - 1, 0), last_error = $3 \
-         WHERE id = $1 AND claimed_at = $2 AND processed_at IS NULL",
     )
     .bind(row.id)
     .bind(row.claimed_at)

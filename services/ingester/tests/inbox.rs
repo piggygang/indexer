@@ -56,6 +56,8 @@ fn delivery(seed: u8, slot: i64, failed: bool) -> Delivery {
 
 /// Scripted for a signature, answers its `getTransaction` with an HTTP 429.
 const THROTTLED: Value = Value::Bool(false);
+/// The same, and never answers it.
+const SILENT: Value = Value::Bool(true);
 
 /// A loopback JSON-RPC that answers `getTransaction` from a script and counts
 /// how many times it was asked — so "this path spent no credits" is assertable.
@@ -96,6 +98,9 @@ impl FakeRpc {
                     } else {
                         Value::Null
                     };
+                    if result == SILENT {
+                        std::future::pending::<()>().await;
+                    }
                     let status = if result == THROTTLED {
                         "429 Too Many Requests"
                     } else {
@@ -402,7 +407,7 @@ async fn a_list_no_webhook_holds_is_no_reason_to_stop_draining(pool: PgPool) {
 }
 
 /// A drain that outlived its lease leaves alone what another has claimed since:
-/// it neither fetches the row again nor counts an attempt at it.
+/// it neither delivers the row nor counts an attempt at it.
 #[sqlx::test(migrations = "../../crates/data-model/migrations")]
 #[ignore = "needs DATABASE_URL"]
 async fn a_drain_leaves_alone_what_another_has_claimed_since(pool: PgPool) {
@@ -425,13 +430,11 @@ async fn a_drain_leaves_alone_what_another_has_claimed_since(pool: PgPool) {
         matches!(&after[..], [IngestEvent::SlotCheckpoint(c)] if c.slot == 100),
         "{after:?}"
     );
-    assert_eq!(rpc.calls(), 1);
     assert_eq!(row(&pool, 2).await, (0, true, false, None));
 }
 
 /// A rate limit ends the batch and costs no delivery an attempt: the one it hit
-/// gets its own back, and one behind it, not begun, keeps the count it had. A
-/// refund there would take back a real failure, on every throttled poll.
+/// and the one behind it keep the count they had.
 #[sqlx::test(migrations = "../../crates/data-model/migrations")]
 #[ignore = "needs DATABASE_URL"]
 async fn a_throttled_drain_costs_no_delivery_an_attempt(pool: PgPool) {
@@ -459,6 +462,49 @@ async fn a_throttled_drain_costs_no_delivery_an_attempt(pool: PgPool) {
         assert_eq!((counted, claimed, retired), (attempts, false, false));
         assert!(error.is_some(), "{seed} says why it waits");
     }
+}
+
+/// A delivery is charged nothing while its fetch is under way. Charged up front,
+/// it would have to be given back what a rate limit is not worth, and a drain
+/// that stopped before it could would leave the charge behind: at the cap, a
+/// delivery given up on with nothing ever wrong with it.
+#[sqlx::test(migrations = "../../crates/data-model/migrations")]
+#[ignore = "needs DATABASE_URL"]
+async fn a_fetch_without_an_answer_costs_a_delivery_nothing(pool: PgPool) {
+    webhook_inbox::enqueue(&pool, &[delivery(1, 100, false)])
+        .await
+        .unwrap();
+    // Two attempts are the cap here, so the one it is on is its last.
+    sqlx::query("UPDATE webhook_inbox SET attempts = 2")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let silent = FakeRpc::start(BTreeMap::from([(sig(1), SILENT)])).await;
+    let source = WebhookInbox::new(pool.clone(), silent.client(), config());
+    let mut stream = source.subscribe(spec(), ResumeFrom::Latest);
+    let asked = async {
+        while silent.calls() == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::select! {
+        signature = next_transaction(&mut stream) => panic!("{signature} was never sent"),
+        () = asked => {}
+    }
+    drop(stream);
+    let waiting = row(&pool, 1).await;
+
+    // Its lease runs out, and Helius answers again.
+    sqlx::query("UPDATE webhook_inbox SET claimed_at = now() - interval '2 minutes'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let rpc = FakeRpc::start(BTreeMap::from([(sig(1), transaction(100))])).await;
+    let source = WebhookInbox::new(pool.clone(), rpc.client(), config());
+    let mut stream = source.subscribe(spec(), ResumeFrom::Latest);
+    assert_eq!(next_transaction(&mut stream).await, sig(1));
+    assert_eq!(waiting, (2, true, false, None));
 }
 
 /// The checkpoint invariant, end to end: with a row still pending, the drain
