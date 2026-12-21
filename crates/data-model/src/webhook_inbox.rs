@@ -15,9 +15,11 @@
 //! deploy, stalled — may still be at a row another has claimed since. If it
 //! wrote the event, the row is done. If it failed, that says nothing about the
 //! attempt that took over: [`release`], [`hold`] and [`give_up`] change nothing
-//! then. And a row reopened by hand is fetched again, as asked, whatever became
-//! of the attempts before that: [`mark_processed`] tells them by their count,
-//! which the reopening starts over.
+//! then.
+//!
+//! **A row reopened by hand gets a new `id`** (the README's statements), so it is
+//! fetched again whatever becomes of an attempt from before: to a worker still
+//! at one, it is no longer there.
 
 use chrono::{DateTime, Utc};
 use sqlx::{FromRow, PgExecutor};
@@ -189,17 +191,12 @@ pub async fn count_attempt<'e>(
     Ok(true)
 }
 
-/// Retires a row that was processed, whichever claim got it there, unless it
-/// was reopened after `row`'s attempt: its count is below that attempt's then.
-pub async fn mark_processed<'e>(exec: impl PgExecutor<'e>, row: &Claimed) -> sqlx::Result<()> {
-    sqlx::query(
-        "UPDATE webhook_inbox SET processed_at = now(), last_error = NULL \
-          WHERE id = $1 AND attempts >= $2",
-    )
-    .bind(row.id)
-    .bind(row.attempts)
-    .execute(exec)
-    .await?;
+/// Retires a row that was processed, whichever claim got it there.
+pub async fn mark_processed<'e>(exec: impl PgExecutor<'e>, id: i64) -> sqlx::Result<()> {
+    sqlx::query("UPDATE webhook_inbox SET processed_at = now(), last_error = NULL WHERE id = $1")
+        .bind(id)
+        .execute(exec)
+        .await?;
     Ok(())
 }
 

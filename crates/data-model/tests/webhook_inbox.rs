@@ -132,7 +132,9 @@ async fn an_attempt_counts_for_the_row_it_was_made_at(pool: PgPool) {
             .await
             .unwrap()
     );
-    webhook_inbox::mark_processed(&pool, current).await.unwrap();
+    webhook_inbox::mark_processed(&pool, current.id)
+        .await
+        .unwrap();
     assert!(
         !webhook_inbox::count_attempt(&pool, current, MAX_ATTEMPTS, LEASE)
             .await
@@ -267,7 +269,7 @@ async fn a_held_row_waits_out_its_lease(pool: PgPool) {
         .unwrap();
     let again = expired.iter().find(|c| c.id == held).unwrap();
     assert_eq!(again.attempts, 1, "the held attempt counts");
-    webhook_inbox::mark_processed(&pool, again).await.unwrap();
+    webhook_inbox::mark_processed(&pool, held).await.unwrap();
     assert_eq!(error().await, None);
 }
 
@@ -346,7 +348,7 @@ async fn an_attempt_past_the_cap_settles_its_row_in_advance(pool: PgPool) {
     assert_eq!(queue().await, (5, 0), "so none is given up on yet");
 
     // The first is written, the second is not, and of the rest nothing is heard.
-    webhook_inbox::mark_processed(&pool, &claimed[0])
+    webhook_inbox::mark_processed(&pool, claimed[0].id)
         .await
         .unwrap();
     assert_eq!(watermark().await, Some(100));
@@ -431,7 +433,9 @@ async fn a_former_worker_settles_nothing_but_what_it_wrote(pool: PgPool) {
 
         // Written by the one that holds it, and then by the one that did.
         let wrote = [&current, &former][usize::from(seed) - 1];
-        webhook_inbox::mark_processed(&pool, wrote).await.unwrap();
+        webhook_inbox::mark_processed(&pool, wrote.id)
+            .await
+            .unwrap();
         let written = row(current.id).await;
         assert!(!written["processed_at"].is_null() && written["last_error"].is_null());
         fail_every_way(&pool, &former).await;
@@ -440,13 +444,14 @@ async fn a_former_worker_settles_nothing_but_what_it_wrote(pool: PgPool) {
     }
 }
 
-/// A row that was given up on and reopened is fetched again. The worker of its
-/// last attempt may still be at it, and may even write it: that settles
-/// nothing, before the row is claimed again, while it is fetched, or after.
+/// A delivery reopened by hand is fetched again. Workers may still be at the
+/// attempts from before, the last one's lease included. However those end, and
+/// whichever count they made, they change nothing of the reopened row: not
+/// before it is claimed again, nor while it is fetched, nor after.
 #[sqlx::test(migrations = "../../crates/data-model/migrations")]
 #[ignore = "needs DATABASE_URL"]
-async fn a_reopened_row_is_fetched_again(pool: PgPool) {
-    webhook_inbox::enqueue(&pool, &[delivery(1, 100)])
+async fn a_reopened_row_is_out_of_reach_of_the_attempts_before(pool: PgPool) {
+    webhook_inbox::enqueue(&pool, &[delivery(1, 100), delivery(2, 101)])
         .await
         .unwrap();
     let claim = || async {
@@ -455,37 +460,71 @@ async fn a_reopened_row_is_fetched_again(pool: PgPool) {
             .unwrap();
         claimed.remove(0)
     };
-    // One attempt is the cap here, and the second's lease runs out at once.
-    let count = |mut row: webhook_inbox::Claimed| {
+    // One attempt is the cap here, so the second is past it.
+    let count = |row: webhook_inbox::Claimed| {
         let pool = pool.clone();
         async move {
-            let counted = webhook_inbox::count_attempt(&pool, &mut row, 1, Duration::ZERO)
+            let mut row = row;
+            let counted = webhook_inbox::count_attempt(&pool, &mut row, 1, LEASE)
                 .await
                 .unwrap();
-            counted.then_some(row).expect("the claim stands")
+            assert!(counted, "the claim stands");
+            row
         }
     };
-    count(claim().await).await;
-    let former = count(claim().await).await;
+    let before = [count(claim().await).await, count(claim().await).await];
+    assert_eq!(before.each_ref().map(|row| row.attempts), [1, 2]);
+
+    // The README's, for whatever was retired since some time.
     let reopened = sqlx::query(
-        "UPDATE webhook_inbox SET processed_at = NULL, claimed_at = NULL, attempts = 0 \
-          WHERE processed_at <= now() AND last_error IS NOT NULL",
+        "UPDATE webhook_inbox \
+            SET id = DEFAULT, processed_at = NULL, claimed_at = NULL, attempts = 0 \
+          WHERE processed_at >= now() - interval '1 hour'",
     )
     .execute(&pool)
     .await
     .unwrap();
     assert_eq!(reopened.rows_affected(), 1);
 
-    let late = || async {
-        webhook_inbox::mark_processed(&pool, &former).await.unwrap();
-        assert_eq!(pending(&pool).await, 1);
+    let unchanged = || async {
+        let row = || async {
+            sqlx::query_scalar::<_, serde_json::Value>(
+                "SELECT to_jsonb(w) FROM webhook_inbox w WHERE signature = $1",
+            )
+            .bind(sig(1))
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        };
+        let reopened = row().await;
+        for former in &before {
+            webhook_inbox::release(&pool, former, "released")
+                .await
+                .unwrap();
+            webhook_inbox::hold(&pool, former, "held").await.unwrap();
+            webhook_inbox::give_up(&pool, former, "given up")
+                .await
+                .unwrap();
+            webhook_inbox::mark_processed(&pool, former.id)
+                .await
+                .unwrap();
+        }
+        assert_eq!(row().await, reopened);
     };
-    late().await;
+    unchanged().await;
+    // It waits behind what was there already.
+    let waiting = claim().await;
+    assert_eq!(waiting.signature, sig(2));
+    webhook_inbox::mark_processed(&pool, waiting.id)
+        .await
+        .unwrap();
     let current = claim().await;
-    late().await;
+    unchanged().await;
     let current = count(current).await;
-    late().await;
-    webhook_inbox::mark_processed(&pool, &current)
+    assert_eq!(current.attempts, 1);
+    unchanged().await;
+    assert_eq!(pending(&pool).await, 1);
+    webhook_inbox::mark_processed(&pool, current.id)
         .await
         .unwrap();
     assert_eq!(pending(&pool).await, 0);
@@ -521,11 +560,11 @@ async fn the_watermark_never_passes_a_pending_row(pool: PgPool) {
 
     // Retire the middle one only. The oldest is still pending, so the
     // watermark must not move past it even though a *higher* slot is done.
-    let mut rows = webhook_inbox::claim(&pool, 10, LEASE).await.unwrap();
-    rows.sort_by_key(|row| row.slot);
-    webhook_inbox::mark_processed(&pool, &rows[1])
+    let ids: Vec<i64> = sqlx::query_scalar("SELECT id FROM webhook_inbox ORDER BY slot")
+        .fetch_all(&pool)
         .await
         .unwrap();
+    webhook_inbox::mark_processed(&pool, ids[1]).await.unwrap();
     assert_eq!(
         webhook_inbox::watermark(&pool, NO_GRACE).await.unwrap(),
         Some(99),
@@ -533,8 +572,8 @@ async fn the_watermark_never_passes_a_pending_row(pool: PgPool) {
     );
 
     // Once everything is retired, the watermark is the highest settled slot.
-    for row in &rows {
-        webhook_inbox::mark_processed(&pool, row).await.unwrap();
+    for id in &ids {
+        webhook_inbox::mark_processed(&pool, *id).await.unwrap();
     }
     assert_eq!(
         webhook_inbox::watermark(&pool, NO_GRACE).await.unwrap(),
@@ -551,10 +590,11 @@ async fn the_grace_window_holds_the_watermark_back(pool: PgPool) {
     webhook_inbox::enqueue(&pool, &[delivery(1, 100)])
         .await
         .unwrap();
-    let claimed = webhook_inbox::claim(&pool, 1, LEASE).await.unwrap();
-    webhook_inbox::mark_processed(&pool, &claimed[0])
+    let id: i64 = sqlx::query_scalar("SELECT id FROM webhook_inbox")
+        .fetch_one(&pool)
         .await
         .unwrap();
+    webhook_inbox::mark_processed(&pool, id).await.unwrap();
 
     assert_eq!(
         webhook_inbox::watermark(&pool, Duration::from_secs(3600))
@@ -577,10 +617,11 @@ async fn pruning_only_touches_retired_rows(pool: PgPool) {
     webhook_inbox::enqueue(&pool, &[delivery(1, 100), delivery(2, 101)])
         .await
         .unwrap();
-    let claimed = webhook_inbox::claim(&pool, 1, LEASE).await.unwrap();
-    webhook_inbox::mark_processed(&pool, &claimed[0])
+    let id: i64 = sqlx::query_scalar("SELECT min(id) FROM webhook_inbox")
+        .fetch_one(&pool)
         .await
         .unwrap();
+    webhook_inbox::mark_processed(&pool, id).await.unwrap();
 
     // Retention outlasting the row's age is the dual-run setting: the evidence
     // stays.

@@ -1855,21 +1855,21 @@ runs: no filter, no decoder, no task, and the spec is the one it was.
 
   ```sql
   UPDATE webhook_inbox
-     SET processed_at = NULL, claimed_at = NULL, attempts = 0
-   WHERE processed_at BETWEEN '<when the rollback was started>' AND now()
-     AND NOT failed AND body::text LIKE '%<program id>%';
+     SET id = DEFAULT, processed_at = NULL, claimed_at = NULL, attempts = 0
+   WHERE processed_at >= '<when the rollback was started>' AND NOT failed
+     AND body::text LIKE '%<program id>%';
   ```
 
   `body` is what Helius sent, every account the transaction names included, so
   this picks every delivery of the program's retired since then, the ones given
-  up on among them. It does not ask the log which of them were read: an older
-  decoder stores the events it knows and leaves out the rest, so a transaction
-  with one event there may still be missing another. For the same reason it is
-  the statement to run, from the time the program was upgraded, once an ingester
-  whose pin has caught up with it is the only one running. Each delivery costs
-  one `getTransaction`, and both paths make a no-op of what is recorded already.
-  The inbox keeps retired rows for `WEBHOOK_RETAIN_DAYS` (30); past that it is
-  the signature sweep's.
+  up on among them, and one whose last attempt may still be under way. It does
+  not ask the log which of them were read: an older decoder stores the events it
+  knows and leaves out the rest, so a transaction with one event there may still
+  be missing another. For the same reason it is the statement to run, from the
+  time the program was upgraded, once an ingester whose pin has caught up with it
+  is the only one running. Each delivery costs one `getTransaction`, and both
+  paths make a no-op of what is recorded already. The inbox keeps retired rows
+  for `WEBHOOK_RETAIN_DAYS` (30); past that it is the signature sweep's.
 - **What it does not do.** The reconcile's pipelines do not follow the program:
   an NFT's recovery walk passes only the raffles transactions that touched
   that NFT. Closing the program's own gaps is the signature sweep's job
@@ -2450,7 +2450,7 @@ future index-form decoder would read instead of re-fetching.
 
   ```sql
   UPDATE webhook_inbox
-     SET processed_at = NULL, claimed_at = NULL, attempts = 0
+     SET id = DEFAULT, processed_at = NULL, claimed_at = NULL, attempts = 0
    WHERE processed_at <= now() AND last_error IS NOT NULL;
   ```
 
@@ -2458,10 +2458,11 @@ future index-form decoder would read instead of re-fetching.
   way: pending until then, for `gave_up` as for the watermark.
 - **A failure settles a row only while its claim stands.** A worker that
   outlived its lease may still be at a row another has claimed since, and its
-  failure says nothing about that attempt. Its success does settle the row,
-  since the event is written, whoever wrote it, unless the row was reopened in
-  the meantime. A reopened row is always fetched again: reopening starts its
-  count over, which is how a success from before it is told apart.
+  failure says nothing about that attempt. Its success does settle the row: the
+  event is written, whoever wrote it.
+- **Reopening a row gives it a new `id`**, in both statements that do it, so it is
+  always fetched again: a worker still at an attempt from before can't settle it
+  either way. It also puts the row behind the deliveries already waiting.
 - **A list no webhook holds stops nothing here.** Helius caps one webhook at
   100,000 addresses, and `indexer-admin webhook` refuses a longer list. The
   drain says so in the log and goes on with what the registered one delivers.

@@ -263,7 +263,7 @@ impl IngestSource for WebhookInbox {
                     if row.failed {
                         // The decoder drops failed transactions, so fetching one
                         // would spend a credit to learn nothing.
-                        if let Err(error) = webhook_inbox::mark_processed(&pool, &row).await {
+                        if let Err(error) = webhook_inbox::mark_processed(&pool, row.id).await {
                             log::warn!("retiring failed {}: {error}", row.signature);
                         }
                         continue;
@@ -336,7 +336,7 @@ impl IngestSource for WebhookInbox {
                             if let Some(reason) = handed_back {
                                 retire_or_hold(&pool, &row, cap, &reason).await;
                             } else if let Err(error) =
-                                webhook_inbox::mark_processed(&pool, &row).await
+                                webhook_inbox::mark_processed(&pool, row.id).await
                             {
                                 log::warn!("retiring {}: {error}", row.signature);
                             }
