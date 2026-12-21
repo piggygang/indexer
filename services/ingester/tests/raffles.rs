@@ -2300,6 +2300,86 @@ async fn a_backlog_is_read_in_turns_and_never_cut_inside_a_slot(pool: PgPool) {
     assert_eq!(rows(&pool, false).await, complete);
 }
 
+/// Two ingesters overlap during a deploy, and each runs the sweep. The row is
+/// the run's that began last: a run that began before it and ends while it is
+/// under way does its work and leaves the row alone. Its outcome there would
+/// read as the later run's end, and that one cut short would leave the job
+/// waiting out its interval where it is due at once.
+#[sqlx::test(migrations = "../../crates/data-model/migrations")]
+#[ignore = "needs DATABASE_URL"]
+async fn a_run_that_ends_after_another_began_leaves_the_row_to_it(pool: PgPool) {
+    let [create, claim, request, fulfill] = lifecycle();
+    let all = [&create, &claim, &request, &fulfill];
+    deliver(&pool, &all).await;
+    raffles::drain(&pool).await;
+    let raffles = follower(PROGRAM);
+    let program = pk(PROGRAM);
+    let (das, node) = node(Chain::of(&all)).await;
+    let tip = node.lock().unwrap().tip as i64;
+    let interval = Duration::from_secs(600);
+
+    // Holds the run where its checkpoint first moves, for as long as this
+    // transaction has the lock that move takes.
+    let mut gate = pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock($1, 0)")
+        .bind(sweep_state::LOCK_CLASS)
+        .execute(&mut *gate)
+        .await
+        .unwrap();
+    let first = tokio::spawn({
+        let (pool, das, raffles) = (pool.clone(), das.clone(), raffles.clone());
+        async move { sweep::run(&pool, &das, &raffles).await }
+    });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let waiting: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                WHERE datname = current_database() AND wait_event = 'advisory')",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        if waiting {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the run never got there");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // The other ingester's run begins, and the first one ends.
+    let later = at(SLOT + 1_000);
+    sweep_state::begin(&pool, &program, later).await.unwrap();
+    gate.rollback().await.unwrap();
+    let report = first.await.unwrap().unwrap();
+    assert_eq!(
+        (report.unchanged, report.through_slot, report.behind),
+        (4, Some(tip), false)
+    );
+
+    // What it did stands, and the row is still the other run's, under way:
+    // cut short now, the job is due at once.
+    let state = swept(&pool).await;
+    assert_eq!(
+        state.checkpoint,
+        Some(sweep_state::Checkpoint {
+            signature: fulfill.signature.clone(),
+            slot: (SLOT + 3) as i64,
+        })
+    );
+    assert_eq!(
+        (state.status.as_str(), state.started_at, state.finished_at),
+        ("running", Some(later), None)
+    );
+    assert!(sweep::due(&pool, &program, interval).await);
+
+    // The run that is the last to begin ends the row, as any run alone does.
+    sweep::run(&pool, &das, &raffles).await.unwrap();
+    let state = swept(&pool).await;
+    assert_eq!(state.status, "done");
+    assert!(state.finished_at.is_some());
+    assert!(!sweep::due(&pool, &program, interval).await);
+}
+
 /// A run reads from the program's first slot to the slot the cluster had
 /// finalized when it began: nothing older is the program's, and nothing newer
 /// is taken up before a node has called it final.

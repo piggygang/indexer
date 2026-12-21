@@ -164,6 +164,9 @@ pub async fn state(pool: &PgPool, program_id: &str) -> anyhow::Result<Option<Sta
 
 /// Marks a run as under way. `finished_at` is cleared, so a run that never
 /// reaches [`finish`] — a shutdown, a crash — leaves the job due at once.
+///
+/// `started_at` is also what the run is known by when it ends: the row is the
+/// run's that began last, and only that one's outcome is written to it.
 pub async fn begin(pool: &PgPool, program_id: &str, started_at: DateTime<Utc>) -> sqlx::Result<()> {
     sqlx::query(
         "INSERT INTO raffle_job_state (program_id, kind, status, started_at) \
@@ -328,12 +331,27 @@ pub(super) async fn is_pending(pool: &PgPool, signature: &str) -> sqlx::Result<b
         .await
 }
 
-/// Records how a run ended, and its counters.
-pub async fn finish(pool: &PgPool, program_id: &str, finished: &Finished) -> sqlx::Result<()> {
-    sqlx::query(
+/// Records how the run that began at `started_at` ended, and its counters,
+/// and says whether it did: `false` where another run has begun since, and
+/// the row is that one's.
+///
+/// Two ingesters sweep side by side during a deploy. The outcome of the run
+/// that began first, written over the row of one still under way, would read
+/// as that one's end: cut short after it, the job would wait out an interval
+/// where it is due at once, and the row would say `done` of work that is not.
+/// So a run ends the row only while it is the last that began. What it did
+/// is in the log, the checkpoint and the list whichever way that goes; only
+/// its counters are not kept, which is why the caller is told.
+pub async fn finish(
+    pool: &PgPool,
+    program_id: &str,
+    started_at: DateTime<Utc>,
+    finished: &Finished,
+) -> sqlx::Result<bool> {
+    let ended = sqlx::query(
         "UPDATE raffle_job_state \
             SET status = $3, progress = $4, last_error = $5, finished_at = $6, updated_at = now() \
-          WHERE program_id = $1 AND kind = $2",
+          WHERE program_id = $1 AND kind = $2 AND started_at = $7",
     )
     .bind(program_id)
     .bind(KIND)
@@ -341,7 +359,9 @@ pub async fn finish(pool: &PgPool, program_id: &str, finished: &Finished) -> sql
     .bind(&finished.progress)
     .bind(&finished.last_error)
     .bind(finished.finished_at)
+    .bind(started_at)
     .execute(pool)
-    .await?;
-    Ok(())
+    .await?
+    .rows_affected();
+    Ok(ended > 0)
 }

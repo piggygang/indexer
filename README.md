@@ -2293,7 +2293,13 @@ goes once a node that keeps that part of the chain's history is asked
 the same `last_error` every time is a sweep stuck on one transaction: nothing
 past that slot is mended until it is read, so the fix is whatever makes it
 readable (another node, a decoder that reads its version), never a quiet step
-over it.
+over it. The row is the run's that began last (`started_at`). Where two
+ingesters overlap during a deploy, a run that began before another ends
+without writing its outcome there, since that would read as the later run's
+end, and that one cut short would leave the job waiting out an interval where
+it is due at once. What the earlier run did is in the log, the checkpoint and
+the list all the same, and its counters are in its log line (`the row is left
+to it`).
 
 **Moving the checkpoint by hand.** The sweep reads a slot once. To have it read
 again — a pin that caught up with an upgrade of the program, for the

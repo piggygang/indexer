@@ -69,7 +69,9 @@
 -- again, and it never moves back. `finished_at` is when the last run ended,
 -- which is what the schedule reads; NULL while a run is under way or was cut
 -- short, which makes the job due at once. `progress` holds the last run's
--- counters, `corrections` among them, the drift metric.
+-- counters, `corrections` among them, the drift metric. The row is the run's
+-- that began last, known by its `started_at`: one that began before another
+-- (two ingesters overlap during a deploy) does not write its outcome here.
 CREATE TABLE raffle_job_state (
     -- The program the job ran for. A cursor is a signature of that program's,
     -- and means nothing to another one.

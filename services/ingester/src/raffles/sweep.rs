@@ -296,7 +296,9 @@ pub async fn run_with(
 ) -> anyhow::Result<Report> {
     let program_id = &raffles.program().program_id;
     let clock = Instant::now();
-    state::begin(pool, program_id, Utc::now())
+    // What the run is known by when it ends (`state::finish`).
+    let started = Utc::now();
+    state::begin(pool, program_id, started)
         .await
         .context("marking the raffles sweep as under way")?;
 
@@ -325,9 +327,19 @@ pub async fn run_with(
             finished_at: Some(Utc::now()),
         },
     };
-    if let Err(error) = state::finish(pool, program_id, &finished).await {
+    match state::finish(pool, program_id, started, &finished).await {
+        Ok(true) => {}
+        // Another ingester's, during a deploy. The row is that run's to end:
+        // this one's outcome there would read as its end, and it may yet be
+        // cut short. So this line is where this run's counters are.
+        Ok(false) => log::info!(
+            "raffles sweep: another run has begun since this one did, and the row is left to \
+             it; this one ended {} with {}",
+            finished.status,
+            finished.progress
+        ),
         // The row still says `running` with no end, so the job is due at once.
-        log::warn!("raffles sweep: its outcome was not recorded: {error}");
+        Err(error) => log::warn!("raffles sweep: its outcome was not recorded: {error}"),
     }
     outcome.map(|()| report)
 }

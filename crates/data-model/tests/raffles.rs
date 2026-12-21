@@ -4951,7 +4951,9 @@ async fn the_sweeps_checkpoint_only_moves_forward(pool: PgPool) {
         last_error: None,
         finished_at: Some(ended),
     };
-    sweep::finish(&pool, &program, &finished).await.unwrap();
+    assert!(sweep::finish(&pool, &program, started, &finished)
+        .await
+        .unwrap());
     assert_eq!(
         sweep::last_run(&pool, &program).await.unwrap(),
         LastRun::Finished(ended)
@@ -4974,7 +4976,9 @@ async fn the_sweeps_checkpoint_only_moves_forward(pool: PgPool) {
         last_error: Some("no answer".into()),
         finished_at: Some(at(4)),
     };
-    sweep::finish(&pool, &program, &failed).await.unwrap();
+    assert!(sweep::finish(&pool, &program, at(3), &failed)
+        .await
+        .unwrap());
     let state = sweep::state(&pool, &program).await.unwrap().unwrap();
     assert_eq!(state.last_error.as_deref(), Some("no answer"));
     assert_eq!(state.checkpoint, Some(checkpoint(2, 10)));
@@ -5441,7 +5445,7 @@ async fn the_checkpoint_is_moved_back_by_hand_without_losing_the_list(pool: PgPo
     sweep::advance(&pool, &program, &reached(3, 12), 1, &seen)
         .await
         .unwrap();
-    sweep::finish(&pool, &program, &done).await.unwrap();
+    assert!(sweep::finish(&pool, &program, at(1), &done).await.unwrap());
     assert_eq!(
         state(pool.clone()).await,
         (Some(reached(3, 12)), sigs(&[2]))
@@ -5475,7 +5479,7 @@ async fn the_checkpoint_is_moved_back_by_hand_without_losing_the_list(pool: PgPo
     sweep::advance(&pool, &program, &reached(3, 12), 1, &seen)
         .await
         .unwrap();
-    sweep::finish(&pool, &program, &done).await.unwrap();
+    assert!(sweep::finish(&pool, &program, at(1), &done).await.unwrap());
     sqlx::query(FROM_THE_FIRST_SLOT)
         .execute(&pool)
         .await
@@ -5485,6 +5489,72 @@ async fn the_checkpoint_is_moved_back_by_hand_without_losing_the_list(pool: PgPo
         sweep::last_run(&pool, &program).await.unwrap(),
         LastRun::Unfinished
     );
+}
+
+/// Two ingesters sweep side by side during a deploy, and the row is the run's
+/// that began last. One that began before it does not end the row, well or
+/// badly: the job stays due at once, as it is while a run is under way, so
+/// the later run cut short is never taken for one that ended.
+#[sqlx::test]
+#[ignore = "needs DATABASE_URL"]
+async fn a_run_ends_the_row_only_while_it_is_the_last_that_began(pool: PgPool) {
+    use raffles::sweep::{self, Finished, LastRun};
+    let program = pk(77);
+    let ended = |status: &'static str, when: i64| Finished {
+        status,
+        progress: serde_json::json!({ "ended": status }),
+        last_error: (status == "failed").then(|| "no answer".to_string()),
+        finished_at: Some(at(when)),
+    };
+    let row = || async {
+        let state = sweep::state(&pool, &program).await.unwrap().unwrap();
+        (
+            state.status,
+            state.progress,
+            state.last_error,
+            state.started_at,
+            state.finished_at,
+        )
+    };
+
+    // No run began, so there is no row to end.
+    assert!(!sweep::finish(&pool, &program, at(1), &ended("done", 2))
+        .await
+        .unwrap());
+    assert_eq!(sweep::state(&pool, &program).await.unwrap(), None);
+
+    sweep::begin(&pool, &program, at(1)).await.unwrap();
+    sweep::begin(&pool, &program, at(2)).await.unwrap();
+    let under_way = row().await;
+    assert_eq!(
+        (under_way.0.as_str(), under_way.3, under_way.4),
+        ("running", Some(at(2)), None)
+    );
+    for outcome in [ended("done", 3), ended("failed", 3)] {
+        assert!(!sweep::finish(&pool, &program, at(1), &outcome)
+            .await
+            .unwrap());
+        assert_eq!(row().await, under_way);
+        assert_eq!(
+            sweep::last_run(&pool, &program).await.unwrap(),
+            LastRun::Unfinished
+        );
+    }
+
+    // The one that began last ends it.
+    assert!(sweep::finish(&pool, &program, at(2), &ended("done", 4))
+        .await
+        .unwrap());
+    assert_eq!(
+        sweep::last_run(&pool, &program).await.unwrap(),
+        LastRun::Finished(at(4))
+    );
+    // And the other one, ending after that, still changes nothing.
+    let ended_by_the_last = row().await;
+    assert!(!sweep::finish(&pool, &program, at(1), &ended("failed", 5))
+        .await
+        .unwrap());
+    assert_eq!(row().await, ended_by_the_last);
 }
 
 /// README's statement for the addresses a rollback past the sweep leaves with
