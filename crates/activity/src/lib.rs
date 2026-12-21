@@ -564,18 +564,19 @@ async fn write_asset(
         classified.push(event.signature.clone());
     }
     activity::mark_classified(&mut *tx, asset.id, &classified).await?;
-    tx.commit().await?;
 
     // An event older than what the live pipeline already recorded is stored
     // but not applied — that is the writer contract. The rebuild is the other
     // half of it, and running it here is what lets a backfill over a live
-    // system converge instead of leaving `ownership_dirty` set.
+    // system converge instead of leaving `ownership_dirty` set. It belongs to
+    // the same write: a reclassification has just emptied the intervals, and
+    // committed without it, the API would serve owners that lack the events
+    // that were kept.
     if dirty {
-        let mut tx = pool.begin().await?;
         activity::rebuild_ownership(&mut tx, asset.id).await?;
-        tx.commit().await?;
         counts.rebuilt += 1;
     }
+    tx.commit().await?;
 
     // Asked after the write and the rebuild, not of the crawl's own verdict:
     // an event the writer stored out of order is a disagreement until the

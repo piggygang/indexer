@@ -15,6 +15,7 @@
 //! reclassify it once the venue is known.
 
 use chrono::{DateTime, Utc};
+use indexer_data_model::activity::Hop;
 use indexer_data_model::types::EventKind;
 use indexer_ingest::decode::{Decoded, DecodedKind, TokenEvent};
 use serde_json::{json, Value};
@@ -47,6 +48,21 @@ pub struct TimelineEvent {
     pub details: Value,
 }
 
+impl TimelineEvent {
+    /// Its place in the timeline, as far as the event itself says
+    /// ([`indexer_data_model::activity::in_timeline_order`]).
+    pub fn hop(&self) -> Hop<'_> {
+        Hop {
+            slot: self.slot,
+            signature: &self.signature,
+            seq: self.seq,
+            minted: self.kind == EventKind::Mint,
+            from_owner: self.from_owner.as_deref(),
+            to_owner: self.to_owner.as_deref(),
+        }
+    }
+}
+
 /// Where a price came from, recorded in `details` so a surprising number can
 /// be traced back to the side of the trade it was read from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,8 +74,9 @@ enum PriceSource {
     /// everything that reached a wallet, which is the same money and whatever
     /// rent went past it.
     Escrow,
-    /// What the seller received. Last resort — a lower bound, because
-    /// royalties and commission come out before the seller sees it.
+    /// What the seller received, but for the rent of token accounts. Last
+    /// resort — a lower bound, because royalties and commission come out before
+    /// the seller sees it.
     Seller,
 }
 
@@ -177,11 +194,13 @@ fn price_of(decoded: &Decoded, event: &TokenEvent) -> Option<(i64, PriceSource)>
 
     // What a wallet gave for the trade; negative for one that came out ahead.
     //
-    // The network fee and the rent for the token accounts opened here are no
-    // part of the trade, and each is a cost of the one who paid it. Mostly that
-    // is one wallet, but a sponsor can sign for the fee and leave the buyer to
-    // open their own account, and an escrow can open the bidder's out of the
-    // bid. Rent nobody is named for is taken for the fee payer's.
+    // The network fee and the rent of token accounts are no part of the trade.
+    // Each is a cost of the one who paid it, and mostly that is one wallet, but
+    // a sponsor can sign for the fee and leave the buyer to open their own
+    // account, and an escrow can open the bidder's out of the bid. Rent nobody
+    // is named for is taken for the fee payer's. And the rent in an account
+    // closed here is a gain of whoever it was paid out to, which can be the
+    // buyer: it makes the NFT no cheaper.
     let fee_payer = decoded.fee_payer.as_deref();
     let gave = |wallet: &str| -> i64 {
         let mut costs = 0;
@@ -189,11 +208,16 @@ fn price_of(decoded: &Decoded, event: &TokenEvent) -> Option<(i64, PriceSource)>
             costs = i64::try_from(decoded.fee).unwrap_or(0);
         }
         for (account, rent) in &decoded.native_deltas {
-            let paid_by = decoded.funded_by.get(account).map(String::as_str);
-            if *rent > 0
-                && decoded.token_accounts.contains(account)
-                && paid_by.or(fee_payer) == Some(wallet)
-            {
+            let whose = if *rent > 0 {
+                decoded
+                    .funded_by
+                    .get(account)
+                    .map(String::as_str)
+                    .or(fee_payer)
+            } else {
+                decoded.refunded_to.get(account).map(String::as_str)
+            };
+            if decoded.token_accounts.contains(account) && whose == Some(wallet) {
                 costs = costs.saturating_add(*rent);
             }
         }
@@ -224,7 +248,10 @@ fn price_of(decoded: &Decoded, event: &TokenEvent) -> Option<(i64, PriceSource)>
             largest.min(others.iter().sum::<i64>() - returned),
             PriceSource::Escrow,
         ),
-        (from_owner.map_or(0, delta), PriceSource::Seller),
+        (
+            from_owner.map_or(0, |seller| gave(seller).saturating_neg()),
+            PriceSource::Seller,
+        ),
     ]
     .into_iter()
     .find(|(price, _)| *price >= MIN_PRICE_LAMPORTS)
@@ -237,6 +264,11 @@ fn price_of(decoded: &Decoded, event: &TokenEvent) -> Option<(i64, PriceSource)>
 /// two trades, and neither is a price for either NFT. Alpha Art took offers
 /// with NFTs in them: one of December 2021 bought a pig for two others, and the
 /// 0.2 SOL in that transaction all went to the marketplace.
+///
+/// Those two came out of the marketplace's escrow, so neither side of a swap has
+/// to name the other, and a present to the seller looks the same. It is taken
+/// for a swap too: a price that is not one would be served as a fact, and a sale
+/// without one is an honest transfer.
 ///
 /// An NFT that is burned or minted beside a sale went to nobody, or came from
 /// nobody, and pays for nothing.
@@ -696,6 +728,85 @@ mod tests {
         assert_eq!(
             price(("seller", "bidder"), "seller", "escrow", &bid),
             (1_000_000_000, "escrow".into())
+        );
+    }
+
+    /// Closing a token account pays the rent in it to somebody, and to a buyer
+    /// that is no money off. Taken for the rest of an escrow, it made a bid
+    /// cheaper than it was. Nor does it pay a sender for anything: with three
+    /// accounts closed for them it is more than the least a price can be.
+    #[test]
+    fn rent_paid_back_is_not_part_of_the_price() {
+        let (opened, closed) = ("opened token account", "closed token account");
+        let read = |(from, to), payer, (funder, receiver): (&str, &str), deltas: &[(&str, i64)]| {
+            let accounts: Vec<&str> = deltas
+                .iter()
+                .map(|(account, _)| *account)
+                .filter(|account| account.contains("token account"))
+                .collect();
+            let mut decoded = at_a_venue(&[(1, from, to)], payer, deltas, &accounts);
+            decoded.funded_by = [(opened.to_string(), funder.to_string())].into();
+            decoded.refunded_to = accounts
+                .iter()
+                .filter(|account| account.contains(closed))
+                .map(|account| (account.to_string(), receiver.to_string()))
+                .collect();
+            let out = all_read(&decoded).remove(0);
+            let source = out.details.pointer("/price_candidate/source").cloned();
+            (out.price_lamports, source)
+        };
+
+        let bid = [
+            ("escrow", -1_002_039_280),
+            (opened, 2_039_280),
+            (closed, -2_039_280),
+            ("bidder", 2_039_280),
+            ("seller", 949_995_000),
+            ("house", 50_000_000),
+        ];
+        assert_eq!(
+            read(("seller", "bidder"), "seller", ("escrow", "bidder"), &bid),
+            (Some(1_000_000_000), Some("escrow".into()))
+        );
+        // The same when it is one account, opened out of the bid and closed for
+        // the bidder: it was not there before and is not after.
+        let through_one = [bid[0], bid[3], bid[4], bid[5]];
+        assert_eq!(
+            read(
+                ("seller", "bidder"),
+                "seller",
+                ("escrow", "bidder"),
+                &through_one
+            ),
+            (Some(1_000_000_000), Some("escrow".into()))
+        );
+
+        let bought = [
+            ("buyer", -1_000_005_000),
+            (opened, 2_039_280),
+            (closed, -2_039_280),
+            ("seller", 950_000_000),
+            ("house", 50_000_000),
+        ];
+        assert_eq!(
+            read(("seller", "buyer"), "buyer", ("buyer", "buyer"), &bought),
+            (Some(1_000_000_000), Some("buyer".into()))
+        );
+
+        let tidied_up = [
+            ("holder", 6_112_840),
+            (closed, -2_039_280),
+            ("second closed token account", -2_039_280),
+            ("third closed token account", -2_039_280),
+        ];
+        assert_eq!(
+            read(
+                ("holder", "escrow"),
+                "holder",
+                ("holder", "holder"),
+                &tidied_up
+            ),
+            (None, None)
         );
     }
 

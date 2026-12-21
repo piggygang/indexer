@@ -466,6 +466,39 @@ async fn a_same_slot_handoff_is_legal(pool: PgPool) {
     assert_eq!(owner_of(&pool, a).await, (Some(pk(53)), Some(500), false));
 }
 
+/// Minted and sent on in one slot, and the mint is delivered last. Its slot is
+/// not older than the owner's and it has no sender to compare, so neither says
+/// that it is late. Applied, it would give the asset back for good: every event
+/// is on record then, and nothing would look at it again.
+#[sqlx::test]
+#[ignore = "needs DATABASE_URL"]
+async fn a_mint_that_arrives_after_a_move_of_its_slot_does_not_undo_it(pool: PgPool) {
+    let c = collection(&pool).await;
+    let (minter, buyer) = (pk(50), pk(51));
+    // Metaplex Core names no sender.
+    for (seed, sender) in [(1, Some(minter.as_str())), (2, None)] {
+        let a = asset(&pool, c, seed).await;
+        let (sent_on, minted) = (sig(10 + seed), sig(20 + seed));
+        let moved = EventKind::Transfer;
+        write(&pool, a, c, &sent_on, 200, moved, sender, Some(&buyer)).await;
+        let mint = EventKind::Mint;
+        let late = write(&pool, a, c, &minted, 200, mint, None, Some(&minter)).await;
+        assert!(late.dirty && !late.opened, "{late:?}");
+        let sold = (Some(buyer.clone()), Some(200), false);
+        assert_eq!(owner_of(&pool, a).await, sold);
+
+        let mut tx = pool.begin().await.unwrap();
+        activity::rebuild_ownership(&mut tx, a).await.unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(
+            intervals(&pool, a).await,
+            [(minter.clone(), 200, Some(200)), (buyer.clone(), 200, None)]
+        );
+        assert_eq!(owner_of(&pool, a).await, sold);
+        assert!(!is_dirty(&pool, a).await);
+    }
+}
+
 /// DAS is asked about an asset right after it was listed and bought in one
 /// slot, and names the buyer. The listing arrives after that. It is an event
 /// of the same slot, but the answer already includes it: the escrow must not

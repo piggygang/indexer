@@ -46,6 +46,13 @@ impl<'t> Step<'t> {
             holdings: decode::holdings(&tx.value, asset),
         }
     }
+
+    /// It leaves the asset in an account and found it in none.
+    fn mints(&self) -> bool {
+        let found = |holding: &Holding| holding.before == Some(true);
+        let left = |holding: &Holding| holding.after == Some(true);
+        self.holdings.iter().any(left) && !self.holdings.iter().any(found)
+    }
 }
 
 /// How the transactions so far have left things.
@@ -62,6 +69,10 @@ impl<'s> State<'s> {
     /// Does this transaction find things this way? Only what is known on both
     /// sides can speak against it.
     fn is_found_by(&self, step: &Step<'_>) -> bool {
+        // The mint finds the asset nowhere, so nothing was known of it yet.
+        if self.at.is_some() && step.mints() {
+            return false;
+        }
         step.holdings.iter().all(|holding| {
             let account = holding.account.as_str();
             let finds_it_here = holding.before == Some(true);

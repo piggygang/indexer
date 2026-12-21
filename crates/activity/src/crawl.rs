@@ -25,7 +25,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result};
 use indexer_das::{ArchivedTx, DasClient};
-use indexer_data_model::activity::{in_timeline_order, AssetRef, CrawledSignature, Hop};
+use indexer_data_model::activity::{in_timeline_order, AssetRef, CrawledSignature};
 use indexer_ingest::decode::{
     self, token_accounts_for_mint, CoreCollections, DecodeContext, TokenEvent,
 };
@@ -220,13 +220,7 @@ fn analyze(
         }
     }
 
-    out.events = in_timeline_order(std::mem::take(&mut out.events), |event| Hop {
-        slot: event.slot,
-        signature: &event.signature,
-        seq: event.seq,
-        from_owner: event.from_owner.as_deref(),
-        to_owner: event.to_owner.as_deref(),
-    });
+    out.events = in_timeline_order(std::mem::take(&mut out.events), TimelineEvent::hop);
     out.chain = chain::derive(&out.events);
     out.verdict = chain::verify(&out.chain, asset);
     out
@@ -474,28 +468,47 @@ mod tests {
     /// the wrong way round, it goes to an account that is still theirs.
     #[test]
     fn a_pig_sent_to_an_account_given_away_before_is_the_marketplaces() {
-        let sold = vec![open("y", "buyer"), send("z", "y")];
-        let history = [
+        let given_away = || {
+            let instructions = vec![sign_over("z", "seller", "market")];
+            tx(200, instructions, &[("z", 0)], &[("z", 0)])
+        };
+        let sent_there = || {
+            let (before, after) = (&[("x", 1), ("z", 0)], &[("x", 0), ("z", 1)]);
+            tx(200, vec![send("x", "z")], before, after)
+        };
+        let sold = || {
+            let instructions = vec![open("y", "buyer"), send("z", "y")];
+            tx(300, instructions, &[("z", 1)], &[("y", 1)])
+        };
+        let empty = [
             minted(),
             tx(150, vec![open("z", "seller")], &[], &[("z", 0)]),
+            given_away(),
+            sent_there(),
+            sold(),
+        ];
+        // The pig was in that account, so it has to be taken out first.
+        let emptied = [
+            minted(),
             tx(
-                200,
-                vec![sign_over("z", "seller", "market")],
-                &[("z", 0)],
-                &[("z", 0)],
-            ),
-            tx(
-                200,
-                vec![send("x", "z")],
-                &[("x", 1), ("z", 0)],
+                150,
+                vec![open("z", "seller"), send("x", "z")],
+                &[("x", 1)],
                 &[("x", 0), ("z", 1)],
             ),
-            tx(300, sold, &[("z", 1)], &[("y", 1)]),
+            tx(
+                200,
+                vec![send("z", "x")],
+                &[("x", 0), ("z", 1)],
+                &[("x", 1), ("z", 0)],
+            ),
+            given_away(),
+            sent_there(),
+            sold(),
         ];
-        assert_eq!(
-            owners_whatever_the_signatures(&history),
-            ["seller", "market", "buyer"]
-        );
+        let read = ["seller", "market", "buyer"];
+        assert_eq!(owners_whatever_the_signatures(&empty), read);
+        assert_eq!(owners_whatever_the_signatures(&emptied), read);
     }
 
     /// The marketplace closed the seller's account when it sold the pig. The
@@ -538,6 +551,32 @@ mod tests {
         assert_eq!(
             owners_whatever_the_signatures(&history),
             ["seller", "market", "nobody"]
+        );
+    }
+
+    /// Minted into an account that was already there, and sold in the same slot.
+    /// The seller gives the emptied account away as well, so read the wrong way
+    /// round the pig is minted for whoever has that now. The mint does not say
+    /// where the pig was, but it was nowhere, and so nothing came before.
+    #[test]
+    fn nothing_happens_to_a_pig_before_it_is_minted() {
+        let mint = vec![instruction(
+            "mintTo",
+            json!({"account": "x", "mint": "pig"}),
+        )];
+        let sold = vec![
+            open("y", "buyer"),
+            send("x", "y"),
+            sign_over("x", "seller", "market"),
+        ];
+        let history = [
+            tx(50, vec![open("x", "seller")], &[], &[("x", 0)]),
+            tx(100, mint, &[("x", 0)], &[("x", 1)]),
+            tx(100, sold, &[("x", 1)], &[("x", 0), ("y", 1)]),
+        ];
+        assert_eq!(
+            owners_whatever_the_signatures(&history),
+            ["seller", "buyer"]
         );
     }
 

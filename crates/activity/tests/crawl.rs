@@ -16,7 +16,7 @@ use std::sync::Arc;
 use indexer_activity::classify::TimelineEvent;
 use indexer_activity::{chain, Options, Venues};
 use indexer_das::DasClient;
-use indexer_data_model::activity::{self, in_timeline_order, Hop, LiveEvent};
+use indexer_data_model::activity::{self, in_timeline_order, LiveEvent};
 use indexer_data_model::types::EventKind;
 use indexer_data_model::{coverage, PgPool};
 use serde_json::{json, Value};
@@ -659,6 +659,18 @@ async fn a_reclassification_loses_nothing_that_was_stored(pool: PgPool) {
             (buyer, 500, None),
         ]
     );
+    // One transaction wrote the events and the owners, so nobody can read the
+    // one without the other: owners that lack the transfer that was kept.
+    let writes: i64 = sqlx::query_scalar(
+        "SELECT count(DISTINCT written) FROM ( \
+             SELECT xmin::text AS written FROM ownership_history \
+             UNION ALL SELECT xmin::text FROM activity WHERE signature <> $1) rows",
+    )
+    .bind(sig(5))
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(writes, 1);
     assert!(crawl(false).await.is_noop(), "and a plain crawl agrees");
 }
 
@@ -996,8 +1008,22 @@ async fn coverage_counts_the_gaps_the_crawl_counts(pool: PgPool) {
     /// `(slot, signature, kind, from, to)`
     type Step = (i64, u8, EventKind, Option<u8>, Option<u8>);
     let mint: Step = (10, 1, Mint, None, Some(A));
-    let cases: [(&str, usize, Vec<Step>); 8] = [
+    let cases: [(&str, usize, Vec<Step>); 10] = [
         ("only minted", 0, vec![mint]),
+        (
+            "no mint, and whoever sent it first may have had it",
+            0,
+            vec![
+                (30, 2, Transfer, None, Some(ESCROW)),
+                (30, 3, Transfer, Some(A), Some(B)),
+                (30, 4, Transfer, Some(B), Some(C)),
+            ],
+        ),
+        (
+            "sent by somebody it was not minted for, in the slot of the mint",
+            1,
+            vec![(10, 2, Transfer, Some(B), Some(C)), mint],
+        ),
         (
             "contiguous",
             0,
@@ -1104,13 +1130,7 @@ async fn coverage_counts_the_gaps_the_crawl_counts(pool: PgPool) {
             .unwrap();
         tx.commit().await.unwrap();
 
-        let derived = chain::derive(&in_timeline_order(events, |event| Hop {
-            slot: event.slot,
-            signature: &event.signature,
-            seq: event.seq,
-            from_owner: event.from_owner.as_deref(),
-            to_owner: event.to_owner.as_deref(),
-        }));
+        let derived = chain::derive(&in_timeline_order(events, TimelineEvent::hop));
         let stored = coverage::incomplete(&pool, None)
             .await
             .unwrap()

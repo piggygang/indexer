@@ -150,6 +150,10 @@ pub struct Decoded {
     /// is in it, and it need not be the fee payer: a marketplace that sponsors
     /// the fee leaves the rest to the buyer.
     pub funded_by: BTreeMap<String, String>,
+    /// Token account → who was paid the lamports in it when it was closed here.
+    /// `closeAccount` sends them wherever its signer says, so it need not be
+    /// the wallet whose account it was.
+    pub refunded_to: BTreeMap<String, String>,
 }
 
 impl Decoded {
@@ -289,6 +293,11 @@ pub fn decode_json(payload: &Value, ctx: &DecodeContext) -> Decoded {
                 .funded_by
                 .entry(account.to_string())
                 .or_insert_with(|| payer.to_string());
+        }
+        if let Some((account, receiver)) = closed_account(name, info) {
+            decoded
+                .refunded_to
+                .insert(account.to_string(), receiver.to_string());
         }
 
         let event = match name {
@@ -642,6 +651,17 @@ fn funded_account<'a>(name: &str, info: &'a Value) -> Option<(&'a str, &'a str)>
     Some((
         info.get(account).and_then(Value::as_str)?,
         info.get("source").and_then(Value::as_str)?,
+    ))
+}
+
+/// The token account an instruction closes, and who gets the lamports in it.
+fn closed_account<'a>(name: &str, info: &'a Value) -> Option<(&'a str, &'a str)> {
+    if name != "closeAccount" {
+        return None;
+    }
+    Some((
+        info.get("account").and_then(Value::as_str)?,
+        info.get("destination").and_then(Value::as_str)?,
     ))
 }
 
@@ -1441,6 +1461,39 @@ mod tests {
                 (pk(22), buyer),
                 (pk(25), sponsor),
             ])
+        );
+    }
+
+    /// The lamports in a closed account go to whoever the instruction says,
+    /// which is not always the wallet that had it: a marketplace closes its
+    /// escrow's account for the seller, by a call of its own.
+    #[test]
+    fn whoever_gets_what_was_in_a_closed_account_is_read_from_the_instruction() {
+        let (seller, escrow, buyer) = (pk(50), pk(51), pk(52));
+        let close = |account: String, whose: &str, owner: &String, to: &String| {
+            let mut info = json!({"account": account, "destination": to});
+            info[whose] = json!(owner);
+            spl("closeAccount", info)
+        };
+        let mut p = payload(
+            std::slice::from_ref(&seller),
+            vec![
+                spl("burn", json!({"account": pk(19), "amount": "1"})),
+                close(pk(20), "owner", &seller, &seller),
+                // Opened again and closed for somebody else.
+                close(pk(21), "owner", &seller, &seller),
+                close(pk(21), "owner", &seller, &buyer),
+            ],
+            vec![],
+            vec![],
+        );
+        p["transaction"]["meta"]["innerInstructions"] = json!([{
+            "index": 0,
+            "instructions": [close(pk(22), "multisigOwner", &escrow, &seller)],
+        }]);
+        assert_eq!(
+            decode(&p).refunded_to,
+            BTreeMap::from([(pk(20), seller.clone()), (pk(21), buyer), (pk(22), seller)])
         );
     }
 

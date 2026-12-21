@@ -142,6 +142,7 @@ pub fn verify(chain: &Chain, asset: &AssetRef) -> Verdict {
 mod tests {
     use super::*;
     use chrono::TimeZone;
+    use indexer_data_model::activity::in_timeline_order;
     use serde_json::json;
 
     fn pk(seed: u8) -> String {
@@ -222,6 +223,66 @@ mod tests {
             event(2, EventKind::Transfer, None, Some(&b)),
         ];
         assert_eq!(derive(&events).gaps, 0);
+    }
+
+    /// Every order these events can go in.
+    fn orders(events: &[TimelineEvent]) -> Vec<Vec<TimelineEvent>> {
+        if events.is_empty() {
+            return vec![vec![]];
+        }
+        let mut all = Vec::new();
+        for (first, event) in events.iter().enumerate() {
+            let others = [&events[..first], &events[first + 1..]].concat();
+            for rest in orders(&others) {
+                all.push([vec![event.clone()], rest].concat());
+            }
+        }
+        all
+    }
+
+    /// The order a slot's transactions are put in is picked for its gaps, and
+    /// this is what counts them, so both have to mean the same by one. Here is
+    /// every slot of up to three moves among three wallets and a sender without
+    /// a name: in a timeline that starts with it, after a mint of an earlier
+    /// slot or of its own, and with a burn at its end. No order counts fewer.
+    #[test]
+    fn no_other_order_of_a_slot_counts_fewer_gaps() {
+        let wallets = [10, 11, 12].map(pk);
+        let known = || wallets.iter().map(|wallet| Some(wallet.as_str()));
+        let sent = |signature: &str, slot, kind, from, to| TimelineEvent {
+            signature: signature.to_string(),
+            ..event(slot, kind, from, to)
+        };
+        let minted = |slot| sent("mint", slot, EventKind::Mint, None, Some(&wallets[0]));
+        let burned = sent("burn", 2, EventKind::Burn, Some(&wallets[0]), None);
+
+        let mut slots: Vec<Vec<TimelineEvent>> = vec![vec![]];
+        for shorter in 0..1 + 12 + 144 {
+            let signature = slots[shorter].len().to_string();
+            for from in std::iter::once(None).chain(known()) {
+                for to in known() {
+                    let moved = sent(&signature, 2, EventKind::Transfer, from, to);
+                    slots.push([slots[shorter].clone(), vec![moved]].concat());
+                }
+            }
+        }
+        assert_eq!(slots.last().map(Vec::len), Some(3));
+
+        for slot in slots {
+            let orders = orders(&slot);
+            for before in [vec![], vec![minted(1)], vec![minted(2)]] {
+                for after in [vec![], vec![burned.clone()]] {
+                    let whole = |moves: &Vec<TimelineEvent>| {
+                        [before.clone(), moves.clone(), after.clone()].concat()
+                    };
+                    let fewest = orders.iter().map(|order| derive(&whole(order)).gaps).min();
+                    // Given back to front: nothing is right by itself.
+                    let given = whole(&slot).into_iter().rev().collect();
+                    let found = in_timeline_order(given, TimelineEvent::hop);
+                    assert_eq!(Some(derive(&found).gaps), fewest, "{found:?}");
+                }
+            }
+        }
     }
 
     #[test]

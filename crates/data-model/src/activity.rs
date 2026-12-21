@@ -222,7 +222,14 @@ pub async fn record(
     // A burn is terminal, so anything but another burn arriving afterwards is
     // an event we are seeing late — applying it would leave an open interval
     // on a burned asset, which `assets_burned_has_no_owner` exists to prevent.
-    let in_order = frontier.open_from.is_none_or(|from| event.slot >= from)
+    //
+    // A mint is the first of all, so one that finds an interval is late as
+    // well. The slot does not say so where the asset was sent on in the slot it
+    // was minted in, and neither does the sender, which a mint does not have:
+    // applied, it would give the asset back to whom it was minted for.
+    let in_order = frontier
+        .open_from
+        .is_none_or(|from| event.slot >= from && event.kind != EventKind::Mint)
         && (!frontier.burned || event.kind == EventKind::Burn);
 
     // A disagreement here means we missed an intermediate event — applying
@@ -306,6 +313,12 @@ pub async fn record(
         // before this event, though. Any other owner seen at this very slot is
         // from a look at the chain that this event is already part of, and the
         // listing alone must not put the escrow in the buyer's place.
+        //
+        // A look that names the one who had it can mean two things. It is from
+        // before this event, since DAS can trail the chain, or the asset went
+        // back to them inside the slot. It is taken for the first: the second
+        // has not been seen in any recorded slot, and the event that takes the
+        // asset back, or the next look, would put them in place again.
         let had_it = event.from_owner.or(frontier.open_owner.as_deref());
         let moved = sqlx::query(
             "UPDATE assets \
@@ -845,6 +858,9 @@ pub struct Hop<'a> {
     pub signature: &'a str,
     /// The event's ordinal within its transaction.
     pub seq: i16,
+    /// It is the mint. That has no sender, and neither has a move by somebody
+    /// nobody could name.
+    pub minted: bool,
     pub from_owner: Option<&'a str>,
     /// `None` is a burn.
     pub to_owner: Option<&'a str>,
@@ -858,8 +874,14 @@ pub struct Hop<'a> {
 /// fewest gaps, a gap being a sender who did not have the token at that point.
 /// Where they can follow on from one another they do, whatever order they were
 /// given in, and where a move is missing that is the only gap. Nothing moves
-/// after a burn, so a burn is last. An order given that has the fewest gaps
-/// already stays as it is; that decides where no sender has a name.
+/// before the mint or after a burn, so the one is first and the other last.
+/// What that leaves open stays as it was given, as where no sender has a name.
+///
+/// In a timeline that lacks its mint nobody can say who had the token first,
+/// and whoever is the first to send it may have. That is no gap: not here, not
+/// where the crawl counts them (`chain::derive`) and not in
+/// [`crate::coverage`]. The three have to agree, or the order picked here has
+/// a gap there that another one would not have.
 ///
 /// It is rare, and it is real: a bot buys a pig on one marketplace and sells
 /// it on another inside one slot. The other way round, the pig is sold before
@@ -902,13 +924,19 @@ fn timeline_order(hops: &[Hop<'_>]) -> Vec<usize> {
         for tx in &mut transactions {
             tx.sort_by_key(|&i| hops[i].seq);
         }
-        let trips: Vec<Trip<'_>> = transactions
+        let (mint, mut others): (Vec<_>, Vec<_>) =
+            transactions.into_iter().partition(|tx| hops[tx[0]].minted);
+        for tx in mint {
+            holder = hops[tx[tx.len() - 1]].to_owner;
+            order.extend(tx);
+        }
+        let trips: Vec<Trip<'_>> = others
             .iter()
             .map(|tx| (hops[tx[0]].from_owner, hops[tx[tx.len() - 1]].to_owner))
             .collect();
         for n in slot_order(holder, &trips) {
             holder = trips[n].1;
-            order.append(&mut transactions[n]);
+            order.append(&mut others[n]);
         }
     }
     order
@@ -925,6 +953,11 @@ type Trip<'a> = (Option<&'a str>, Option<&'a str>);
 /// It is built from the front. Next is always the first one given that leaves
 /// the others without a gap more than they need: with A to C, A to B and B to
 /// A to go, the first of them would strand the other two.
+///
+/// Where nobody knows who holds it before them, that is taken to be the sender
+/// who leaves the fewest gaps. It stays unknown if that leaves as few: with a
+/// move to X by somebody without a name and one from X to go, X has it from
+/// them and need not have had it before.
 fn slot_order(holder: Option<&str>, trips: &[Trip<'_>]) -> Vec<usize> {
     let (mut left, burns): (Vec<usize>, Vec<usize>) =
         (0..trips.len()).partition(|&n| trips[n].1.is_some());
@@ -936,7 +969,13 @@ fn slot_order(holder: Option<&str>, trips: &[Trip<'_>]) -> Vec<usize> {
         fewest_gaps(left.map(|n| trips[n]).chain([(burned_by, holder)]))
     };
 
-    let mut holder = holder;
+    let mut holder = holder.or_else(|| {
+        let senders = left.iter().map(|&n| trips[n].0);
+        std::iter::once(None)
+            .chain(senders)
+            .min_by_key(|&sender| fewest(sender, &mut left.iter().copied()))
+            .flatten()
+    });
     let mut order = Vec::with_capacity(trips.len());
     while !left.is_empty() {
         let gaps = fewest(holder, &mut left.iter().copied());
@@ -1064,6 +1103,7 @@ pub async fn rebuild_ownership(
         slot: event.slot,
         signature: &event.signature,
         seq: event.seq,
+        minted: event.kind == "mint",
         from_owner: event.from_owner.as_deref(),
         to_owner: event.to_owner.as_deref(),
     });
@@ -1194,6 +1234,7 @@ mod tests {
             slot: event.0,
             signature: event.1,
             seq: event.2,
+            minted: event.1 == "mint",
             from_owner: known(event.3),
             to_owner: known(event.4),
         })
@@ -1326,6 +1367,49 @@ mod tests {
         }
     }
 
+    /// The timeline starts in this slot, and it lacks the mint. A can have had
+    /// the pig, and then the other two follow, one from the other; whoever sent
+    /// it to X is unknown, and may be C. Behind that move A would be a gap.
+    #[test]
+    fn whoever_is_first_to_send_it_may_have_had_it() {
+        let hops = [
+            (20, "arrive", 0, "", "X"),
+            (20, "one", 0, "A", "B"),
+            (20, "two", 0, "B", "C"),
+        ];
+        for order in permutations(3) {
+            let given: Vec<Given> = order.iter().map(|&i| hops[i]).collect();
+            assert_eq!(receivers(&given), ["B", "C", "X"], "{given:?}");
+        }
+
+        // X can have had it as well, but there is no need: it was sent there.
+        let sent_on = (20, "send on", 0, "X", "B");
+        for given in [[hops[0], sent_on], [sent_on, hops[0]]] {
+            assert_eq!(receivers(&given), ["X", "B"], "{given:?}");
+        }
+    }
+
+    /// Nothing comes before the mint, not even what does not follow from it,
+    /// and not a move without a sender either, which is all a Core asset has.
+    /// What does follow from it comes next, however the others were given.
+    #[test]
+    fn a_mint_is_the_first_of_its_slot() {
+        let minted = (20, "mint", 0, "", "A");
+        for moved in [(20, "move", 0, "X", "B"), (20, "move", 0, "", "B")] {
+            for given in [[minted, moved], [moved, minted]] {
+                assert_eq!(receivers(&given), ["A", "B"], "{given:?}");
+            }
+        }
+        let stray = (20, "stray", 0, "X", "D");
+        let moved = (20, "move", 0, "A", "C");
+        assert_eq!(receivers(&[stray, moved, minted]), ["A", "C", "D"]);
+        // The same when the transaction that minted it sent it on as well.
+        let sent_on = (20, "mint", 1, "A", "B");
+        let moved = (20, "move", 0, "B", "C");
+        let given = [stray, moved, sent_on, minted];
+        assert_eq!(receivers(&given), ["A", "B", "C", "D"]);
+    }
+
     /// Every order of `0..n`.
     fn permutations(n: usize) -> Vec<Vec<usize>> {
         let mut all = vec![vec![]];
@@ -1344,22 +1428,24 @@ mod tests {
         all
     }
 
-    /// How many senders did not have the token, in this order.
-    fn gaps(holder: Option<&str>, trips: &[Trip<'_>], order: &[usize]) -> usize {
+    /// How many senders did not have the token, in this order, and whether the
+    /// first one is taken to have had it because nobody knows who did.
+    fn gaps(holder: Option<&str>, trips: &[Trip<'_>], order: &[usize]) -> (usize, bool) {
+        let assumed = holder.is_none() && order.first().is_some_and(|&n| trips[n].0.is_some());
         let mut holder = holder;
         let mut gaps = 0;
         for &n in order {
             let (from, to) = trips[n];
-            gaps += usize::from(from.is_some() && from != holder);
+            gaps += usize::from(from.is_some() && holder.is_some() && from != holder);
             holder = to;
         }
-        gaps
+        (gaps, assumed)
     }
 
     /// Every slot there can be of up to three moves among three wallets and a
     /// sender without a name, with a burn after them or without, compared with
-    /// every order it could go in: none has fewer gaps, and an order given that
-    /// has as few is the one that stays.
+    /// every order it could go in: none has fewer gaps, or as few and less to
+    /// assume, and an order given that does as well is the one that stays.
     #[test]
     fn no_other_order_of_a_slot_has_fewer_gaps() {
         let [a, b, c, d] = ["A", "B", "C", "D"].map(Some);

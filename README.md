@@ -1565,8 +1565,9 @@ accounts. Rent is the whole difficulty — a sale moves price, fee and account
 rent through the same balances. Whose rent it is comes from the instruction that
 paid it, because it need not be the wallet that pays the fee (PIG-187): a sponsor
 can sign and leave the buyer to open their own account, and a bid's escrow can
-open the bidder's. Checked against Helius's own parser on 25 sales
-it can price, 19 match to the lamport. The six that differ are Magic Eden
+open the bidder's. The rent in an account that is closed goes to whoever
+`closeAccount` names, and makes the NFT no cheaper for them. Checked against
+Helius's own parser on 25 sales it can price, 19 match to the lamport. The six that differ are Magic Eden
 charging a taker fee or royalty *on top* of the list price (+0.3% to +7.5%), so
 our number is the larger, and one Solanart sale differs by a single lamport of
 rent rounding. We also price 20 sales Helius's parser cannot attribute at all.
@@ -1586,8 +1587,10 @@ price was read from: `buyer`, `escrow` (`credited` in rows from before), or
   is not the one who is paid. Without that rule 451 DigitalEyes listings of 2021
   were served as sales at 0.0116 SOL, which is what it cost to list.
 - An NFT that is paid for with another NFT has no price. The money beside it is
-  the marketplace's fee. One that is only burned or minted beside the sale paid
-  for nothing.
+  the marketplace's fee. The other one can come out of an escrow, which nothing
+  ties to the buyer, so a present to the seller in the same transaction hides the
+  price as well. One that is only burned or minted beside the sale paid for
+  nothing.
 - Below 0.006 SOL it is taken for account rent. All 9 sales stored below that
   had rent in their price, and the cheapest one that had not cost 0.00615 SOL.
 
@@ -1688,7 +1691,8 @@ the live pipeline recorded while the crawl waited for the archive was gone. Now
 it looks for every transaction that is stored, also when the timeline is complete
 without it, and replaces the events of those it finds. The others keep theirs,
 counted as `kept` (the cross-check line prints the total, the log names the
-signatures), and the rebuild puts them in their place among the new ones.
+signatures), and the rebuild puts them in their place among the new ones. All of
+an asset is written in one transaction, so the API never serves a half of it.
 
 ### Coverage (PIG-187)
 
@@ -1929,20 +1933,22 @@ meanwhile win. Late metadata can never resurrect a stale owner.
 
 **Out-of-order events are flagged, not applied.** An event predating the
 asset's open interval — or one whose `from_owner` disagrees with it, which
-means an intermediate event was missed — is stored and sets
-`assets.ownership_dirty`. `indexer-admin rebuild-ownership` re-derives that
-asset's intervals from stored activity and clears the flag.
+means an intermediate event was missed, or a mint that finds one at all — is
+stored and sets `assets.ownership_dirty`. `indexer-admin rebuild-ownership`
+re-derives that asset's intervals from stored activity and clears the flag.
 
 **Inside one slot, the token says what came first** (PIG-187). Nothing stored
 orders two transactions of one slot, and a bot does buy a pig on one marketplace
 and sell it on another inside one. Only the holder can send it, so a slot's
 transactions go in the order with the fewest gaps, a gap being a sender who did
 not have the pig: where they can all follow on from one another they do, and
-where a move is missing that is the only gap. What this leaves open stays in the
-order it was stored in, and a burn is last (`activity::in_timeline_order`, used by
-the rebuild and by the crawl). The order used to be `(slot, seq)` and then
-whichever row came first, and of the three assets with such a slot two were
-stored as sold before they were bought.
+where a move is missing that is the only gap. The mint is first and a burn last,
+and what this leaves open stays in the order it was stored in
+(`activity::in_timeline_order`, used by the rebuild and by the crawl). In a
+timeline without its mint nobody knows who had the pig to begin with, so the
+first to send it is no gap, which is how the crawl and `coverage` count too. The
+order used to be `(slot, seq)` and then whichever row came first, and of the
+three assets with such a slot two were stored as sold before they were bought.
 
 **The owner column moves inside a slot too, but never back** (PIG-187).
 `owner_slot` says when the owner was last seen, and an event replaces an owner
@@ -1950,10 +1956,13 @@ seen in an earlier slot. In the event's own slot it replaces only the wallet it
 took the asset from, so an asset listed and bought in one slot ends with the
 buyer. Any other owner of that slot is an answer of DAS that already includes the
 event, and a listing that arrives late does not put the escrow in the buyer's
-place. The rebuild keeps to the same rule. It used to write the end of the
-timeline into the column whatever DAS had said since, so an asset whose last move
-is not on record got its previous owner back and, until the next sweep, looked
-complete.
+place. An answer that names that very wallet is taken for one from before the
+event. The pig could also have gone back to it inside the slot, but not one of
+the 120 488 events on record on 2026-12-21 is such a return, and that event, or
+the next look at DAS, would put the wallet in place again. The rebuild keeps to
+the same rule. It used to write the end of the timeline into the column whatever
+DAS had said since, so an asset whose last move is not on record got its previous
+owner back and, until the next sweep, looked complete.
 
 **Operational notes.** The binary supervises itself (Railway's default
 `ON_FAILURE` gives up after ten retries, and `deploy.restartPolicyType` is
