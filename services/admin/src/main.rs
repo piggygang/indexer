@@ -1,5 +1,6 @@
 //! Operational commands: migrations, the registry seed, the DAS backfill, the
-//! historical activity backfill, the ownership rebuild and the facet benchmark. Runs from a workstation (`DATABASE_URL` = local
+//! historical activity backfill and what it still lacks, the ownership rebuild
+//! and the facet benchmark. Runs from a workstation (`DATABASE_URL` = local
 //! compose or Railway's public URL) or as a one-off Railway job
 //! (`BIN=indexer-admin`).
 
@@ -16,6 +17,7 @@ use indexer_das::{ClusterError, DasClient};
 use indexer_data_model::activity;
 use indexer_data_model::assets as data_model_assets;
 use indexer_data_model::browse;
+use indexer_data_model::coverage::{self, Coverage, Incomplete};
 use indexer_data_model::facets::{self, TraitSelection};
 use indexer_data_model::raffles_program;
 use indexer_data_model::rarity;
@@ -154,7 +156,8 @@ enum Cmd {
         /// Venue registry: marketplace program id -> label.
         #[arg(long, default_value = "config/marketplaces.toml")]
         marketplaces: PathBuf,
-        /// Throw away each asset's derived rows and re-derive them.
+        /// Replace each asset's derived rows with a fresh reading of the same
+        /// transactions. Those this crawl does not find keep theirs.
         ///
         /// COSTS A FULL CRAWL. The stored signatures survive, but nothing
         /// reads them back: the archival crawl runs in full first and the
@@ -175,6 +178,20 @@ enum Cmd {
         /// Fail when anything would change — the "re-running changes nothing" proof.
         #[arg(long)]
         expect_unchanged: bool,
+    },
+    /// Count, per collection, what the recorded history lacks (PIG-187).
+    ///
+    /// Reads the database and nothing else. An asset is complete when its
+    /// timeline has the mint, has no gap, and ends on the owner the asset has
+    /// — or, for a burned one, with the burn. The table is Markdown, so a run
+    /// goes into the README or an issue as it is.
+    Coverage {
+        /// Only this collection (default: every enabled one).
+        #[arg(long)]
+        slug: Option<String>,
+        /// Name every asset that is not complete, and what it lacks.
+        #[arg(long)]
+        list: bool,
     },
     /// Re-derive ownership intervals from stored activity for assets the live
     /// pipeline flagged (`ownership_dirty`), then clear the flag.
@@ -564,6 +581,28 @@ async fn main() -> anyhow::Result<()> {
                 println!("\nranks match an independent recomputation");
             }
         }
+        Cmd::Coverage { slug, list } => {
+            let mut rows = coverage::by_collection(&pool).await?;
+            if let Some(slug) = &slug {
+                rows.retain(|row| row.slug == *slug);
+                if rows.is_empty() {
+                    bail!("no enabled collection with slug {slug}");
+                }
+            }
+            println!("{}", coverage_table(&rows));
+            if list {
+                println!();
+                for asset in coverage::incomplete(&pool, slug.as_deref()).await? {
+                    println!(
+                        "{:<17} {:<44} {:<24} {}",
+                        asset.slug,
+                        asset.address,
+                        asset.name.as_deref().unwrap_or("-"),
+                        lacking(&asset)
+                    );
+                }
+            }
+        }
         Cmd::RebuildOwnership {
             address,
             limit,
@@ -781,16 +820,121 @@ fn print_activity_report(report: &activity_backfill::Report) {
     // The acceptance criterion, printed where the operator will see it.
     println!(
         "cross-check      {} expanded to token accounts, {} still disagree with DAS, \
-{} unverifiable, {} rebuilt, {} contradicting what is stored (see --reclassify)",
+{} unverifiable, {} rebuilt, {} contradicting what is stored (see --reclassify), \
+{} not found again and kept",
         totals.expanded,
         totals.mismatched,
         totals.unverifiable,
         totals.rebuilt,
-        totals.contradicted
+        totals.contradicted,
+        totals.kept
     );
     for warning in &report.warnings {
         println!("WARN {warning}");
     }
+}
+
+/// The coverage counts as a Markdown table, padded so that it reads the same
+/// in a terminal.
+fn coverage_table(rows: &[Coverage]) -> String {
+    const HEAD: [&str; 11] = [
+        "collection",
+        "assets",
+        "burned",
+        "no mint",
+        "never crawled",
+        "unverifiable",
+        "owner mismatch",
+        "with a gap",
+        "gaps",
+        "to rebuild",
+        "complete",
+    ];
+    let cells: Vec<[String; 11]> = rows
+        .iter()
+        .map(|c| {
+            [
+                c.slug.clone(),
+                c.assets.to_string(),
+                c.burned.to_string(),
+                c.no_mint.to_string(),
+                c.never_crawled.to_string(),
+                c.unverifiable.to_string(),
+                c.owner_mismatch.to_string(),
+                c.gapped.to_string(),
+                c.gaps.to_string(),
+                c.dirty.to_string(),
+                c.complete.to_string(),
+            ]
+        })
+        .collect();
+    let widths: Vec<usize> = (0..HEAD.len())
+        .map(|column| {
+            cells
+                .iter()
+                .map(|row| row[column].len())
+                .fold(HEAD[column].len(), usize::max)
+        })
+        .collect();
+    // The name reads from the left, the numbers line up on the right.
+    let line = |row: [&str; 11]| {
+        let padded: Vec<String> = row
+            .iter()
+            .zip(&widths)
+            .enumerate()
+            .map(|(column, (cell, &width))| match column {
+                0 => format!("{cell:<width$}"),
+                _ => format!("{cell:>width$}"),
+            })
+            .collect();
+        format!("| {} |", padded.join(" | "))
+    };
+    let rule: Vec<String> = widths
+        .iter()
+        .enumerate()
+        .map(|(column, &width)| match column {
+            0 => "-".repeat(width),
+            _ => format!("{}:", "-".repeat(width - 1)),
+        })
+        .collect();
+
+    let mut table = vec![line(HEAD), format!("| {} |", rule.join(" | "))];
+    table.extend(
+        cells
+            .iter()
+            .map(|row| line(std::array::from_fn(|column| row[column].as_str()))),
+    );
+    table.join("\n")
+}
+
+/// Everything one asset's timeline lacks, in words.
+fn lacking(asset: &Incomplete) -> String {
+    let mut lacks = Vec::new();
+    if !asset.recorded {
+        lacks.push(match asset.crawled {
+            true => "signatures and no ownership event".to_string(),
+            false => "never crawled".to_string(),
+        });
+    } else if !asset.minted {
+        lacks.push("no mint".to_string());
+    }
+    match asset.gaps {
+        0 => {}
+        1 => lacks.push("1 gap".to_string()),
+        gaps => lacks.push(format!("{gaps} gaps")),
+    }
+    if asset.dirty {
+        lacks.push("events not applied yet (rebuild-ownership)".to_string());
+    }
+    if asset.mismatched {
+        let named = |owner: &Option<String>| owner.clone().unwrap_or_else(|| "nobody".to_string());
+        lacks.push(format!(
+            "ends on {}, held by {}",
+            named(&asset.derived_owner),
+            named(&asset.observed_owner)
+        ));
+    }
+    lacks.join("; ")
 }
 
 fn print_batch_progress(p: &backfill::BatchProgress) {
@@ -1433,6 +1577,116 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// It is pasted into Markdown as it is, so it has to be a table there: one
+    /// cell per heading in every row, the rule included.
+    #[test]
+    fn the_coverage_table_is_markdown_and_lines_up() {
+        let table = coverage_table(&[
+            Coverage {
+                slug: "syn-gang".into(),
+                assets: 10_000,
+                burned: 21,
+                no_mint: 1,
+                never_crawled: 2,
+                unverifiable: 3,
+                owner_mismatch: 4,
+                gapped: 5,
+                gaps: 66,
+                dirty: 7,
+                complete: 9_900,
+            },
+            Coverage {
+                slug: "empty".into(),
+                assets: 0,
+                burned: 0,
+                no_mint: 0,
+                never_crawled: 0,
+                unverifiable: 0,
+                owner_mismatch: 0,
+                gapped: 0,
+                gaps: 0,
+                dirty: 0,
+                complete: 0,
+            },
+        ]);
+        let lines: Vec<&str> = table.lines().collect();
+        assert_eq!(lines.len(), 4, "{table}");
+        for line in &lines {
+            assert_eq!(line.len(), lines[0].len(), "{table}");
+            assert_eq!(line.matches('|').count(), 12, "{table}");
+        }
+        let cells = |line: &str| -> Vec<String> {
+            line.trim_matches('|')
+                .split('|')
+                .map(|cell| cell.trim().to_string())
+                .collect()
+        };
+        assert_eq!(
+            cells(lines[2]),
+            ["syn-gang", "10000", "21", "1", "2", "3", "4", "5", "66", "7", "9900"]
+        );
+        assert_eq!(cells(lines[0])[9..], ["to rebuild", "complete"]);
+    }
+
+    #[test]
+    fn every_reason_an_asset_is_listed_for_is_named() {
+        let asset = Incomplete {
+            slug: "syn-gang".into(),
+            address: "SYN".into(),
+            name: None,
+            recorded: true,
+            crawled: true,
+            minted: true,
+            gaps: 0,
+            dirty: false,
+            mismatched: false,
+            observed_owner: None,
+            derived_owner: None,
+        };
+        let with = |change: fn(&mut Incomplete)| {
+            let mut asset = asset.clone();
+            change(&mut asset);
+            lacking(&asset)
+        };
+        assert_eq!(
+            with(|a| (a.recorded, a.crawled, a.minted) = (false, false, false)),
+            "never crawled"
+        );
+        assert_eq!(
+            with(|a| (a.recorded, a.minted) = (false, false)),
+            "signatures and no ownership event"
+        );
+        assert_eq!(with(|a| a.minted = false), "no mint");
+        assert_eq!(with(|a| a.gaps = 1), "1 gap");
+        assert_eq!(
+            with(|a| {
+                a.gaps = 2;
+                a.dirty = true;
+                a.mismatched = true;
+                a.observed_owner = Some("SYNholder".into());
+            }),
+            "2 gaps; events not applied yet (rebuild-ownership); ends on nobody, held by SYNholder"
+        );
+    }
+
+    #[test]
+    fn coverage_is_one_collection_or_all_and_lists_on_request() {
+        let parse = |args: &[&str]| match Cli::try_parse_from(
+            [&["indexer-admin", "coverage"], args].concat(),
+        )
+        .unwrap()
+        .cmd
+        {
+            Cmd::Coverage { slug, list } => (slug, list),
+            _ => panic!("not a coverage command"),
+        };
+        assert_eq!(parse(&[]), (None, false));
+        assert_eq!(
+            parse(&["--slug", "syn-gang", "--list"]),
+            (Some("syn-gang".into()), true)
+        );
     }
 
     /// The flag is optional so that the default can depend on the cluster; a

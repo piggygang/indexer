@@ -42,6 +42,7 @@ pub mod chain;
 pub mod classify;
 pub mod crawl;
 pub mod marketplaces;
+pub mod order;
 
 pub use marketplaces::Venues;
 
@@ -69,8 +70,8 @@ pub struct Options {
     /// client and shared across them, so this only controls how many are in
     /// flight.
     pub concurrency: usize,
-    /// Throw away each asset's derived rows and re-derive them. The raw
-    /// signatures survive.
+    /// Replace each asset's derived rows with this crawl's reading of the
+    /// same transactions. The raw signatures survive.
     pub reclassify: bool,
     /// Database-only pass: promote already-stored transfers to sales using the
     /// current venue registry, with no network at all.
@@ -132,6 +133,10 @@ pub struct Counts {
     /// signature are another reading of the transaction — an older decoder's.
     /// `--reclassify` is what replaces them; see [`activity::contradicts`].
     pub contradicted: u64,
+    /// Transactions whose events `--reclassify` left as they were, because the
+    /// crawl did not read them: recorded live since it asked, or no longer in
+    /// the archive.
+    pub kept: u64,
 }
 
 impl Counts {
@@ -148,6 +153,7 @@ impl Counts {
         self.undated += other.undated;
         self.repriced += other.repriced;
         self.contradicted += other.contradicted;
+        self.kept += other.kept;
     }
 
     /// Did this change anything? Backs `--expect-unchanged`. Reading and
@@ -222,7 +228,7 @@ where
         let venue_count = venues.len();
         log::info!("crawling one asset against {venue_count} venue(s)");
         let core = core_collections(pool).await?;
-        let outcome = crawl::crawl_asset(das, venues, &core, &asset).await?;
+        let outcome = crawl_one(pool, das, venues, &core, &asset, options).await?;
         let counts = write_asset(pool, &asset, &outcome, options).await?;
         return Ok(Report {
             collections: vec![CollectionReport {
@@ -359,7 +365,7 @@ where
             async move {
                 (
                     asset,
-                    crawl::crawl_asset(das, venues, core_collections, asset).await,
+                    crawl_one(pool, das, venues, core_collections, asset, options).await,
                 )
             }
         }))
@@ -439,6 +445,24 @@ where
     Ok((counts, warnings))
 }
 
+/// Crawls one asset, as far as `options` need it crawled: a reclassification
+/// replaces only what it reads, so it looks for everything that is stored.
+async fn crawl_one(
+    pool: &PgPool,
+    das: &DasClient,
+    venues: &Venues,
+    core_collections: &CoreCollections,
+    asset: &AssetRef,
+    options: &Options,
+) -> Result<crawl::AssetCrawl> {
+    let mut expected = BTreeSet::new();
+    if options.reclassify {
+        let stored = activity::stored_for_asset(pool, asset.id).await?;
+        expected.extend(stored.into_iter().map(|event| event.signature));
+    }
+    crawl::crawl_asset(das, venues, core_collections, asset, &expected).await
+}
+
 /// Writes one asset's crawl: signatures, then events in order, then the
 /// rebuild if anything landed out of order.
 async fn write_asset(
@@ -459,9 +483,31 @@ async fn write_asset(
         counts.expanded += 1;
     }
 
+    let mut dirty = false;
     let mut tx = pool.begin().await?;
+    // First of all, so that what is stored is still what is stored when the
+    // events are written.
+    activity::lock(&mut tx, asset.id).await?;
     if options.reclassify {
-        activity::reset_for_reclassify(&mut tx, asset.id).await?;
+        // Without a block time a transaction's events cannot be written, and
+        // so nothing would take the place of the ones that are.
+        let read: Vec<&str> = outcome
+            .signatures
+            .iter()
+            .filter(|row| row.block_time.is_some())
+            .map(|row| row.signature.as_str())
+            .collect();
+        let kept = activity::reset_for_reclassify(&mut tx, asset.id, &read).await?;
+        if !kept.is_empty() {
+            log::info!(
+                "{}: the events of {} transaction(s) this crawl did not read stay: {}",
+                asset.address,
+                kept.len(),
+                kept.join(", ")
+            );
+            counts.kept += kept.len() as u64;
+            dirty = true;
+        }
     }
     counts.signatures +=
         activity::record_signatures(&mut *tx, asset.id, &outcome.signatures).await?;
@@ -484,7 +530,6 @@ async fn write_asset(
         );
     }
 
-    let mut dirty = false;
     let mut classified: Vec<String> = Vec::new();
     for event in &outcome.events {
         if contradicted.contains(event.signature.as_str()) {
@@ -522,18 +567,19 @@ async fn write_asset(
         classified.push(event.signature.clone());
     }
     activity::mark_classified(&mut *tx, asset.id, &classified).await?;
-    tx.commit().await?;
 
     // An event older than what the live pipeline already recorded is stored
     // but not applied — that is the writer contract. The rebuild is the other
     // half of it, and running it here is what lets a backfill over a live
-    // system converge instead of leaving `ownership_dirty` set.
+    // system converge instead of leaving `ownership_dirty` set. It belongs to
+    // the same write: a reclassification has just emptied the intervals, and
+    // committed without it, the API would serve owners that lack the events
+    // that were kept.
     if dirty {
-        let mut tx = pool.begin().await?;
         activity::rebuild_ownership(&mut tx, asset.id).await?;
-        tx.commit().await?;
         counts.rebuilt += 1;
     }
+    tx.commit().await?;
 
     // Asked after the write and the rebuild, not of the crawl's own verdict:
     // an event the writer stored out of order is a disagreement until the
@@ -657,6 +703,7 @@ async fn write_state(
             "undated": counts.undated,
             "repriced": counts.repriced,
             "contradicted": counts.contradicted,
+            "kept": counts.kept,
         }),
         last_error: None,
         started_at,
@@ -728,7 +775,12 @@ async fn crawl_drifted(
     for chunk in assets.chunks(options.batch.max(1)) {
         let crawled = futures_util::future::join_all(chunk.iter().map(|asset| {
             let core = &core;
-            async move { (asset, crawl::crawl_asset(das, venues, core, asset).await) }
+            async move {
+                (
+                    asset,
+                    crawl_one(pool, das, venues, core, asset, options).await,
+                )
+            }
         }))
         .await;
         for (asset, result) in crawled {

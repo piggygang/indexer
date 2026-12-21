@@ -80,10 +80,12 @@ async fn write(
     applied
 }
 
+/// In the order the owners feed has them, backwards. Several can start in one
+/// slot, and then it is the writer's order that says who came first.
 async fn intervals(pool: &PgPool, asset_id: i64) -> Vec<(String, i64, Option<i64>)> {
     sqlx::query_as(
         "SELECT owner, from_slot, to_slot FROM ownership_history \
-          WHERE asset_id = $1 ORDER BY from_slot",
+          WHERE asset_id = $1 ORDER BY from_slot, id",
     )
     .bind(asset_id)
     .fetch_all(pool)
@@ -439,6 +441,157 @@ async fn a_same_slot_handoff_is_legal(pool: PgPool) {
         intervals(&pool, a).await,
         vec![(pk(50), 100, Some(100)), (pk(51), 100, None)]
     );
+    assert_eq!(
+        owner_of(&pool, a).await,
+        (Some(pk(51)), Some(100), false),
+        "and the owner is the one it was handed to last"
+    );
+
+    // An owner observed later still outranks an event read afterwards.
+    sqlx::query("UPDATE assets SET owner = $2, owner_slot = 500 WHERE id = $1")
+        .bind(a)
+        .bind(pk(53))
+        .execute(&pool)
+        .await
+        .unwrap();
+    write(
+        &pool,
+        a,
+        c,
+        &sig(3),
+        499,
+        EventKind::Transfer,
+        Some(&pk(51)),
+        Some(&pk(52)),
+    )
+    .await;
+    assert_eq!(owner_of(&pool, a).await, (Some(pk(53)), Some(500), false));
+}
+
+/// Minted and sent on in one slot, and the mint is delivered last. Its slot is
+/// not older than the owner's and it has no sender to compare, so neither says
+/// that it is late. Applied, it would give the asset back for good: every event
+/// is on record then, and nothing would look at it again.
+#[sqlx::test]
+#[ignore = "needs DATABASE_URL"]
+async fn a_mint_that_arrives_after_a_move_of_its_slot_does_not_undo_it(pool: PgPool) {
+    let c = collection(&pool).await;
+    let (minter, buyer) = (pk(50), pk(51));
+    // Metaplex Core names no sender.
+    for (seed, sender) in [(1, Some(minter.as_str())), (2, None)] {
+        let a = asset(&pool, c, seed).await;
+        let (sent_on, minted) = (sig(10 + seed), sig(20 + seed));
+        let moved = EventKind::Transfer;
+        write(&pool, a, c, &sent_on, 200, moved, sender, Some(&buyer)).await;
+        let mint = EventKind::Mint;
+        let late = write(&pool, a, c, &minted, 200, mint, None, Some(&minter)).await;
+        assert!(late.dirty && !late.opened, "{late:?}");
+        let sold = (Some(buyer.clone()), Some(200), false);
+        assert_eq!(owner_of(&pool, a).await, sold);
+
+        let mut tx = pool.begin().await.unwrap();
+        activity::rebuild_ownership(&mut tx, a).await.unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(
+            intervals(&pool, a).await,
+            [(minter.clone(), 200, Some(200)), (buyer.clone(), 200, None)]
+        );
+        assert_eq!(owner_of(&pool, a).await, sold);
+        assert!(!is_dirty(&pool, a).await);
+    }
+}
+
+/// DAS is asked about an asset right after it was listed and bought in one
+/// slot, and names the buyer. The listing arrives after that. It is an event
+/// of the same slot, but the answer already includes it: the escrow must not
+/// take the buyer's place, not even until the purchase arrives, which on a
+/// transport that drops things may be never.
+#[sqlx::test]
+#[ignore = "needs DATABASE_URL"]
+async fn an_owner_seen_at_the_slot_of_an_event_is_not_undone_by_it(pool: PgPool) {
+    let c = collection(&pool).await;
+    let a = asset(&pool, c, 1).await;
+    let (seller, escrow, buyer) = (pk(50), pk(51), pk(52));
+    let observe = |owner: String| {
+        sqlx::query("UPDATE assets SET owner = $2, owner_slot = 200 WHERE id = $1")
+            .bind(a)
+            .bind(owner)
+            .execute(&pool)
+    };
+    let moved = EventKind::Transfer;
+    write(
+        &pool,
+        a,
+        c,
+        &sig(1),
+        100,
+        EventKind::Mint,
+        None,
+        Some(&seller),
+    )
+    .await;
+
+    observe(buyer.clone()).await.unwrap();
+    write(
+        &pool,
+        a,
+        c,
+        &sig(2),
+        200,
+        moved,
+        Some(&seller),
+        Some(&escrow),
+    )
+    .await;
+    assert_eq!(owner_of(&pool, a).await.0, Some(buyer.clone()));
+    write(
+        &pool,
+        a,
+        c,
+        &sig(3),
+        200,
+        moved,
+        Some(&escrow),
+        Some(&buyer),
+    )
+    .await;
+    assert_eq!(owner_of(&pool, a).await.0, Some(buyer.clone()));
+
+    // An answer from before the event names the one who had the asset, and
+    // that is who the event takes it from.
+    let b = asset(&pool, c, 2).await;
+    write(
+        &pool,
+        b,
+        c,
+        &sig(4),
+        100,
+        EventKind::Mint,
+        None,
+        Some(&seller),
+    )
+    .await;
+    sqlx::query("UPDATE assets SET owner_slot = 200 WHERE id = $1")
+        .bind(b)
+        .execute(&pool)
+        .await
+        .unwrap();
+    // Metaplex Core names no sender: then it is whoever the timeline says.
+    write(&pool, b, c, &sig(5), 200, moved, None, Some(&buyer)).await;
+    let moved_on = (Some(buyer.clone()), Some(200), false);
+    assert_eq!(owner_of(&pool, b).await, moved_on, "the event is newer");
+
+    // With no timeline yet, it is whoever the event names.
+    let new = asset(&pool, c, 3).await;
+    sqlx::query("UPDATE assets SET owner = $2, owner_slot = 200 WHERE id = $1")
+        .bind(new)
+        .bind(&seller)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let first = (Some(seller.as_str()), Some(buyer.as_str()));
+    write(&pool, new, c, &sig(6), 200, moved, first.0, first.1).await;
+    assert_eq!(owner_of(&pool, new).await, moved_on);
 }
 
 /// Kinds with no ownership meaning are stored and nothing else.
@@ -615,6 +768,98 @@ async fn rebuild_repairs_an_out_of_order_asset(pool: PgPool) {
         .await
         .unwrap();
     assert_eq!(mismatches, 0);
+}
+
+/// A bot buys an asset out of an escrow and sells it on inside one slot. The
+/// sale was stored first, and `(slot, seq, id)` therefore read it first: the
+/// timeline ended on the bot, and stayed there, since no event is missing.
+#[sqlx::test]
+#[ignore = "needs DATABASE_URL"]
+async fn rebuild_tells_a_slots_transactions_apart_by_who_held_the_asset(pool: PgPool) {
+    let c = collection(&pool).await;
+    let a = asset(&pool, c, 1).await;
+    let (seller, escrow, bot, buyer) = (pk(50), pk(51), pk(52), pk(53));
+    let moves = [
+        (sig(1), 100, EventKind::Mint, None, &seller),
+        (sig(2), 200, EventKind::Transfer, Some(&seller), &escrow),
+        (sig(3), 300, EventKind::Transfer, Some(&bot), &buyer),
+        (sig(4), 300, EventKind::Transfer, Some(&escrow), &bot),
+    ];
+    for (signature, slot, kind, from, to) in &moves {
+        let from = from.map(String::as_str);
+        write(&pool, a, c, signature, *slot, *kind, from, Some(to)).await;
+    }
+    assert!(
+        is_dirty(&pool, a).await,
+        "the sale came before its purchase"
+    );
+    assert_eq!(owner_of(&pool, a).await.0, Some(bot.clone()));
+
+    let mut tx = pool.begin().await.unwrap();
+    activity::rebuild_ownership(&mut tx, a).await.unwrap();
+    tx.commit().await.unwrap();
+
+    assert_eq!(
+        intervals(&pool, a).await,
+        [
+            (seller, 100, Some(200)),
+            (escrow, 200, Some(300)),
+            (bot, 300, Some(300)),
+            (buyer.clone(), 300, None),
+        ]
+    );
+    assert_eq!(owner_of(&pool, a).await.0, Some(buyer));
+    let gaps: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM ownership_history h JOIN activity x ON x.id = h.closed_by \
+          WHERE x.from_owner <> h.owner",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(gaps, 0, "every interval was ended by the one who held it");
+}
+
+/// The last move is not on record, and DAS has named the owner since. The
+/// timeline can only end where it ends. Were the owner put back to that, the API
+/// would serve somebody who gave the asset away, and nothing would say that an
+/// event is missing.
+#[sqlx::test]
+#[ignore = "needs DATABASE_URL"]
+async fn rebuild_does_not_take_the_owner_back(pool: PgPool) {
+    let c = collection(&pool).await;
+    let (first, second, third) = (pk(50), pk(51), pk(52));
+    // Seen later than the last event, or in its very slot.
+    for (seed, seen_at) in [(1, 300), (2, 200)] {
+        let a = asset(&pool, c, seed).await;
+        let (minted, moved) = (EventKind::Mint, EventKind::Transfer);
+        write(&pool, a, c, &sig(1), 100, minted, None, Some(&first)).await;
+        write(
+            &pool,
+            a,
+            c,
+            &sig(2),
+            200,
+            moved,
+            Some(&first),
+            Some(&second),
+        )
+        .await;
+        sqlx::query("UPDATE assets SET owner = $2, owner_slot = $3 WHERE id = $1")
+            .bind(a)
+            .bind(&third)
+            .bind(seen_at)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let mut tx = pool.begin().await.unwrap();
+        activity::rebuild_ownership(&mut tx, a).await.unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(intervals(&pool, a).await[1], (second.clone(), 200, None));
+        let seen = (Some(third.clone()), Some(seen_at), false);
+        assert_eq!(owner_of(&pool, a).await, seen);
+    }
+    assert_eq!(activity::drifted_count(&pool).await.unwrap(), 2);
 }
 
 #[sqlx::test]
@@ -847,71 +1092,201 @@ async fn a_parked_signature_gains_its_block_time_from_the_crawl(pool: PgPool) {
     assert_eq!(after[0].block_time, Some(ts(100)));
 }
 
+async fn last_activity(pool: &PgPool, asset_id: i64) -> Option<i64> {
+    sqlx::query_scalar("SELECT last_activity_slot FROM assets WHERE id = $1")
+        .bind(asset_id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// Minted to 50 at slot 100, moved to 51 at 200, both crawled and classified.
+async fn crawled_history(pool: &PgPool) -> (i32, i64) {
+    let c = collection(pool).await;
+    let a = asset(pool, c, 1).await;
+    let crawl = [
+        crawled(1, 100, Some(100), false),
+        crawled(2, 200, Some(200), false),
+    ];
+    activity::record_signatures(pool, a, &crawl).await.unwrap();
+    let (first, second) = (pk(50), pk(51));
+    let minted = (EventKind::Mint, None, Some(first.as_str()));
+    let moved = (
+        EventKind::Transfer,
+        Some(first.as_str()),
+        Some(second.as_str()),
+    );
+    for (seed, slot, (kind, from, to)) in [(1, 100, minted), (2, 200, moved)] {
+        write(pool, a, c, &sig(seed), slot, kind, from, to).await;
+    }
+    activity::mark_classified(pool, a, &[sig(1), sig(2)])
+        .await
+        .unwrap();
+    (c, a)
+}
+
 #[sqlx::test]
 #[ignore = "needs DATABASE_URL"]
 async fn reclassifying_clears_everything_derived_but_keeps_the_signatures(pool: PgPool) {
-    let collection_id = collection(&pool).await;
-    let asset_id = asset(&pool, collection_id, 1).await;
-    let (a, b) = (pk(50), pk(51));
+    let (_, asset_id) = crawled_history(&pool).await;
+    assert_eq!(intervals(&pool, asset_id).await.len(), 2);
 
-    activity::record_signatures(&pool, asset_id, &[crawled(1, 100, Some(100), false)])
+    let mut tx = pool.begin().await.unwrap();
+    let kept = activity::reset_for_reclassify(&mut tx, asset_id, &[&sig(1), &sig(2)])
         .await
         .unwrap();
+    tx.commit().await.unwrap();
+    assert!(kept.is_empty(), "both were read again");
+
+    let events: i64 = sqlx::query_scalar("SELECT count(*) FROM activity")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(events, 0);
+    assert!(intervals(&pool, asset_id).await.is_empty());
+    assert!(!is_dirty(&pool, asset_id).await, "nothing to rebuild from");
+    let (owner, _, _) = owner_of(&pool, asset_id).await;
+    assert_eq!(
+        owner,
+        Some(pk(51)),
+        "assets.owner is DAS's, not ours to clear"
+    );
+    assert_eq!(
+        last_activity(&pool, asset_id).await,
+        None,
+        "the INSERT-only trigger cannot undo itself"
+    );
+    // The raw crawl output survives — that is the point of storing it.
+    let pending = activity::pending_signatures(&pool, asset_id).await.unwrap();
+    assert_eq!(pending.len(), 2, "back to pending, not gone");
+}
+
+/// The live pipeline records a sale while a crawl that started before it is
+/// still waiting for the archive. The crawl can put back only what it read.
+#[sqlx::test]
+#[ignore = "needs DATABASE_URL"]
+async fn reclassifying_leaves_an_event_the_crawl_has_not_read(pool: PgPool) {
+    let (c, a) = crawled_history(&pool).await;
+    let (first, second, third) = (pk(50), pk(51), pk(52));
+    let moved = EventKind::Transfer;
     write(
         &pool,
-        asset_id,
-        collection_id,
+        a,
+        c,
+        &sig(3),
+        300,
+        moved,
+        Some(&second),
+        Some(&third),
+    )
+    .await;
+
+    let mut tx = pool.begin().await.unwrap();
+    let kept = activity::reset_for_reclassify(&mut tx, a, &[&sig(1), &sig(2)])
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(kept, [sig(3)]);
+    assert!(intervals(&pool, a).await.is_empty(), "those come from all");
+    assert!(is_dirty(&pool, a).await, "so the rebuild has work to do");
+    assert_eq!(last_activity(&pool, a).await, Some(300));
+
+    // The crawl writes its reading of the two, and the rebuild puts the third
+    // where it belongs.
+    write(
+        &pool,
+        a,
+        c,
         &sig(1),
         100,
         EventKind::Mint,
         None,
-        Some(&a),
+        Some(&first),
     )
     .await;
     write(
         &pool,
-        asset_id,
-        collection_id,
+        a,
+        c,
         &sig(2),
         200,
-        EventKind::Transfer,
-        Some(&a),
-        Some(&b),
+        moved,
+        Some(&first),
+        Some(&second),
     )
     .await;
-    activity::mark_classified(&pool, asset_id, &[sig(1)])
+    let mut tx = pool.begin().await.unwrap();
+    activity::rebuild_ownership(&mut tx, a).await.unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(
+        intervals(&pool, a).await,
+        vec![
+            (first, 100, Some(200)),
+            (second, 200, Some(300)),
+            (third.clone(), 300, None),
+        ]
+    );
+    assert_eq!(owner_of(&pool, a).await.0, Some(third));
+    assert_eq!(last_activity(&pool, a).await, Some(300));
+
+    // An archive that answers with nothing costs an asset nothing.
+    activity::mark_classified(&pool, a, &[sig(1), sig(2)])
         .await
         .unwrap();
-    assert_eq!(intervals(&pool, asset_id).await.len(), 2);
-
     let mut tx = pool.begin().await.unwrap();
-    let removed = activity::reset_for_reclassify(&mut tx, asset_id)
+    let kept = activity::reset_for_reclassify(&mut tx, a, &[])
         .await
         .unwrap();
     tx.commit().await.unwrap();
-    assert_eq!(removed, 2);
+    assert_eq!(kept.len(), 3);
+    assert!(activity::pending_signatures(&pool, a)
+        .await
+        .unwrap()
+        .is_empty());
+}
 
-    assert!(intervals(&pool, asset_id).await.is_empty());
-    let (owner, _, _) = owner_of(&pool, asset_id).await;
-    assert_eq!(
-        owner.as_deref(),
-        Some(b.as_str()),
-        "assets.owner is DAS's, not ours to clear"
-    );
-    let last: Option<i64> =
-        sqlx::query_scalar("SELECT last_activity_slot FROM assets WHERE id = $1")
-            .bind(asset_id)
-            .fetch_one(&pool)
+/// Or the event is on its way in when the crawl comes back: stored, out of
+/// order, and not committed yet. Looked past, it would be left out of the
+/// intervals, with the flag that says so cleared.
+#[sqlx::test]
+#[ignore = "needs DATABASE_URL"]
+async fn reclassifying_waits_for_an_event_on_its_way_in(pool: PgPool) {
+    let (collection_id, asset_id) = crawled_history(&pool).await;
+    let (stranger, receiver, signature) = (pk(60), pk(61), sig(3));
+    let mut live = pool.begin().await.unwrap();
+    let event = LiveEvent {
+        asset_id,
+        collection_id,
+        signature: &signature,
+        seq: 0,
+        slot: 300,
+        block_time: ts(300),
+        kind: EventKind::Transfer,
+        from_owner: Some(&stranger),
+        to_owner: Some(&receiver),
+        price_lamports: None,
+        marketplace: None,
+        details: None,
+        source: "live",
+    };
+    assert!(activity::record(&mut live, &event).await.unwrap().dirty);
+
+    let reclassify = async {
+        let mut tx = pool.begin().await.unwrap();
+        let read = [sig(1), sig(2)];
+        let kept = activity::reset_for_reclassify(&mut tx, asset_id, &[&read[0], &read[1]])
             .await
             .unwrap();
-    assert!(last.is_none(), "the INSERT-only trigger cannot undo itself");
-    // The raw crawl output survives — that is the point of storing it.
-    let pending = activity::pending_signatures(&pool, asset_id).await.unwrap();
-    assert_eq!(
-        pending.len(),
-        1,
-        "the signature is back to pending, not gone"
-    );
+        tx.commit().await.unwrap();
+        kept
+    };
+    let commit = async {
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        live.commit().await.unwrap();
+    };
+    let (kept, ()) = tokio::join!(reclassify, commit);
+    assert_eq!(kept, [sig(3)]);
+    assert!(is_dirty(&pool, asset_id).await);
 }
 
 #[sqlx::test]
@@ -1253,10 +1628,10 @@ async fn drift_is_a_contradicted_timeline_not_an_uncrawled_one(pool: PgPool) {
         .unwrap();
 
     // An owner and no activity at all. This is NOT drift, and that assertion
-    // is the load-bearing one here: 35% of production's tracked assets are in
-    // this state because the archival backfill has never covered the whole
-    // catalogue. Counting it would put thousands of un-crawled assets into
-    // every hourly sweep, against a 10 rps budget.
+    // is the load-bearing one here: a newly added collection is nothing but
+    // such assets until the archival backfill has been over it, and 35% of
+    // production's were when this was written. Counting it would put thousands
+    // of un-crawled assets into every hourly sweep, against a 10 rps budget.
     sqlx::query("UPDATE assets SET owner = $2, owner_slot = 999 WHERE id = $1")
         .bind(never_crawled)
         .bind(pk(13))

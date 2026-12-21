@@ -210,6 +210,109 @@ async fn a_redelivered_notification_writes_nothing(pool: PgPool) {
     assert_eq!(before, after, "a redelivery must not touch updated_at");
 }
 
+/// A marketplace listing as the WebSocket delivers it: the seller's token
+/// account is signed over to the escrow, and the token stays where it is.
+fn listing(
+    mint: &str,
+    seller: &str,
+    escrow: &str,
+    slot: u64,
+    signature: &str,
+) -> TransactionUpdate {
+    let account = pk(80);
+    let balance = |owner: &str| {
+        json!([{
+            "accountIndex": 1, "mint": mint, "owner": owner,
+            "uiTokenAmount": {"amount": "1", "decimals": 0},
+        }])
+    };
+    let payload = json!({
+        "signature": signature,
+        "slot": slot,
+        "transaction": {
+            "transaction": {"message": {
+                "accountKeys": [{"pubkey": seller}, {"pubkey": account}],
+                "instructions": [{"programId": pk(92), "accounts": [seller, account, mint]}],
+            }},
+            "meta": {
+                "err": null,
+                "preTokenBalances": balance(seller),
+                "postTokenBalances": balance(escrow),
+                "innerInstructions": [{"index": 0, "instructions": [{
+                    "program": "spl-token",
+                    "programId": pk(90),
+                    "parsed": {"type": "setAuthority", "info": {
+                        "account": account, "authority": seller,
+                        "authorityType": "accountOwner", "newAuthority": escrow,
+                    }},
+                }]}],
+            },
+        }
+    });
+    TransactionUpdate {
+        filters: vec!["tracked".into()],
+        slot,
+        signature: signature.to_string(),
+        failed: false,
+        account_keys: vec![seller.to_string()],
+        raw: RawPayload::Json(payload),
+    }
+}
+
+/// PIG-187: a listing moves no token and the asset is the escrow's from then
+/// on. Read as nothing, it left the owner to the next DAS pass and the
+/// timeline on the seller, for as long as the listing stood. Bought in the
+/// very slot it was listed in, the asset is the buyer's and not still the
+/// escrow's.
+#[sqlx::test(migrations = "../../crates/data-model/migrations")]
+#[ignore = "needs DATABASE_URL"]
+async fn a_listing_that_moves_no_token_hands_the_asset_to_the_escrow(pool: PgPool) {
+    let (seller, escrow, buyer) = (pk(50), pk(60), pk(51));
+    let slot = 443_800_000;
+    let c = collection(&pool).await;
+    let id = asset(&pool, c, &pk(1), &seller).await;
+    let pipeline = pipeline(&pool, slot).await;
+    let owner = || async {
+        sqlx::query_scalar::<_, Option<String>>("SELECT owner FROM assets WHERE id = $1")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+            .unwrap()
+    };
+
+    let listed = listing(&pk(1), &seller, &escrow, slot, &sig(1));
+    let outcome = pipeline.handle(&listed).await.unwrap();
+    assert_eq!((outcome.recorded, outcome.dirty), (1, 0), "{outcome:?}");
+    assert_eq!(owner().await, escrow);
+    let (kind, from, to, instruction): (String, String, String, String) = sqlx::query_as(
+        "SELECT kind, from_owner, to_owner, details ->> 'instruction' FROM activity",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        (kind.as_str(), &from, &to, instruction.as_str()),
+        ("transfer", &seller, &escrow, "setAuthority")
+    );
+    // The other lane delivers the same transaction.
+    let again = pipeline.handle(&listed).await.unwrap();
+    assert_eq!((again.recorded, again.redelivered), (0, 1), "{again:?}");
+
+    let bought = transfer(&pk(1), &escrow, &buyer, slot, &sig(2));
+    let outcome = pipeline.handle(&bought).await.unwrap();
+    assert_eq!((outcome.recorded, outcome.dirty), (1, 0), "{outcome:?}");
+    assert_eq!(owner().await, buyer);
+    let held: Vec<(String, Option<i64>)> = sqlx::query_as(
+        "SELECT owner, to_slot FROM ownership_history WHERE asset_id = $1 ORDER BY id",
+    )
+    .bind(id)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(held, [(escrow, Some(slot as i64)), (buyer, None)]);
+}
+
 /// The filter matches whole transactions, which routinely move tokens we do
 /// not track. Those are counted, never written, and never fatal.
 #[sqlx::test(migrations = "../../crates/data-model/migrations")]

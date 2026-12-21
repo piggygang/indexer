@@ -22,7 +22,8 @@ pub const MAX_BATCH: usize = 1000;
 /// The RPC caps `getMultipleAccounts` at 100 accounts.
 pub const MAX_ACCOUNTS: usize = 100;
 
-/// The newest transaction version `getTransaction` is asked to return.
+/// The newest transaction version the RPC is asked to return, by
+/// `getTransaction` and by the archival `getTransactionsForAddress`.
 ///
 /// The RPC refuses a transaction newer than the client says it can read —
 /// with an error, not a null — and until PIG-343 this said 0. Version-1
@@ -41,8 +42,11 @@ pub const MAX_ACCOUNTS: usize = 100;
 /// statement about that decoder, so it goes up by hand when the next version
 /// has been looked at, never to "whatever the node supports".
 ///
-/// `getTransactionsForAddress` and the WebSocket subscription still say 0.
-/// Neither could be tried against Helius when this was raised.
+/// The archival call said 0 until PIG-187, by when a pig had left a
+/// marketplace's escrow in a version-1 transaction (2026-12-16), out of the
+/// crawl's reach. Helius documents the option for that method: *"Set to `1`
+/// to include legacy, v0, and v1 transactions"* (read on 2026-12-21). Only
+/// the WebSocket subscription still says 0, untried against Helius.
 const MAX_TRANSACTION_VERSION: u8 = 1;
 
 #[derive(Debug, thiserror::Error)]
@@ -491,7 +495,7 @@ impl DasClient {
             "limit": limit,
             "commitment": "finalized",
             "encoding": "jsonParsed",
-            "maxSupportedTransactionVersion": 0,
+            "maxSupportedTransactionVersion": MAX_TRANSACTION_VERSION,
         });
         if let Some(token) = pagination_token {
             options["paginationToken"] = json!(token);
@@ -1560,10 +1564,11 @@ mod tests {
 
     /// A transaction newer than the client claims to read is refused with an
     /// error, and the claim was 0 while version-1 transactions were burning
-    /// pigs on mainnet.
+    /// pigs on mainnet. The archival crawl makes the same claim: it reads the
+    /// same transactions with the same decoder.
     #[tokio::test]
     async fn a_transaction_is_asked_for_up_to_the_version_the_decoder_reads() {
-        let endpoint = test_support::answering_with("200 OK", |request| {
+        fn node(request: &str) -> String {
             if !request.contains(r#""maxSupportedTransactionVersion":1"#) {
                 // What the node says to a client that asked for less.
                 return json!({"jsonrpc": "2.0", "id": "indexer", "error": {
@@ -1572,13 +1577,30 @@ mod tests {
                 }})
                 .to_string();
             }
-            json!({"jsonrpc": "2.0", "id": "indexer", "result": {"slot": 5, "version": 1}})
-                .to_string()
-        })
-        .await;
+            let transaction = json!({
+                "slot": 5, "version": 1, "transaction": {"signatures": ["SYNsig"]},
+            });
+            let result = if request.contains("getTransactionsForAddress") {
+                json!({"data": [transaction], "paginationToken": null})
+            } else {
+                transaction
+            };
+            json!({"jsonrpc": "2.0", "id": "indexer", "result": result}).to_string()
+        }
+
+        let endpoint = test_support::answering_with("200 OK", node).await;
         let client = DasClient::with_endpoint(&endpoint, "").unwrap();
-        let transaction = client.get_transaction("SYNsig").await.unwrap();
-        assert_eq!(transaction, Some(json!({"slot": 5, "version": 1})));
+        let transaction = client.get_transaction("SYNsig").await.unwrap().unwrap();
+        assert_eq!(transaction["version"], 1);
+
+        let endpoint = test_support::answering_with("200 OK", node).await;
+        let client = DasClient::with_endpoint(&endpoint, "").unwrap();
+        let page = client
+            .get_transactions_for_address("SYNmint", None, 100)
+            .await
+            .unwrap();
+        assert_eq!(page.data.len(), 1);
+        assert_eq!(page.data[0].value["version"], 1);
     }
 
     #[tokio::test]
