@@ -326,9 +326,10 @@ pub struct Coverage {
     /// numbers that must reach zero before the WebSocket is retired.**
     pub missed_by_webhook: i64,
     /// The same for the raffles program's events (PIG-149), which `activity`
-    /// does not hold. Always zero on a cluster without the program. It says
-    /// what was delivered, not what the lane read in it: README, "Deciding
-    /// when to retire the WebSocket", compares the readings as well.
+    /// does not hold. Always zero on a cluster without the program. On one with
+    /// it, zero is not enough to retire the WebSocket: this says what was
+    /// delivered, not what the lane read in it (README, "Deciding when to
+    /// retire the WebSocket").
     pub raffles_missed_by_webhook: i64,
     /// Events the webhook lane wrote first.
     ///

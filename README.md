@@ -2584,43 +2584,9 @@ And it is evidence of what was delivered, not of what the lane read in it. The
 two lanes write one raffles log, and an event is there once either has read it:
 a delivery the webhook lane reads fewer events from than the socket did is
 retired without an error, and neither query shows it. For an NFT the reconcile
-makes up for such a reading; the program has nothing like it until the signature
-sweep (PIG-120). So where it is deployed, compare the readings as well: give the
-same deliveries to an ingester on the webhook lane alone, over a database of its
-own.
-
-```sh
-# $LIVE is the dual run's database, $ALONE a new one with `indexer-admin migrate`
-# run on it. It gets what the dual run recorded of the deliveries, and then the
-# deliveries, if all of that came through.
-set -o pipefail
-psql "$ALONE" -c "CREATE TABLE dual_run (LIKE raffle_events)" &&
-  psql "$LIVE" -c "COPY (SELECT e.* FROM raffle_events e
-         JOIN webhook_inbox w USING (signature)) TO STDOUT" |
-  psql "$ALONE" -c "COPY dual_run FROM STDIN" &&
-  psql "$ALONE" -c "INSERT INTO webhook_inbox (signature, slot, body)
-         SELECT DISTINCT signature, slot, '{}'::jsonb FROM dual_run"
-
-# The rest of its environment is the live ingester's.
-DATABASE_URL="$ALONE" INGEST_TRANSPORTS=webhook cargo run -p indexer-ingester
-```
-
-```sql
--- In $ALONE: the events the dual run recorded, and those of them the webhook
--- lane alone does not read, or reads differently. Final once nothing is pending.
-SELECT count(*) AS recorded,
-       count(*) FILTER (WHERE NOT EXISTS (
-         SELECT 1 FROM raffle_events a
-          WHERE (a.signature, a.event_index, a.slot, a.name, a.data)
-              = (d.signature, d.event_index, d.slot, d.name, d.data))) AS unread,
-       (SELECT count(*) FROM webhook_inbox WHERE processed_at IS NULL) AS pending
-  FROM dual_run d;
-```
-
-`unread` has to be zero too, and like `missed` it is evidence only beside a
-`recorded` that is not: an export that failed leaves nothing to compare. What
-neither lane can read is in neither database: the decoder logs a warning for each
-event it skips.
+makes up for such a reading; for the program nothing does until the signature
+sweep (PIG-120) is there. So a cluster that has the program and runs both lanes
+keeps both until then, whatever these numbers say.
 
 Cutover is then `INGEST_TRANSPORTS=webhook`, with no code change. Expect
 `ownership_dirty` to rise *after* the cutover rather than during the dual run
