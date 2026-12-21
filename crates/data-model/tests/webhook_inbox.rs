@@ -132,9 +132,7 @@ async fn an_attempt_counts_for_the_row_it_was_made_at(pool: PgPool) {
             .await
             .unwrap()
     );
-    webhook_inbox::mark_processed(&pool, current.id)
-        .await
-        .unwrap();
+    webhook_inbox::mark_processed(&pool, current).await.unwrap();
     assert!(
         !webhook_inbox::count_attempt(&pool, current, MAX_ATTEMPTS, LEASE)
             .await
@@ -269,7 +267,7 @@ async fn a_held_row_waits_out_its_lease(pool: PgPool) {
         .unwrap();
     let again = expired.iter().find(|c| c.id == held).unwrap();
     assert_eq!(again.attempts, 1, "the held attempt counts");
-    webhook_inbox::mark_processed(&pool, held).await.unwrap();
+    webhook_inbox::mark_processed(&pool, again).await.unwrap();
     assert_eq!(error().await, None);
 }
 
@@ -348,7 +346,7 @@ async fn an_attempt_past_the_cap_settles_its_row_in_advance(pool: PgPool) {
     assert_eq!(queue().await, (5, 0), "so none is given up on yet");
 
     // The first is written, the second is not, and of the rest nothing is heard.
-    webhook_inbox::mark_processed(&pool, claimed[0].id)
+    webhook_inbox::mark_processed(&pool, &claimed[0])
         .await
         .unwrap();
     assert_eq!(watermark().await, Some(100));
@@ -433,15 +431,64 @@ async fn a_former_worker_settles_nothing_but_what_it_wrote(pool: PgPool) {
 
         // Written by the one that holds it, and then by the one that did.
         let wrote = [&current, &former][usize::from(seed) - 1];
-        webhook_inbox::mark_processed(&pool, wrote.id)
-            .await
-            .unwrap();
+        webhook_inbox::mark_processed(&pool, wrote).await.unwrap();
         let written = row(current.id).await;
         assert!(!written["processed_at"].is_null() && written["last_error"].is_null());
         fail_every_way(&pool, &former).await;
         fail_every_way(&pool, &current).await;
         assert_eq!(row(current.id).await, written, "and it stays written");
     }
+}
+
+/// A row that was given up on and reopened is fetched again. The worker of its
+/// last attempt may still be at it, and may even write it: that settles
+/// nothing, before the row is claimed again, while it is fetched, or after.
+#[sqlx::test(migrations = "../../crates/data-model/migrations")]
+#[ignore = "needs DATABASE_URL"]
+async fn a_reopened_row_is_fetched_again(pool: PgPool) {
+    webhook_inbox::enqueue(&pool, &[delivery(1, 100)])
+        .await
+        .unwrap();
+    let claim = || async {
+        let mut claimed = webhook_inbox::claim(&pool, 1, Duration::ZERO)
+            .await
+            .unwrap();
+        claimed.remove(0)
+    };
+    // One attempt is the cap here, and the second's lease runs out at once.
+    let count = |mut row: webhook_inbox::Claimed| {
+        let pool = pool.clone();
+        async move {
+            let counted = webhook_inbox::count_attempt(&pool, &mut row, 1, Duration::ZERO)
+                .await
+                .unwrap();
+            counted.then_some(row).expect("the claim stands")
+        }
+    };
+    count(claim().await).await;
+    let former = count(claim().await).await;
+    let reopened = sqlx::query(
+        "UPDATE webhook_inbox SET processed_at = NULL, claimed_at = NULL, attempts = 0 \
+          WHERE processed_at <= now() AND last_error IS NOT NULL",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(reopened.rows_affected(), 1);
+
+    let late = || async {
+        webhook_inbox::mark_processed(&pool, &former).await.unwrap();
+        assert_eq!(pending(&pool).await, 1);
+    };
+    late().await;
+    let current = claim().await;
+    late().await;
+    let current = count(current).await;
+    late().await;
+    webhook_inbox::mark_processed(&pool, &current)
+        .await
+        .unwrap();
+    assert_eq!(pending(&pool).await, 0);
 }
 
 /// The checkpoint invariant: "no events with a lower slot will follow".
@@ -474,11 +521,11 @@ async fn the_watermark_never_passes_a_pending_row(pool: PgPool) {
 
     // Retire the middle one only. The oldest is still pending, so the
     // watermark must not move past it even though a *higher* slot is done.
-    let ids: Vec<i64> = sqlx::query_scalar("SELECT id FROM webhook_inbox ORDER BY slot")
-        .fetch_all(&pool)
+    let mut rows = webhook_inbox::claim(&pool, 10, LEASE).await.unwrap();
+    rows.sort_by_key(|row| row.slot);
+    webhook_inbox::mark_processed(&pool, &rows[1])
         .await
         .unwrap();
-    webhook_inbox::mark_processed(&pool, ids[1]).await.unwrap();
     assert_eq!(
         webhook_inbox::watermark(&pool, NO_GRACE).await.unwrap(),
         Some(99),
@@ -486,8 +533,8 @@ async fn the_watermark_never_passes_a_pending_row(pool: PgPool) {
     );
 
     // Once everything is retired, the watermark is the highest settled slot.
-    for id in &ids {
-        webhook_inbox::mark_processed(&pool, *id).await.unwrap();
+    for row in &rows {
+        webhook_inbox::mark_processed(&pool, row).await.unwrap();
     }
     assert_eq!(
         webhook_inbox::watermark(&pool, NO_GRACE).await.unwrap(),
@@ -504,11 +551,10 @@ async fn the_grace_window_holds_the_watermark_back(pool: PgPool) {
     webhook_inbox::enqueue(&pool, &[delivery(1, 100)])
         .await
         .unwrap();
-    let id: i64 = sqlx::query_scalar("SELECT id FROM webhook_inbox")
-        .fetch_one(&pool)
+    let claimed = webhook_inbox::claim(&pool, 1, LEASE).await.unwrap();
+    webhook_inbox::mark_processed(&pool, &claimed[0])
         .await
         .unwrap();
-    webhook_inbox::mark_processed(&pool, id).await.unwrap();
 
     assert_eq!(
         webhook_inbox::watermark(&pool, Duration::from_secs(3600))
@@ -531,11 +577,10 @@ async fn pruning_only_touches_retired_rows(pool: PgPool) {
     webhook_inbox::enqueue(&pool, &[delivery(1, 100), delivery(2, 101)])
         .await
         .unwrap();
-    let id: i64 = sqlx::query_scalar("SELECT min(id) FROM webhook_inbox")
-        .fetch_one(&pool)
+    let claimed = webhook_inbox::claim(&pool, 1, LEASE).await.unwrap();
+    webhook_inbox::mark_processed(&pool, &claimed[0])
         .await
         .unwrap();
-    webhook_inbox::mark_processed(&pool, id).await.unwrap();
 
     // Retention outlasting the row's age is the dual-run setting: the evidence
     // stays.
