@@ -1273,15 +1273,29 @@ runners too.
 workflow: `0030d68` passed CI on 2026-12-20 and got none. An earlier commit
 whose CI waits for a RunsOn runner goes on waiting, and after two hours Railway
 skips its deploy. To ship it, deploy the rollback's commit, which contains its
-code too, on each service left behind and in each environment. Check CI and
-deploy by that commit's SHA, because `main` can move on in between. Then check
-in the dashboard that each service's active deployment is that commit:
+code too:
 
-```bash
-C=<the rollback's commit on main, the full SHA>
-gh run list --workflow ci.yml --commit "$C"   # wait until CI has passed on it
-railway redeploy --service <service> --environment <production|devnet> --commit "$C"   # CLI 5.71.0
-```
+1. From the rollback's merge until step 3 is done, merge nothing else, so that
+   this deploy can't replace a newer one.
+2. Wait until CI has passed on the rollback's commit:
+
+   ```bash
+   C=<the rollback's commit on main, the full SHA>
+   gh run list --workflow ci.yml --commit "$C"
+   ```
+
+3. In each environment, deploy that commit on each service whose deploy waits
+   or was skipped (**Show Skipped** in the dashboard). A service that already
+   runs a newer commit has the code, so leave it alone.
+
+   ```bash
+   railway redeploy --service <service> --environment <production|devnet> --commit "$C"   # CLI 5.71.0
+   ```
+
+4. Check in the dashboard that those services run that commit, and check again
+   once the earlier deploy's two hours are over. If RunsOn comes back before
+   then, the earlier commit's CI can still pass, and Railway may then deploy
+   that commit over this one.
 
 The rollback doesn't reach two kinds of run:
 
