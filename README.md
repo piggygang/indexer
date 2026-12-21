@@ -1272,14 +1272,15 @@ runners too.
 `.github/`, so Railway makes no deployment for a commit that changes only the
 workflow: `0030d68` passed CI on 2026-12-20 and got none. An earlier commit
 whose CI waits for a RunsOn runner goes on waiting, and after two hours Railway
-skips its deploy. To ship it, wait for CI to pass on the rollback's commit,
-which contains its code too. Then deploy the rollback's commit on each service
-left behind, in each environment, and check in the dashboard that it is the
-active deployment:
+skips its deploy. To ship it, deploy the rollback's commit, which contains its
+code too, on each service left behind and in each environment. Check CI and
+deploy by that commit's SHA, because `main` can move on in between. Then check
+in the dashboard that each service's active deployment is that commit:
 
 ```bash
-# main's newest commit, as "Deploy Latest Commit" does in the dashboard (Cmd+K)
-railway redeploy --service <service> --environment <production|devnet> --from-source
+C=<the rollback's commit on main, the full SHA>
+gh run list --workflow ci.yml --commit "$C"   # wait until CI has passed on it
+railway redeploy --service <service> --environment <production|devnet> --commit "$C"   # CLI 5.71.0
 ```
 
 The rollback doesn't reach two kinds of run:
