@@ -1271,12 +1271,11 @@ runners too.
 **That brings CI back, but it deploys nothing.** No service watches
 `.github/`, so Railway makes no deployment for a commit that changes only the
 workflow: `0030d68` passed CI on 2026-12-20 and got none. An earlier commit
-whose CI waits for a RunsOn runner goes on waiting, and after two hours Railway
-skips its deploy. To ship it, deploy the rollback's commit, which contains its
-code too:
+whose CI waits for a RunsOn runner goes on waiting, and two hours after its
+push Railway skips its deploy. To ship it, deploy the rollback's commit, which
+contains its code too, once nothing older can still go out:
 
-1. From the rollback's merge until step 3 is done, merge nothing else, so that
-   this deploy can't replace a newer one.
+1. From the rollback's merge until the last step, merge nothing else.
 2. Wait until CI has passed on the rollback's commit:
 
    ```bash
@@ -1284,18 +1283,18 @@ code too:
    gh run list --workflow ci.yml --commit "$C"
    ```
 
-3. In each environment, deploy that commit on each service whose deploy waits
-   or was skipped (**Show Skipped** in the dashboard). A service that already
-   runs a newer commit has the code, so leave it alone.
+3. Wait until no earlier deploy is still waiting, on any service, in either
+   environment. The dashboard then lists it as skipped (**Show Skipped**), or as
+   deployed, if RunsOn came back and its CI passed.
+4. Deploy the rollback's commit on each service that missed a deploy, and check
+   in the dashboard that it is the active deployment:
 
    ```bash
    railway redeploy --service <service> --environment <production|devnet> --commit "$C"   # CLI 5.71.0
    ```
 
-4. Check in the dashboard that those services run that commit, and check again
-   once the earlier deploy's two hours are over. If RunsOn comes back before
-   then, the earlier commit's CI can still pass, and Railway may then deploy
-   that commit over this one.
+If the code can't wait for step 3, do step 4 first, and once more after step 3
+wherever an earlier commit went out over it.
 
 The rollback doesn't reach two kinds of run:
 
