@@ -135,10 +135,10 @@ pub fn classify(
 /// The sale price in lamports.
 ///
 /// Read from what the buyer's wallet paid where it paid anything: their
-/// outflow, less the network fee, less the rent that went into token accounts.
-/// Verified against a Solanart sale of a SOL Gang pig: Helius reports
-/// 1 950 000 000 lamports, the buyer's own balance moved 1 952 039 279, and
-/// the difference is exactly the account rent.
+/// outflow, less the network fee and the rent for token accounts as far as they
+/// paid those. Verified against a Solanart sale of a SOL Gang pig: Helius
+/// reports 1 950 000 000 lamports, the buyer's own balance moved 1 952 039 279,
+/// and the difference is exactly the account rent.
 ///
 /// A bid is paid out of an escrow, and the buyer's wallet does not move. The
 /// price is then what that escrow gave. Records are closed in the same
@@ -175,24 +175,28 @@ fn price_of(decoded: &Decoded, event: &TokenEvent) -> Option<(i64, PriceSource)>
             .map_or(0, |(_, amount)| *amount)
     };
 
-    // The network fee, and rent for the token accounts opened here. Neither is
-    // part of the trade, and whoever signs for the one funds the other.
-    let rent_funded: i64 = decoded
-        .native_deltas
-        .iter()
-        .filter(|(account, amount)| *amount > 0 && decoded.token_accounts.contains(account))
-        .map(|(_, amount)| *amount)
-        .sum();
-    let costs = i64::try_from(decoded.fee)
-        .unwrap_or(0)
-        .saturating_add(rent_funded);
-
     // What a wallet gave for the trade; negative for one that came out ahead.
+    //
+    // The network fee and the rent for the token accounts opened here are no
+    // part of the trade, and each is a cost of the one who paid it. Mostly that
+    // is one wallet, but a sponsor can sign for the fee and leave the buyer to
+    // open their own account, and an escrow can open the bidder's out of the
+    // bid. Rent nobody is named for is taken for the fee payer's.
+    let fee_payer = decoded.fee_payer.as_deref();
     let gave = |wallet: &str| -> i64 {
-        let costs = match decoded.fee_payer.as_deref() == Some(wallet) {
-            true => costs,
-            false => 0,
-        };
+        let mut costs = 0;
+        if fee_payer == Some(wallet) {
+            costs = i64::try_from(decoded.fee).unwrap_or(0);
+        }
+        for (account, rent) in &decoded.native_deltas {
+            let paid_by = decoded.funded_by.get(account).map(String::as_str);
+            if *rent > 0
+                && decoded.token_accounts.contains(account)
+                && paid_by.or(fee_payer) == Some(wallet)
+            {
+                costs = costs.saturating_add(*rent);
+            }
+        }
         delta(wallet).saturating_neg().saturating_sub(costs)
     };
 
@@ -226,17 +230,21 @@ fn price_of(decoded: &Decoded, event: &TokenEvent) -> Option<(i64, PriceSource)>
     .find(|(price, _)| *price >= MIN_PRICE_LAMPORTS)
 }
 
-/// Whether another NFT went the other way: the receiver of this one gave one
-/// up, or its sender got one.
+/// Whether another NFT went the other way: the receiver of this one sent one
+/// to somebody, or somebody sent one to its sender.
 ///
 /// That one is what was paid. The money beside it is a fee, or what is left of
 /// two trades, and neither is a price for either NFT. Alpha Art took offers
 /// with NFTs in them: one of December 2021 bought a pig for two others, and the
 /// 0.2 SOL in that transaction all went to the marketplace.
+///
+/// An NFT that is burned or minted beside a sale went to nobody, or came from
+/// nobody, and pays for nothing.
 fn is_swap(decoded: &Decoded, event: &TokenEvent) -> bool {
     let same = |a: &Option<String>, b: &Option<String>| a.is_some() && a == b;
     decoded.events.iter().any(|other| {
         other.address != event.address
+            && other.kind == DecodedKind::Transfer
             && (same(&other.from_owner, &event.to_owner)
                 || same(&other.to_owner, &event.from_owner))
     })
@@ -417,18 +425,18 @@ mod tests {
     /// One transaction of a venue: the NFTs it moved, each with who gave it to
     /// whom, and what it did to the accounts it touched. `payer` signs and pays
     /// a network fee of 5 000.
-    fn all_through_a_venue(
+    fn at_a_venue(
         moved: &[(u8, &str, &str)],
         payer: &str,
         deltas: &[(&str, i64)],
         token_accounts: &[&str],
-    ) -> Vec<TimelineEvent> {
+    ) -> Decoded {
         let owned = |name: &str| name.to_string();
         let moved = moved.iter().map(|(nft, from, to)| TokenEvent {
             address: pk(*nft),
             ..transfer(from, to)
         });
-        let decoded = Decoded {
+        Decoded {
             programs: vec![pk(92)],
             fee_payer: Some(owned(payer)),
             events: moved.collect(),
@@ -436,8 +444,12 @@ mod tests {
             native_deltas: deltas.iter().map(|(a, d)| (owned(a), *d)).collect(),
             token_accounts: token_accounts.iter().map(|a| owned(a)).collect(),
             ..Decoded::default()
-        };
-        let read = |event| classify("sig", 100, ts(), &decoded, event, &venues(&pk(92)));
+        }
+    }
+
+    /// Everything in it, classified.
+    fn all_read(decoded: &Decoded) -> Vec<TimelineEvent> {
+        let read = |event| classify("sig", 100, ts(), decoded, event, &venues(&pk(92)));
         decoded.events.iter().map(read).collect()
     }
 
@@ -448,7 +460,7 @@ mod tests {
         deltas: &[(&str, i64)],
         token_accounts: &[&str],
     ) -> TimelineEvent {
-        all_through_a_venue(&[(1, from, to)], payer, deltas, token_accounts).remove(0)
+        all_read(&at_a_venue(&[(1, from, to)], payer, deltas, token_accounts)).remove(0)
     }
 
     /// The ways money moves with an NFT that nobody is buying, each one as a
@@ -554,7 +566,7 @@ mod tests {
     #[test]
     fn a_pig_withdrawn_and_sold_in_one_transaction_is_sold_once() {
         let (bot, pool, bidder) = ("bot", "pool", "bidder");
-        let steps = all_through_a_venue(
+        let steps = all_read(&at_a_venue(
             &[(1, pool, bot), (1, bot, bidder)],
             bot,
             &[
@@ -567,7 +579,7 @@ mod tests {
                 ("house", 901_900),
             ],
             &["closed token account", "opened token account"],
-        );
+        ));
         let [withdrawn, sold] = &steps[..] else {
             panic!("two steps: {steps:?}");
         };
@@ -582,7 +594,7 @@ mod tests {
     #[test]
     fn a_pig_paid_for_with_another_has_no_price() {
         let (acceptor, offerer, escrow) = ("acceptor", "offerer", "escrow");
-        let swapped = all_through_a_venue(
+        let swapped = all_read(&at_a_venue(
             &[
                 (1, acceptor, offerer),
                 (2, escrow, acceptor),
@@ -596,7 +608,7 @@ mod tests {
                 ("house", 200_000_000),
             ],
             &["closed token account"],
-        );
+        ));
         assert_eq!(swapped.len(), 3);
         for out in swapped {
             assert_eq!(out.kind, EventKind::Transfer, "{out:?}");
@@ -643,6 +655,79 @@ mod tests {
             &["opened token account"],
         );
         assert_eq!(out.price_lamports, Some(1_000_000_000));
+    }
+
+    /// Whose rent it is decides what it is taken off. A marketplace pays the
+    /// network fee and leaves the rest to the buyer, and a bid's escrow opens
+    /// the bidder's account beside paying the bid: charged to the one who
+    /// signed for the fee, the rent would stay in both prices.
+    #[test]
+    fn rent_is_a_cost_of_whoever_paid_it() {
+        let account = "opened token account";
+        let price = |(from, to), payer, funder: &str, deltas: &[(&str, i64)]| {
+            let mut decoded = at_a_venue(&[(1, from, to)], payer, deltas, &[account]);
+            decoded.funded_by = [(account.to_string(), funder.to_string())].into();
+            let out = all_read(&decoded).remove(0);
+            assert_eq!(out.kind, EventKind::Sale);
+            (
+                out.price_lamports.unwrap(),
+                out.details["price_candidate"]["source"].clone(),
+            )
+        };
+
+        let sponsored = [
+            ("sponsor", -5_000),
+            ("buyer", -1_002_039_280),
+            (account, 2_039_280),
+            ("seller", 950_000_000),
+            ("house", 50_000_000),
+        ];
+        assert_eq!(
+            price(("seller", "buyer"), "sponsor", "buyer", &sponsored),
+            (1_000_000_000, "buyer".into())
+        );
+
+        let bid = [
+            ("escrow", -1_002_039_280),
+            (account, 2_039_280),
+            ("seller", 949_995_000),
+            ("house", 50_000_000),
+        ];
+        assert_eq!(
+            price(("seller", "bidder"), "seller", "escrow", &bid),
+            (1_000_000_000, "escrow".into())
+        );
+    }
+
+    /// Only an NFT that goes from one of the two to the other's side pays for
+    /// this one. The buyer burning a pig of theirs in the same transaction, or
+    /// the seller being minted one, leaves the sale a sale.
+    #[test]
+    fn a_burn_or_a_mint_beside_a_sale_is_no_swap() {
+        let beside = |kind, from: Option<&str>, to: Option<&str>| {
+            let mut decoded = at_a_venue(
+                &[(1, "seller", "buyer")],
+                "buyer",
+                &[("buyer", -1_000_005_000), ("seller", 1_000_000_000)],
+                &[],
+            );
+            decoded.events.push(TokenEvent {
+                address: pk(2),
+                kind,
+                from_owner: from.map(str::to_string),
+                to_owner: to.map(str::to_string),
+                seq: 0,
+                instruction: "beside".into(),
+            });
+            all_read(&decoded).remove(0).price_lamports
+        };
+        let paid = Some(1_000_000_000);
+        assert_eq!(beside(DecodedKind::Burn, Some("buyer"), None), paid);
+        assert_eq!(beside(DecodedKind::Mint, None, Some("seller")), paid);
+        // The same two as transfers are the other half of a swap.
+        let (away, gift) = (Some("stranger"), Some("stranger"));
+        assert_eq!(beside(DecodedKind::Transfer, Some("buyer"), away), None);
+        assert_eq!(beside(DecodedKind::Transfer, gift, Some("seller")), None);
     }
 
     #[test]

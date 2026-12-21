@@ -521,6 +521,191 @@ async fn a_recrawl_does_not_write_a_new_reading_over_an_older_one(pool: PgPool) 
     );
 }
 
+/// `--reclassify` replaces an asset's rows with what the crawl reads now, so
+/// whatever it does not read has to survive it. Two things may be missing from
+/// a crawl that finds a complete timeline: a round trip through an escrow that
+/// only the token account shows, which it has to go and look for, and a
+/// transfer the live pipeline recorded while the crawl was waiting, which no
+/// archive has yet.
+#[sqlx::test(migrations = "../data-model/migrations")]
+#[ignore = "needs DATABASE_URL"]
+async fn a_reclassification_loses_nothing_that_was_stored(pool: PgPool) {
+    let (mint, ata_a, ata_b, in_escrow) = (pk(1), pk(2), pk(3), pk(4));
+    let (a, b, escrow, buyer, venue) = (pk(10), pk(11), pk(12), pk(13), pk(92));
+    let collection_id = seed(&pool, &mint, &buyer).await;
+    let (mint_tx, sale_tx) = history(&mint, &ata_a, &ata_b, &a, &b, &venue);
+    // Plain transfers between two token accounts name neither the mint nor a
+    // wallet, so a query on the mint does not return these.
+    let step = |seed: u8, instructions: Vec<Value>, before: u64, after: u64| {
+        Tx {
+            signature: sig(seed),
+            slot: i64::from(seed) * 100,
+            keys: vec![b.clone(), ata_b.clone(), in_escrow.clone()],
+            instructions,
+            pre: vec![balance(before, &mint, None, "1")],
+            post: vec![balance(after, &mint, None, "1")],
+            lamports: vec![(0, 0); 3],
+        }
+        .value()
+    };
+    let to_the_escrow = vec![
+        spl(
+            "initializeAccount",
+            json!({"account": in_escrow, "mint": mint, "owner": escrow}),
+        ),
+        spl(
+            "transfer",
+            json!({"source": ata_b, "destination": in_escrow}),
+        ),
+    ];
+    let and_back = vec![spl(
+        "transfer",
+        json!({"source": in_escrow, "destination": ata_b}),
+    )];
+    let mut fake = FakeHelius::bind().await;
+    fake.serve(BTreeMap::from([
+        (mint.clone(), vec![mint_tx, sale_tx.clone()]),
+        (
+            ata_b.clone(),
+            vec![
+                sale_tx,
+                step(3, to_the_escrow, 1, 2),
+                step(4, and_back, 2, 1),
+            ],
+        ),
+    ]));
+    let das = DasClient::with_endpoint(&fake.base, "").unwrap();
+    let venues = Venues::default();
+    let crawl = |reclassify| {
+        let (pool, das, venues) = (&pool, &das, &venues);
+        async move {
+            let options = Options {
+                reclassify,
+                ..Options::default()
+            };
+            let run = indexer_activity::run(pool, das, venues, &options, |_| {});
+            run.await.unwrap().totals()
+        }
+    };
+
+    // DAS already names the buyer, so the first crawl looks everywhere for the
+    // transfer to them. It finds the round trip.
+    let first = crawl(false).await;
+    assert_eq!((first.events, first.expanded), (4, 1), "{first:?}");
+    let stored = timeline(&pool).await;
+    assert_eq!(stored.len(), 4);
+    let owner: Option<String> = sqlx::query_scalar("SELECT owner FROM assets")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(owner, Some(b.clone()), "as far as the timeline goes");
+
+    // Now nothing is missing between the mint and the owner. The round trip is
+    // on record all the same, and so it is read again.
+    let again = crawl(true).await;
+    assert_eq!((again.events, again.kept), (4, 0), "{again:?}");
+    assert_eq!(timeline(&pool).await, stored);
+
+    // The transfer to the buyer arrives, live, and the archive lags behind.
+    let asset_id: i64 = sqlx::query_scalar("SELECT id FROM assets")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    activity::record(
+        &mut tx,
+        &LiveEvent {
+            asset_id,
+            collection_id,
+            signature: &sig(5),
+            seq: 0,
+            slot: 500,
+            block_time: sqlx::types::chrono::DateTime::from_timestamp(1_700_000_500, 0).unwrap(),
+            kind: EventKind::Transfer,
+            from_owner: Some(&b),
+            to_owner: Some(&buyer),
+            price_lamports: None,
+            marketplace: None,
+            details: None,
+            source: "webhook",
+        },
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+
+    let behind = crawl(true).await;
+    assert_eq!((behind.events, behind.kept), (4, 1), "{behind:?}");
+    assert_eq!((behind.rebuilt, behind.mismatched), (1, 0), "{behind:?}");
+    let now = timeline(&pool).await;
+    assert_eq!(now[..4], stored);
+    assert_eq!(
+        now[4..],
+        [("transfer".into(), Some(b.clone()), Some(buyer.clone()))]
+    );
+    let holders: Vec<(String, i64, Option<i64>)> = sqlx::query_as(
+        "SELECT owner, from_slot, to_slot FROM ownership_history ORDER BY from_slot",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        holders,
+        [
+            (a, 100, Some(200)),
+            (b.clone(), 200, Some(300)),
+            (escrow, 300, Some(400)),
+            (b, 400, Some(500)),
+            (buyer, 500, None),
+        ]
+    );
+    assert!(crawl(false).await.is_noop(), "and a plain crawl agrees");
+}
+
+/// An event cannot be written without a block time. Where the archive returns a
+/// transaction without one, there is nothing to put in the place of what is
+/// stored of it, so that stays.
+#[sqlx::test(migrations = "../data-model/migrations")]
+#[ignore = "needs DATABASE_URL"]
+async fn a_reclassification_keeps_what_it_cannot_date(pool: PgPool) {
+    let (mint, ata_a, ata_b) = (pk(1), pk(2), pk(3));
+    let (a, b, venue) = (pk(10), pk(11), pk(92));
+    seed(&pool, &mint, &b).await;
+    let (mint_tx, sale_tx) = history(&mint, &ata_a, &ata_b, &a, &b, &venue);
+    let mut undated = sale_tx.clone();
+    undated["blockTime"] = Value::Null;
+
+    let crawl = |sale: Value, reclassify| {
+        let (pool, mint) = (&pool, mint.clone());
+        let transactions = vec![mint_tx.clone(), sale];
+        async move {
+            let mut fake = FakeHelius::bind().await;
+            fake.serve(BTreeMap::from([(mint, transactions)]));
+            let das = DasClient::with_endpoint(&fake.base, "").unwrap();
+            let options = Options {
+                reclassify,
+                ..Options::default()
+            };
+            indexer_activity::run(pool, &das, &Venues::default(), &options, |_| {})
+                .await
+                .unwrap()
+                .totals()
+        }
+    };
+    let first = crawl(sale_tx, false).await;
+    assert_eq!((first.events, first.undated), (2, 0), "{first:?}");
+    let stored = timeline(&pool).await;
+
+    let again = crawl(undated, true).await;
+    assert_eq!(
+        (again.events, again.undated, again.kept),
+        (1, 1, 1),
+        "{again:?}"
+    );
+    assert_eq!(again.mismatched, 0, "{again:?}");
+    assert_eq!(timeline(&pool).await, stored);
+}
+
 /// `setAuthority` as the node parses it: `from` signs the token account, and
 /// the token in it, over to `to`.
 fn hand_over(account: &str, from: &str, to: &str) -> Value {

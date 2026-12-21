@@ -809,7 +809,7 @@ async fn enumerate(
 /// What ends a recovery walk before its floor or its budget does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Stop {
-    /// Nothing. Every signature above the floor is replayed: the walk is
+    /// Nothing. Every signature down to the floor is replayed: the walk is
     /// closing the gap between what is recorded and what happened.
     AtFloor,
     /// The transaction that burned the asset — and it is the only one written.
@@ -934,12 +934,11 @@ struct BurnRepair {
 /// does so in order, where a row marked burned beforehand would make every
 /// earlier event the same walk turns up look late. So the walk runs first,
 /// back to the asset's own newest recorded event like any other recovery —
-/// and *through* it, one slot further than the others go: that event's
-/// transaction is read again. A floor says "everything down to here is on
-/// record", which was only ever true of what the decoder of the day could
-/// read, and a transfer and a burn in one transaction is precisely what it
-/// could read half of. An asset with no recorded history has no floor at all;
-/// it gets [`Stop::AtBurn`] instead.
+/// and *through* it: the others do not read a transaction again that something
+/// of is on record, and this one does. It was only ever as much as the decoder
+/// of the day could read, and a transfer and a burn in one transaction is
+/// precisely what it could read half of. An asset with no recorded history has
+/// no floor at all; it gets [`Stop::AtBurn`] instead.
 ///
 /// **Then the fact — once the chain has been heard.** The supply is zero
 /// whether or not a transaction could be found, fetched and decoded, and
@@ -955,12 +954,13 @@ struct BurnRepair {
 /// the endpoint, a node saying "not yet", or the database failing under it.
 /// Nothing final has been learned about the asset's history then, and marking
 /// it burned would close the only door a later sweep has. A burned asset is no
-/// longer read by this tier; the generic walk stops *at* the newest recorded
-/// slot, so a burn sharing that slot is beyond it for good, and an asset with
-/// no recorded history is not in its backlog at all. So the asset stays as the
-/// supply read found it, counted and logged, and the next sweep does the whole
-/// of this again. It costs the API an hour of an already wrong answer, on a
-/// run in which something was failing anyway.
+/// longer read by this tier; the generic walk does not read a transaction
+/// again that something of is on record, so a burn left behind in one is
+/// beyond it for good, and an asset with no recorded history is not in its
+/// backlog at all. So the asset stays as the supply read found it, counted and
+/// logged, and the next sweep does the whole of this again. It costs the API an
+/// hour of an already wrong answer, on a run in which something was failing
+/// anyway.
 ///
 /// An asset marked burned with no burn in its timeline is logged by address
 /// and counted, never left to be noticed. One that *has* recorded history then
@@ -1064,8 +1064,14 @@ fn inconclusive(error: &anyhow::Error) -> bool {
     }
 }
 
-/// Walks one asset's signatures back to `floor` and replays them through the
-/// live decoder, stopping after `budget` signatures.
+/// Walks one asset's signatures back to `floor`, the newest slot there is an
+/// event of, and replays them through the live decoder, stopping after
+/// `budget` signatures.
+///
+/// The floor's own slot is walked too, except for what is on record of it. An
+/// asset can be listed and bought in one slot, and with only the listing
+/// recorded a walk that stopped short of that slot would never find the
+/// purchase: the timeline would end on the marketplace, sweep after sweep.
 ///
 /// Shared by every caller that needs to rebuild a timeline: the scheduled
 /// sweep and the tip probe. There is exactly one implementation on purpose — a
@@ -1108,8 +1114,18 @@ pub(crate) async fn recover_asset(
         let last = page.last().map(|s| s.signature.clone());
 
         for info in &page {
-            if info.slot <= floor {
+            if info.slot < floor {
                 return Ok((seen, outcome));
+            }
+            // Asked first, so that an asset that stays in the backlog does not
+            // cost a `getTransaction` a sweep to learn what is known of it.
+            if info.slot == floor {
+                let known = [asset.id];
+                let on_record =
+                    activity::stored_for_signature(pool, &known, &info.signature).await?;
+                if !on_record.is_empty() {
+                    continue;
+                }
             }
             if seen >= budget {
                 log::info!(

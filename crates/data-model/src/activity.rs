@@ -300,21 +300,25 @@ pub async fn record(
         // `assets::UPSERT_ASSETS` makes, so a re-observation of an unchanged
         // owner never fires `assets_updated_at`.
         //
-        // The slot the owner was last seen at counts as forward here, unlike
-        // there: this event was just found to come after the one before it, so
-        // the second move of a slot is the later one. Left where the first one
-        // put it, an asset that was listed and bought in one slot would belong
-        // to the escrow until a reconciliation looked.
+        // Unlike there, the slot the owner was last seen at can be forward too:
+        // an asset listed and bought in one slot belongs to the buyer, not to
+        // the escrow the listing left it with. Only from the one who had it
+        // before this event, though. Any other owner seen at this very slot is
+        // from a look at the chain that this event is already part of, and the
+        // listing alone must not put the escrow in the buyer's place.
+        let had_it = event.from_owner.or(frontier.open_owner.as_deref());
         let moved = sqlx::query(
             "UPDATE assets \
                 SET owner = $2, owner_slot = $3 \
               WHERE id = $1 AND NOT burned \
-                AND (owner_slot IS NULL OR $3 >= owner_slot) \
+                AND (owner_slot IS NULL OR $3 > owner_slot \
+                     OR ($3 = owner_slot AND owner = $4)) \
                 AND owner IS DISTINCT FROM $2",
         )
         .bind(event.asset_id)
         .bind(to_owner)
         .bind(event.slot)
+        .bind(had_it)
         .execute(&mut **tx)
         .await?;
         applied.owner_moved = moved.rows_affected() > 0;
@@ -526,44 +530,63 @@ pub async fn pending_signatures<'e>(
     })
 }
 
-/// Throws away everything derived for one asset so it can be re-derived from
-/// the stored signatures.
+/// Throws away what was derived for one asset from the transactions in `read`,
+/// so that a crawl which has just read them again can write its own reading.
 ///
-/// The migration describes reclassification as "DELETE the (asset, signature)
-/// rows + re-insert, then rebuild". Doing it per signature leaves the asset's
-/// intervals half-derived from the old classification, so the whole-asset form
-/// is the honest one: intervals, activity, the activity-derived `assets`
-/// columns and the `classified_at` marks all go together, and the next crawl
-/// pass rebuilds them in slot order. The raw `asset_signatures` rows survive —
-/// that is the point of storing them.
+/// This is the migration's "DELETE the (asset, signature) rows + re-insert,
+/// then rebuild". The intervals come from all of an asset's events together,
+/// so they go as a whole. An event goes only if its transaction is in `read`:
+/// a crawl can put back what it has read and nothing else, and the live
+/// pipeline may have recorded a transfer since it asked the archive.
+///
+/// Returns the signatures of the events that stay. If there are any, the asset
+/// is left flagged for the rebuild that puts them between the new ones. The
+/// raw `asset_signatures` rows survive in any case; that is the point of
+/// storing them.
 pub async fn reset_for_reclassify(
     tx: &mut Transaction<'_, Postgres>,
     asset_id: i64,
-) -> sqlx::Result<u64> {
+    read: &[&str],
+) -> sqlx::Result<Vec<String>> {
+    // The asset first, as in [`record`]: an event the live pipeline is just
+    // writing is then either committed and seen below, or waits for this.
+    sqlx::query("SELECT 1 FROM assets WHERE id = $1 FOR UPDATE")
+        .bind(asset_id)
+        .execute(&mut **tx)
+        .await?;
     sqlx::query("DELETE FROM ownership_history WHERE asset_id = $1")
         .bind(asset_id)
         .execute(&mut **tx)
         .await?;
-    let removed = sqlx::query("DELETE FROM activity WHERE asset_id = $1")
+    sqlx::query("DELETE FROM activity WHERE asset_id = $1 AND signature = ANY($2::text[])")
         .bind(asset_id)
-        .execute(&mut **tx)
-        .await?
-        .rows_affected();
-    // `activity_touch_assets` is an INSERT trigger, so a delete never moves
-    // these back; clearing them lets the re-insert set them afresh.
-    sqlx::query(
-        "UPDATE assets \
-            SET last_activity_slot = NULL, last_activity_at = NULL, ownership_dirty = false \
-          WHERE id = $1",
-    )
-    .bind(asset_id)
-    .execute(&mut **tx)
-    .await?;
-    sqlx::query("UPDATE asset_signatures SET classified_at = NULL WHERE asset_id = $1")
-        .bind(asset_id)
+        .bind(read)
         .execute(&mut **tx)
         .await?;
-    Ok(removed)
+    sqlx::query(
+        "UPDATE asset_signatures SET classified_at = NULL \
+          WHERE asset_id = $1 AND signature = ANY($2::text[])",
+    )
+    .bind(asset_id)
+    .bind(read)
+    .execute(&mut **tx)
+    .await?;
+
+    let kept: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT signature FROM activity WHERE asset_id = $1 ORDER BY signature",
+    )
+    .bind(asset_id)
+    .fetch_all(&mut **tx)
+    .await?;
+    sqlx::query("UPDATE assets SET ownership_dirty = $2 WHERE id = $1 AND ownership_dirty <> $2")
+        .bind(asset_id)
+        .bind(!kept.is_empty())
+        .execute(&mut **tx)
+        .await?;
+    // `activity_touch_assets` is an INSERT trigger, so a delete never moves
+    // these back; moved back here, the re-insert can set them afresh.
+    recompute_last_activity(&mut **tx, asset_id).await?;
+    Ok(kept)
 }
 
 /// Recomputes `assets.last_activity_*` from the surviving activity rows.
@@ -831,11 +854,12 @@ pub struct Hop<'a> {
 ///
 /// By slot, and inside a transaction by `seq`. Between two transactions of one
 /// slot nothing that is stored says which came first, but the token does: only
-/// its holder can send it. So a slot goes on with the transaction whoever
-/// holds the token at that point sent, and where none of them is — the move
-/// before is missing — with one that no other of the slot leads up to. What
-/// that leaves open, senders nobody could name above all, stays in the order
-/// given.
+/// its holder can send it. So a slot's transactions go in the order with the
+/// fewest gaps, a gap being a sender who did not have the token at that point.
+/// Where they can follow on from one another they do, whatever order they were
+/// given in, and where a move is missing that is the only gap. Nothing moves
+/// after a burn, so a burn is last. An order given that has the fewest gaps
+/// already stays as it is; that decides where no sender has a name.
 ///
 /// It is rare, and it is real: a bot buys a pig on one marketplace and sells
 /// it on another inside one slot. The other way round, the pig is sold before
@@ -874,36 +898,112 @@ fn timeline_order(hops: &[Hop<'_>]) -> Vec<usize> {
 
     let mut order = Vec::with_capacity(hops.len());
     let mut holder: Option<&str> = None;
-    for mut waiting in slots.into_values() {
-        for tx in &mut waiting {
+    for mut transactions in slots.into_values() {
+        for tx in &mut transactions {
             tx.sort_by_key(|&i| hops[i].seq);
         }
-        while !waiting.is_empty() {
-            // From whom to whom each transaction takes the token, end to end.
-            let ends: Vec<_> = waiting
-                .iter()
-                .map(|tx| (hops[tx[0]].from_owner, hops[tx[tx.len() - 1]].to_owner))
-                .collect();
-            let follows = |to: Option<&str>, from: Option<&str>| to.is_some() && to == from;
-            // `min_by_key` keeps the first of equals: the order given.
-            let next = (0..ends.len())
-                .min_by_key(|&n| {
-                    let (from, to) = ends[n];
-                    let others = || (0..ends.len()).filter(move |&other| other != n);
-                    (
-                        !follows(holder, from),
-                        others().any(|other| follows(ends[other].1, from)),
-                        // Of two the holder sent, first the one it comes back
-                        // from: A to B and B to A before A to C.
-                        !others().any(|other| follows(to, ends[other].0)),
-                    )
-                })
-                .unwrap_or_default();
-            holder = ends[next].1;
-            order.extend(waiting.remove(next));
+        let trips: Vec<Trip<'_>> = transactions
+            .iter()
+            .map(|tx| (hops[tx[0]].from_owner, hops[tx[tx.len() - 1]].to_owner))
+            .collect();
+        for n in slot_order(holder, &trips) {
+            holder = trips[n].1;
+            order.append(&mut transactions[n]);
         }
     }
     order
+}
+
+/// From whom to whom a transaction takes the token, end to end. Without a
+/// sender it is one nobody could name, and without a receiver it is a burn.
+type Trip<'a> = (Option<&'a str>, Option<&'a str>);
+
+/// The order one slot's transactions go in, as positions in `trips`: of all
+/// those with the fewest gaps, starting from the wallet that holds the token
+/// before them, the one nearest to the order given.
+///
+/// It is built from the front. Next is always the first one given that leaves
+/// the others without a gap more than they need: with A to C, A to B and B to
+/// A to go, the first of them would strand the other two.
+fn slot_order(holder: Option<&str>, trips: &[Trip<'_>]) -> Vec<usize> {
+    let (mut left, burns): (Vec<usize>, Vec<usize>) =
+        (0..trips.len()).partition(|&n| trips[n].1.is_some());
+    // The burn, seen as the way back to the holder, makes a round trip of the
+    // slot. Without one the token can end up anywhere, as if the way back were
+    // sent by somebody without a name.
+    let burned_by = burns.first().and_then(|&n| trips[n].0);
+    let fewest = |holder: Option<&str>, left: &mut dyn Iterator<Item = usize>| {
+        fewest_gaps(left.map(|n| trips[n]).chain([(burned_by, holder)]))
+    };
+
+    let mut holder = holder;
+    let mut order = Vec::with_capacity(trips.len());
+    while !left.is_empty() {
+        let gaps = fewest(holder, &mut left.iter().copied());
+        let next = left.iter().position(|&n| {
+            let (from, to) = trips[n];
+            let gap = usize::from(from.is_some() && from != holder);
+            let mut others = left.iter().copied().filter(|&other| other != n);
+            gap <= gaps && gap + fewest(to, &mut others) == gaps
+        });
+        // There always is one: an order with the fewest gaps starts somewhere.
+        let next = left.remove(next.unwrap_or_default());
+        holder = trips[next].1;
+        order.push(next);
+    }
+    order.extend(burns);
+    order
+}
+
+/// The fewest gaps these transactions can be put in one round trip with.
+///
+/// It is the question whether a figure can be drawn without lifting the pen
+/// (Euler's), with wallets for its corners and transactions for its lines. The
+/// pen has to be put down anew at a wallet that sent the token more often than
+/// it was given it, once for each time, and once in every part of the figure
+/// that has no such wallet and no line to the rest. Putting it down is a gap,
+/// unless nobody could name the sender: they may well have had the token.
+fn fewest_gaps<'a>(round_trip: impl Iterator<Item = Trip<'a>>) -> usize {
+    let mut wallets: BTreeMap<&str, usize> = BTreeMap::new();
+    // For each wallet, one in the same part of the figure (itself for the last
+    // of the line), and how much more often it sent the token than it got it.
+    let mut linked: Vec<usize> = Vec::new();
+    let mut unexplained: Vec<i64> = Vec::new();
+    let mut unnamed = 0;
+    fn part_of(linked: &mut [usize], mut wallet: usize) -> usize {
+        while linked[wallet] != wallet {
+            // Halving the way keeps the next look short, in a full slot too.
+            linked[wallet] = linked[linked[wallet]];
+            wallet = linked[wallet];
+        }
+        wallet
+    }
+
+    for (from, to) in round_trip {
+        unnamed += usize::from(from.is_none());
+        let [from, to] = [(from, 1), (to, -1)].map(|(name, sent)| {
+            // Without a name it is somebody else every time.
+            let new = linked.len();
+            let wallet = name.map_or(new, |name| *wallets.entry(name).or_insert(new));
+            if wallet == new {
+                linked.push(new);
+                unexplained.push(0);
+            }
+            unexplained[wallet] += sent;
+            wallet
+        });
+        let (from, to) = (part_of(&mut linked, from), part_of(&mut linked, to));
+        linked[from] = to;
+    }
+
+    let mut parts: BTreeMap<usize, usize> = BTreeMap::new();
+    for (wallet, &times) in unexplained.iter().enumerate() {
+        let part = parts.entry(part_of(&mut linked, wallet)).or_default();
+        *part += usize::try_from(times).unwrap_or_default();
+    }
+    let at_least = usize::from(parts.len() > 1);
+    let pen_down: usize = parts.into_values().map(|times| times.max(at_least)).sum();
+    pen_down - unnamed
 }
 
 #[derive(sqlx::FromRow)]
@@ -1018,9 +1118,19 @@ pub async fn rebuild_ownership(
         intervals += 1;
 
         if !burned {
+            // Forward only, as in [`record`]. Where the last move is not on
+            // record the timeline ends on somebody DAS has named another owner
+            // since, and putting them back would hide that it is missing. An
+            // owner seen in the last event's own slot gives way if they are one
+            // who gave the asset away in it.
             sqlx::query(
-                "UPDATE assets SET owner = $2, owner_slot = $3 \
-                  WHERE id = $1 AND NOT burned AND owner IS DISTINCT FROM $2",
+                "UPDATE assets a SET owner = $2, owner_slot = $3 \
+                  WHERE a.id = $1 AND NOT a.burned AND a.owner IS DISTINCT FROM $2 \
+                    AND (a.owner_slot IS NULL OR $3 > a.owner_slot \
+                         OR ($3 = a.owner_slot \
+                             AND EXISTS (SELECT 1 FROM ownership_history h \
+                                          WHERE h.asset_id = a.id AND h.owner = a.owner \
+                                            AND h.to_slot = $3)))",
             )
             .bind(asset_id)
             .bind(&owner)
@@ -1193,6 +1303,97 @@ mod tests {
                 receivers(&[&[(10, "mint", 0, "", "A")], given.as_slice()].concat()),
                 ["A", "B", "A", "C"]
             );
+        }
+    }
+
+    /// Two moves out of A, and one of them leads nowhere. Whichever is given
+    /// first, all four can follow on from one another, and only one way; so
+    /// they do. The same with the move to A missing: that stays the only gap.
+    #[test]
+    fn a_slot_does_not_run_into_a_dead_end() {
+        let hops = [
+            (20, "dead end", 0, "A", "C"),
+            (20, "end", 0, "C", "D"),
+            (20, "out", 0, "A", "B"),
+            (20, "back", 0, "B", "A"),
+        ];
+        for before in ["A", "X"] {
+            for order in permutations(4) {
+                let mut given = vec![(10, "mint", 0, "", before)];
+                given.extend(order.iter().map(|&i| hops[i]));
+                assert_eq!(receivers(&given), [before, "B", "A", "C", "D"], "{given:?}");
+            }
+        }
+    }
+
+    /// Every order of `0..n`.
+    fn permutations(n: usize) -> Vec<Vec<usize>> {
+        let mut all = vec![vec![]];
+        for next in 0..n {
+            all = all
+                .iter()
+                .flat_map(|order: &Vec<usize>| {
+                    (0..=order.len()).map(move |place| {
+                        let mut order = order.clone();
+                        order.insert(place, next);
+                        order
+                    })
+                })
+                .collect();
+        }
+        all
+    }
+
+    /// How many senders did not have the token, in this order.
+    fn gaps(holder: Option<&str>, trips: &[Trip<'_>], order: &[usize]) -> usize {
+        let mut holder = holder;
+        let mut gaps = 0;
+        for &n in order {
+            let (from, to) = trips[n];
+            gaps += usize::from(from.is_some() && from != holder);
+            holder = to;
+        }
+        gaps
+    }
+
+    /// Every slot there can be of up to three moves among three wallets and a
+    /// sender without a name, with a burn after them or without, compared with
+    /// every order it could go in: none has fewer gaps, and an order given that
+    /// has as few is the one that stays.
+    #[test]
+    fn no_other_order_of_a_slot_has_fewer_gaps() {
+        let [a, b, c, d] = ["A", "B", "C", "D"].map(Some);
+        let mut slots: Vec<Vec<Trip<'_>>> = vec![vec![]];
+        for shorter in 0..1 + 12 + 144 {
+            for from in [None, a, b, c] {
+                for to in [a, b, c] {
+                    slots.push([slots[shorter].as_slice(), &[(from, to)]].concat());
+                }
+            }
+        }
+        assert_eq!(slots.last().map(Vec::len), Some(3));
+
+        for slot in &slots {
+            let orders = permutations(slot.len());
+            for burned_by in [None, Some(None), Some(a), Some(d)] {
+                let mut trips = slot.clone();
+                trips.extend(burned_by.map(|by| (by, None)));
+                let as_given: Vec<usize> = (0..trips.len()).collect();
+                let burn = &as_given[slot.len()..];
+                for holder in [None, a, d] {
+                    let found = slot_order(holder, &trips);
+                    assert!(found.ends_with(burn), "{holder:?} {trips:?} {found:?}");
+                    let fewest = orders
+                        .iter()
+                        .map(|order| gaps(holder, &trips, &[order, burn].concat()))
+                        .min();
+                    let best = Some(gaps(holder, &trips, &found));
+                    assert_eq!(best, fewest, "{holder:?} {trips:?} {found:?}");
+                    if Some(gaps(holder, &trips, &as_given)) == fewest {
+                        assert_eq!(found, as_given, "{holder:?} {trips:?}");
+                    }
+                }
+            }
         }
     }
 

@@ -156,7 +156,8 @@ enum Cmd {
         /// Venue registry: marketplace program id -> label.
         #[arg(long, default_value = "config/marketplaces.toml")]
         marketplaces: PathBuf,
-        /// Throw away each asset's derived rows and re-derive them.
+        /// Replace each asset's derived rows with a fresh reading of the same
+        /// transactions. Those this crawl does not find keep theirs.
         ///
         /// COSTS A FULL CRAWL. The stored signatures survive, but nothing
         /// reads them back: the archival crawl runs in full first and the
@@ -819,12 +820,14 @@ fn print_activity_report(report: &activity_backfill::Report) {
     // The acceptance criterion, printed where the operator will see it.
     println!(
         "cross-check      {} expanded to token accounts, {} still disagree with DAS, \
-{} unverifiable, {} rebuilt, {} contradicting what is stored (see --reclassify)",
+{} unverifiable, {} rebuilt, {} contradicting what is stored (see --reclassify), \
+{} not found again and kept",
         totals.expanded,
         totals.mismatched,
         totals.unverifiable,
         totals.rebuilt,
-        totals.contradicted
+        totals.contradicted,
+        totals.kept
     );
     for warning in &report.warnings {
         println!("WARN {warning}");

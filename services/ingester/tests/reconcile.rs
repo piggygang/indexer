@@ -937,6 +937,71 @@ async fn the_sweep_completes_the_timeline_of_an_asset_an_escrow_holds(pool: PgPo
     assert_eq!(again.signatures(), 0, "nothing left to walk for");
 }
 
+/// Listed and bought in one slot, and the stream delivered the listing alone.
+/// The newest slot on record is then the one the purchase is in, so a walk
+/// that takes that slot for done leaves the asset with the escrow for good. It
+/// reads what has no event yet, and only that.
+#[sqlx::test(migrations = "../../crates/data-model/migrations")]
+#[ignore = "needs DATABASE_URL"]
+async fn a_purchase_in_the_slot_of_a_recorded_listing_is_recovered(pool: PgPool) {
+    let (mint, seller, escrow, buyer) = (pk(1), pk(10), pk(11), pk(12));
+    let collection_id = allowlist_collection(&pool, std::slice::from_ref(&mint)).await;
+    insert_asset(&pool, collection_id, &mint, &seller, 100).await;
+    record_prior_event(&pool, collection_id, &mint, 400).await;
+
+    let (listing, purchase, failed) = (sig(1), sig(2), sig(3));
+    let mut too_late = signature_at(&failed, 500);
+    too_late["err"] = json!({"InstructionError": [0, {"Custom": 1}]});
+    let mut fake = FakeHelius::bind().await;
+    fake.serve(Script {
+        slot: 1_000,
+        assets: BTreeMap::from([(mint.clone(), das_asset(&mint, &buyer, false))]),
+        signatures: BTreeMap::from([(
+            mint.clone(),
+            vec![
+                too_late,
+                signature_at(&purchase, 500),
+                signature_at(&listing, 500),
+                signature_at(&sig(99), 400),
+            ],
+        )]),
+        transactions: BTreeMap::from([
+            (listing.clone(), hand_over_tx(&mint, &seller, &escrow, 500)),
+            (purchase.clone(), transfer_tx(&mint, &escrow, &buyer, 500)),
+        ]),
+        ..Script::default()
+    });
+    let das = fake.client();
+    let pipeline = pipeline(&pool, &das);
+    let at = chrono::Utc.timestamp_opt(1_700_000_000, 0).unwrap();
+    pipeline.block_times().insert(500, at).await;
+    pipeline
+        .replay(&listing, 500, &hand_over_tx(&mint, &seller, &escrow, 500))
+        .await
+        .unwrap();
+    assert_eq!(asset_state(&pool, &mint).await.1, Some(escrow.clone()));
+
+    let report = reconcile::run(&pool, &das, &pipeline, Some(1_000))
+        .await
+        .unwrap();
+    assert_eq!(report.recorded(), 1, "{:?}", report.collections);
+    assert_eq!(fake.fetched(), [purchase], "and nothing else was asked for");
+    let held: Vec<(String, i64, Option<i64>)> =
+        sqlx::query_as("SELECT owner, from_slot, to_slot FROM ownership_history ORDER BY id")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        held,
+        [
+            (seller, 400, Some(500)),
+            (escrow, 500, Some(500)),
+            (buyer, 500, None),
+        ]
+    );
+    assert_eq!(activity::drifted_count(&pool).await.unwrap(), 0);
+}
+
 #[sqlx::test(migrations = "../../crates/data-model/migrations")]
 #[ignore = "needs DATABASE_URL"]
 async fn the_probe_corrects_a_stale_owner_without_reading_every_asset(pool: PgPool) {

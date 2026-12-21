@@ -145,6 +145,11 @@ pub struct Decoded {
     /// token account is a lamport movement like any other, and counting it
     /// would report a 1.95 SOL sale as 1.952.
     pub token_accounts: Vec<String>,
+    /// Account → who first paid lamports into it here, as the instruction that
+    /// moved them states. For a token account opened here that is whose rent
+    /// is in it, and it need not be the fee payer: a marketplace that sponsors
+    /// the fee leaves the rest to the buyer.
+    pub funded_by: BTreeMap<String, String>,
 }
 
 impl Decoded {
@@ -279,6 +284,12 @@ pub fn decode_json(payload: &Value, ctx: &DecodeContext) -> Decoded {
         let Some(info) = parsed.get("info") else {
             continue;
         };
+        if let Some((account, payer)) = funded_account(name, info) {
+            decoded
+                .funded_by
+                .entry(account.to_string())
+                .or_insert_with(|| payer.to_string());
+        }
 
         let event = match name {
             "transfer" | "transferChecked" => ledger.transfer(info),
@@ -400,9 +411,10 @@ struct Ledger<'a> {
     pre: &'a BTreeMap<String, Balance>,
     post: &'a BTreeMap<String, Balance>,
     ctx: &'a DecodeContext,
-    /// Token account → wallet, for the accounts this transaction opened. The
-    /// one source of an owner for an account closed again before the end.
-    opened: BTreeMap<String, String>,
+    /// Token account → wallet, as the instructions so far state it: who the
+    /// account was opened for, or handed over to, whichever came last. The one
+    /// source of an owner for an account closed again before the end.
+    named: BTreeMap<String, String>,
     /// Token account → the NFT it holds right now.
     units: BTreeMap<String, Unit>,
 }
@@ -435,7 +447,7 @@ impl<'a> Ledger<'a> {
             pre,
             post,
             ctx,
-            opened: BTreeMap::new(),
+            named: BTreeMap::new(),
             units,
         }
     }
@@ -443,28 +455,28 @@ impl<'a> Ledger<'a> {
     /// Notes a token account this instruction opens, and whose it is.
     fn open(&mut self, name: &str, info: &Value) {
         if let Some((account, owner)) = opened_account(name, info) {
-            self.opened.insert(account.to_string(), owner.to_string());
+            self.named.insert(account.to_string(), owner.to_string());
         }
     }
 
     /// The wallet a token account belongs to.
     ///
-    /// The post-balance when there is one, as before. An account closed by the
-    /// end of the transaction has none: it is then named by its pre-balance if
-    /// it existed at the start, and by the instruction that opened it if it
-    /// did not. What the caller knows from other transactions comes last: it
-    /// is whose the account was until now, and an account can be closed and
-    /// opened again for somebody else.
+    /// The post-balance when it names one, as before. Where it does not (the
+    /// account is closed by the end, or the transaction is from before 2022)
+    /// the instructions do: one of this transaction opened the account for
+    /// somebody or gave it away, with or without a token in it. The
+    /// pre-balance and what the caller knows from other transactions come
+    /// last, because both say whose the account was until now.
     fn owner_of(&self, account: &str) -> Option<String> {
         self.post
             .get(account)
             .and_then(|balance| balance.owner.clone())
+            .or_else(|| self.named.get(account).cloned())
             .or_else(|| {
                 self.pre
                     .get(account)
                     .and_then(|balance| balance.owner.clone())
             })
-            .or_else(|| self.opened.get(account).cloned())
             .or_else(|| self.ctx.token_account_owners.get(account).cloned())
     }
 
@@ -525,12 +537,15 @@ impl<'a> Ledger<'a> {
     /// Notes that an account was given to another wallet with an NFT in it.
     /// Handed over again, it went from the first wallet to the last.
     ///
-    /// An account the ledger has nothing in is somebody's empty one. A
-    /// marketplace hands those back by the dozen after a sale.
+    /// An account the ledger has nothing in is somebody's empty one, and no
+    /// NFT changes hands with it: a marketplace hands those back by the dozen
+    /// after a sale. Whose it is now still counts for a token that comes in
+    /// later on.
     fn hand_over(&mut self, info: &Value) {
         let Some((account, from, to)) = handed_account(info) else {
             return;
         };
+        self.named.insert(account.to_string(), to.to_string());
         if let Some(unit) = self.units.get_mut(account) {
             let from = match unit.handed.take() {
                 Some((first, _)) => first,
@@ -607,6 +622,26 @@ fn opened_account<'a>(name: &str, info: &'a Value) -> Option<(&'a str, &'a str)>
     Some((
         info.get("account").and_then(Value::as_str)?,
         info.get(wallet).and_then(Value::as_str)?,
+    ))
+}
+
+/// The account an instruction pays lamports into, and who pays.
+///
+/// A token account is opened by the Associated Token Account program's
+/// `create`/`createIdempotent`, by the System program's `createAccount*`, or by
+/// a plain System `transfer` to an address that is then made a token account.
+/// All of them name the `source`. The token program has a `transfer` too, of
+/// tokens: only the System program's states `lamports`.
+fn funded_account<'a>(name: &str, info: &'a Value) -> Option<(&'a str, &'a str)> {
+    let account = match name {
+        "create" | "createIdempotent" => "account",
+        "createAccount" | "createAccountWithSeed" => "newAccount",
+        "transfer" if info.get("lamports").is_some() => "destination",
+        _ => return None,
+    };
+    Some((
+        info.get(account).and_then(Value::as_str)?,
+        info.get("source").and_then(Value::as_str)?,
     ))
 }
 
@@ -834,6 +869,48 @@ pub fn harvest_token_account_owners(payload: &Value) -> Vec<(String, String)> {
     }
     out.extend(stated("postTokenBalances"));
     out
+}
+
+/// One token account of an NFT, as a transaction found it and as it left it:
+/// whether the NFT was in it, and `None` where there was no such account.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Holding {
+    pub account: String,
+    pub before: Option<bool>,
+    pub after: Option<bool>,
+}
+
+/// The token accounts of `mint` in this transaction's balances.
+///
+/// It is what tells the transactions of one slot apart: one that finds the NFT
+/// in an account ran after the one that brought it there, and before the one
+/// that took it away.
+pub fn holdings(payload: &Value, mint: &str) -> Vec<Holding> {
+    let Some(meta) = pick(payload, &["/transaction/meta", "/meta"]) else {
+        return Vec::new();
+    };
+    let Some(message) = pick(
+        payload,
+        &["/transaction/transaction/message", "/transaction/message"],
+    ) else {
+        return Vec::new();
+    };
+    let keys = account_keys(message, meta);
+    let of_mint = |field: &str| {
+        let mut balances = balances(meta, field, &keys);
+        balances.retain(|_, balance| balance.mint == mint);
+        balances
+    };
+    let (pre, post) = (of_mint("preTokenBalances"), of_mint("postTokenBalances"));
+    let accounts: BTreeSet<&String> = pre.keys().chain(post.keys()).collect();
+    accounts
+        .into_iter()
+        .map(|account| Holding {
+            account: account.clone(),
+            before: pre.get(account).map(Balance::is_nft_unit),
+            after: post.get(account).map(Balance::is_nft_unit),
+        })
+        .collect()
 }
 
 /// Every token account of `mint` this transaction touched.
@@ -1302,6 +1379,103 @@ mod tests {
             vec![(buyer, -1_000_005_000), (seller, 1_000_000_000),],
             "non-zero movements only, in account order"
         );
+    }
+
+    /// Every way a token account is opened names who pays for it, and that is
+    /// not always the one who pays the fee. A `transfer` of tokens looks the
+    /// same and pays nothing.
+    #[test]
+    fn whoever_pays_for_an_account_is_read_from_the_instruction() {
+        let (sponsor, buyer, escrow) = (pk(4), pk(5), pk(6));
+        let system = |name: &str, info: Value| json!({"program": "system", "programId": pk(93), "parsed": {"type": name, "info": info}});
+        let mut p = payload(
+            &[sponsor.clone(), buyer.clone()],
+            vec![
+                json!({
+                    "program": "spl-associated-token-account",
+                    "programId": pk(91),
+                    "parsed": {"type": "create",
+                               "info": {"account": pk(20), "source": buyer, "wallet": buyer}},
+                }),
+                system(
+                    "createAccountWithSeed",
+                    json!({"newAccount": pk(21), "source": escrow, "lamports": 2_039_280}),
+                ),
+                system(
+                    "transfer",
+                    json!({"destination": pk(22), "source": buyer, "lamports": 2_039_280}),
+                ),
+                // Topped up by somebody else, it is still the buyer's rent.
+                system(
+                    "transfer",
+                    json!({"destination": pk(22), "source": sponsor, "lamports": 1}),
+                ),
+                spl(
+                    "transfer",
+                    json!({"source": pk(23), "destination": pk(24), "amount": "1"}),
+                ),
+                json!({
+                    "program": "spl-associated-token-account",
+                    "programId": pk(91),
+                    "parsed": {"type": "createIdempotent",
+                               "info": {"account": pk(25), "source": sponsor, "wallet": buyer}},
+                }),
+            ],
+            vec![],
+            vec![],
+        );
+        // The associated token program creates the account by a call of its
+        // own, which names the same payer. For one of the two it is recorded.
+        p["transaction"]["meta"]["innerInstructions"] = json!([{
+            "index": 0,
+            "instructions": [system(
+                "createAccount",
+                json!({"newAccount": pk(20), "source": buyer, "lamports": 2_039_280}),
+            )],
+        }]);
+        assert_eq!(
+            decode(&p).funded_by,
+            BTreeMap::from([
+                (pk(20), buyer.clone()),
+                (pk(21), escrow),
+                (pk(22), buyer),
+                (pk(25), sponsor),
+            ])
+        );
+    }
+
+    /// Where the NFT was and is, per token account of its mint. That an account
+    /// was not there yet is not the same as that it was empty.
+    #[test]
+    fn holdings_say_where_a_transaction_finds_the_nft_and_where_it_leaves_it() {
+        let (mint, from, to, opened) = (pk(1), pk(2), pk(3), pk(4));
+        let keys = vec![pk(50), from.clone(), to.clone(), opened.clone(), pk(5)];
+        let p = payload(
+            &keys,
+            vec![],
+            vec![
+                balance(1, &mint, &pk(10), "1", 0),
+                balance(2, &mint, &pk(11), "0", 0),
+                balance(4, &pk(9), &pk(10), "1", 0),
+            ],
+            vec![
+                balance(2, &mint, &pk(11), "1", 0),
+                balance(3, &mint, &pk(12), "0", 0),
+            ],
+        );
+        let holding = |account: &String, before, after| Holding {
+            account: account.clone(),
+            before,
+            after,
+        };
+        let mut expected = vec![
+            holding(&from, Some(true), None),
+            holding(&to, Some(false), Some(true)),
+            holding(&opened, None, Some(false)),
+        ];
+        expected.sort_by(|a, b| a.account.cmp(&b.account));
+        assert_eq!(holdings(&p, &mint), expected);
+        assert!(holdings(&p, &pk(8)).is_empty());
     }
 
     #[test]
@@ -2054,6 +2228,71 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    /// An account can be signed over before the token gets there. No NFT
+    /// changes hands with an empty account, but the one that comes in next
+    /// comes to its new owner, whatever was known about the account before.
+    #[test]
+    fn a_token_sent_to_an_account_handed_over_while_empty_goes_to_its_new_owner() {
+        let (mint, held, other) = (pk(1), pk(2), pk(3));
+        let (seller, before, escrow) = (pk(10), pk(11), pk(12));
+        let keys = vec![seller.clone(), held.clone(), other.clone()];
+        let transfer = spl(
+            "transfer",
+            json!({"source": held, "destination": other, "amount": "1"}),
+        );
+
+        // 2021, and the account is opened for the seller first. Read as still
+        // theirs, the listing would be a wallet moving its own token.
+        let open = spl(
+            "initializeAccount",
+            json!({"account": other, "mint": mint, "owner": seller}),
+        );
+        let listed = payload(
+            &keys,
+            vec![open, hand_over(&other, &seller, &escrow), transfer.clone()],
+            vec![undated_balance(1, &mint, "1")],
+            vec![undated_balance(2, &mint, "1")],
+        );
+        let ctx = DecodeContext {
+            token_account_owners: [(held.clone(), seller.clone()), (other.clone(), pk(77))]
+                .into_iter()
+                .collect(),
+            ..DecodeContext::default()
+        };
+        let to_the_escrow = (Some(seller.as_str()), Some(escrow.as_str()), 0, "transfer");
+        assert_eq!(hops(&decode_json(&listed, &ctx)), vec![to_the_escrow]);
+
+        // An account that was there all along and is closed by the end: only
+        // the balance from before names an owner, and it is out of date.
+        let passed_through = payload(
+            &keys,
+            vec![
+                hand_over(&other, &before, &escrow),
+                transfer,
+                spl("burn", json!({"account": other, "amount": "1"})),
+            ],
+            vec![
+                balance(1, &mint, &seller, "1", 0),
+                balance(2, &mint, &before, "0", 0),
+            ],
+            vec![],
+        );
+        assert_eq!(
+            hops(&decode(&passed_through)),
+            vec![to_the_escrow, (Some(escrow.as_str()), None, 1, "burn")]
+        );
+
+        // And with no token in it, nothing happened to any NFT.
+        let empty = vec![balance(2, &mint, &before, "0", 0)];
+        let returned = payload(
+            &keys,
+            vec![hand_over(&other, &before, &escrow)],
+            empty,
+            vec![balance(2, &mint, &escrow, "0", 0)],
+        );
+        assert!(decode(&returned).events.is_empty());
     }
 
     /// The owner map is built from these pairs twice over: the first pair of an

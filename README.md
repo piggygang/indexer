@@ -1543,15 +1543,29 @@ per account for all time, so a row stored for 2021 can name a wallet that got
 the account later: on 2026-12-21, 3 900 rows from before November 2021 named the
 Piggy staking vault, which is first seen taking a pig on 2021-11-21. Now every
 account starts with the first owner any transaction names and changes hands as
-the crawl reads on, in slot order. Only `--reclassify` corrects the rows already
-stored, because the new reading contradicts them.
+the crawl reads on. Only `--reclassify` corrects the rows already stored, because
+the new reading contradicts them.
+
+**So the order they are read in matters**, and the archive only says which slot
+each is in. Read the wrong way round, a pig listed and bought in one slot is sold
+by the seller and listed after that, and no sorting of the finished events makes
+the marketplace the one who sold it. The token accounts tell, with or without an
+owner: every transaction shows which of them it finds the pig in and which it
+leaves it in. So a slot's transactions are read in the order in which each finds
+things the way the one before left them (`crates/activity/src/order.rs`), and by
+signature where they do not say. This is rare: among the 2 430 mainnet
+transactions PIG-187 was checked against, no two that succeeded share a pig and a
+slot.
 
 ### Pricing a sale
 
 `price_lamports` is **what the buyer's wallet actually paid**: their lamport
 outflow, less their transaction fee, less the rent they funded into token
 accounts. Rent is the whole difficulty — a sale moves price, fee and account
-rent through the same balances. Checked against Helius's own parser on 25 sales
+rent through the same balances. Whose rent it is comes from the instruction that
+paid it, because it need not be the wallet that pays the fee (PIG-187): a sponsor
+can sign and leave the buyer to open their own account, and a bid's escrow can
+open the bidder's. Checked against Helius's own parser on 25 sales
 it can price, 19 match to the lamport. The six that differ are Magic Eden
 charging a taker fee or royalty *on top* of the list price (+0.3% to +7.5%), so
 our number is the larger, and one Solanart sale differs by a single lamport of
@@ -1572,7 +1586,8 @@ price was read from: `buyer`, `escrow` (`credited` in rows from before), or
   is not the one who is paid. Without that rule 451 DigitalEyes listings of 2021
   were served as sales at 0.0116 SOL, which is what it cost to list.
 - An NFT that is paid for with another NFT has no price. The money beside it is
-  the marketplace's fee.
+  the marketplace's fee. One that is only burned or minted beside the sale paid
+  for nothing.
 - Below 0.006 SOL it is taken for account rent. All 9 sales stored below that
   had rent in their price, and the cheapest one that had not cost 0.00615 SOL.
 
@@ -1667,6 +1682,14 @@ the crawl writes none of that reading and counts the events as `contradicted`
 `--address <mint> --reclassify` is the remedy; see
 [Live pipeline](#live-pipeline-alg-623) for why half of it is worse than none.
 
+**`--reclassify` replaces what the crawl has read, and nothing else** (PIG-187).
+It used to delete all of an asset's events and write the crawl's, so a transfer
+the live pipeline recorded while the crawl waited for the archive was gone. Now
+it looks for every transaction that is stored, also when the timeline is complete
+without it, and replaces the events of those it finds. The others keep theirs,
+counted as `kept` (the cross-check line prints the total, the log names the
+signatures), and the rebuild puts them in their place among the new ones.
+
 ### Coverage (PIG-187)
 
 How much of each asset's history is recorded, and what the rest lacks:
@@ -1727,6 +1750,13 @@ transactions: 10 were complete to begin with, 6 after a plain crawl, and all 37
 after `--reclassify`. A run after that changed nothing. By the number of calls
 those pigs took, the whole of both is about 2 M Helius credits and 6 hours at the
 default 10 requests a second; Pig Mud is about 0.15 M and 25 minutes.
+
+**A repair rewrites history that has been served.** The contract calls the
+activity and owners feeds append-only. This is the exception: the rows of every
+asset it goes over are deleted and written again, under new ids. Whoever keeps
+pages of those feeds has to fetch them again after the run; the only sign of it is
+a changed `ETag` when they ask for a page once more. And a client that is paging
+at that moment can miss events of the slot its cursor is in.
 
 ## Live pipeline (ALG-623)
 
@@ -1790,7 +1820,8 @@ it, with `setAuthority` in `details.instruction`. Only what the transaction
 leaves behind is reported, as the asset's last event of it: where a marketplace
 takes a listing and fills it in one transaction, the account is signed over and
 the token then leaves it, and that is the one move from the seller to the buyer
-it has always been read as. An empty account handed over is nobody's NFT.
+it has always been read as. An empty account handed over is no event, but a token
+that arrives in it later in the transaction goes to its new owner.
 
 **And the amount is read.** The token program accepts a `transfer` or a `burn`
 of zero. An account holding an NFT, named by one, used to decode as a real
@@ -1904,12 +1935,25 @@ asset's intervals from stored activity and clears the flag.
 
 **Inside one slot, the token says what came first** (PIG-187). Nothing stored
 orders two transactions of one slot, and a bot does buy a pig on one marketplace
-and sell it on another inside one. Only the holder can send it, so a slot goes on
-with the transaction its holder sent, and what that leaves open stays in the
-order it was stored in (`activity::in_timeline_order`, used by the rebuild and
-by the crawl). The order used to be `(slot, seq)` and then whichever row came
-first, and of the three assets with such a slot two were stored as sold before
-they were bought.
+and sell it on another inside one. Only the holder can send it, so a slot's
+transactions go in the order with the fewest gaps, a gap being a sender who did
+not have the pig: where they can all follow on from one another they do, and
+where a move is missing that is the only gap. What this leaves open stays in the
+order it was stored in, and a burn is last (`activity::in_timeline_order`, used by
+the rebuild and by the crawl). The order used to be `(slot, seq)` and then
+whichever row came first, and of the three assets with such a slot two were
+stored as sold before they were bought.
+
+**The owner column moves inside a slot too, but never back** (PIG-187).
+`owner_slot` says when the owner was last seen, and an event replaces an owner
+seen in an earlier slot. In the event's own slot it replaces only the wallet it
+took the asset from, so an asset listed and bought in one slot ends with the
+buyer. Any other owner of that slot is an answer of DAS that already includes the
+event, and a listing that arrives late does not put the escrow in the buyer's
+place. The rebuild keeps to the same rule. It used to write the end of the
+timeline into the column whatever DAS had said since, so an asset whose last move
+is not on record got its previous owner back and, until the next sweep, looked
+complete.
 
 **Operational notes.** The binary supervises itself (Railway's default
 `ON_FAILURE` gives up after ten retries, and `deploy.restartPolicyType` is
@@ -2210,12 +2254,12 @@ three things:
 
 Nothing final has been learned about the asset in any of these, and marking it
 burned would close the only door a later sweep has: a burned asset is not read
-by this tier again, the generic walk stops *at* the newest recorded slot (so a
-burn sharing that slot is beyond it for good), and an asset with no recorded
-history is in no backlog at all. So it stays as the supply read found it,
-counted in `burns_deferred`, and the next sweep does all of this again. The
-price is one more hour of an answer that was already wrong, on a run in which
-something was failing anyway.
+by this tier again, the generic walk does not read a transaction again that
+something of is on record (so a burn left behind in one is beyond it for good),
+and an asset with no recorded history is in no backlog at all. So it stays as the
+supply read found it, counted in `burns_deferred`, and the next sweep does all of
+this again. The price is one more hour of an answer that was already wrong, on a
+run in which something was failing anyway.
 
 The rules it keeps, and why:
 
@@ -2414,9 +2458,12 @@ names the asset. Neither invents an activity row.
 
 ### The recovery floor is per asset — and once was not
 
-Tier 2 walks a candidate's signatures newest first and stops at
-`slot <= floor`. That floor is **the asset's own `last_activity_slot`**: "walk
-back to the last event we already recorded for it".
+Tier 2 walks a candidate's signatures newest first, down to a floor. That floor
+is **the asset's own `last_activity_slot`**: "walk back to the last event we
+already recorded for it". The floor's own slot is walked as well, except for the
+transactions something of is on record (PIG-187): a pig can be listed and bought
+in one slot, and with only the listing recorded, a walk that stopped short of
+that slot would leave it with the marketplace, sweep after sweep.
 
 It used to be the *stream cursor*, and that made the whole tier a no-op. The
 on-connect sweep passes the pre-restart cursor, which is correct — but the
