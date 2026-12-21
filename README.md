@@ -1147,11 +1147,13 @@ in the private `.github-private` repository, under `runners/`:
 
 Two things about this repository decide what a move may change:
 
-- **Railway's Wait for CI waits on every check suite of a `main` commit**
-  (Railway gotchas, above), and each workflow run is one suite. A job waiting
-  for a runner holds back its commit's deploy until the job ends, or until
-  GitHub gives up on it after 24 hours. That is why the pilot's legs below
-  never run on a commit that `main` has, and why the rollback is a single pull
+- **Railway's Wait for CI waits on every GitHub Actions check suite of a
+  `main` commit** (Railway gotchas, above), and each workflow run is one suite.
+  When any run fails, Railway skips the commit's deploy at once: failed
+  Dependabot runs did that to `4aba09d` and `b7ac990` in December 2026, though
+  CI passed on both. A job waiting for a runner holds the deploy back, and
+  after two hours Railway skips it. That is why the pilot's legs below never
+  run on a commit that `main` has, and why the rollback is a single pull
   request.
 - **The only check branch protection requires is `CodeRabbit`**, which an app
   reports, not a job (read on 2026-12-21, and no ruleset applies). Renaming a
@@ -1187,8 +1189,9 @@ commit with `main`. The legs run when it is `ahead` or has `diverged`, and are
 skipped on `main`'s commit, where a warning on the run says so. They are
 skipped as well when the gate itself fails, and the run still passes
 (`continue-on-error`), because Railway reads the run's result and not a job's.
-What such a run can cost a waiting deploy is the few seconds the gate takes. A
-dispatch on `main` itself skips `gate` too.
+A dispatch on `main` itself skips `gate` too. Even so, don't dispatch on a
+commit that is waiting to deploy: the deploy would wait for the gate, which
+takes seconds, or as long as GitHub needs to find it a runner.
 
 A merged branch leaves its pilot runs behind. `main`'s history has to be
 linear, so a merge is a squash or a rebase, and GitHub makes new commits for
@@ -1260,15 +1263,32 @@ gh api repos/piggygang/indexer/actions/permissions/fork-pr-contributor-approval
 
 **The rollback puts the same lines back, in one pull request.** A job's
 `runs-on` returns to `ubuntu-latest`, or a leg loses its `runner` line. No
-name changes, so branch protection and Railway need nothing. The pull
-request's own checks run the workflow from its merge commit, on GitHub's
-runners, so they pass even while RunsOn is down. Once it merges, `main`'s CI
-runs on GitHub's runners too, and Railway deploys. The rollback doesn't
-reach two kinds of run:
+name changes, so branch protection needs nothing. The pull request's own
+checks run the workflow from its merge commit, on GitHub's runners, so they
+pass even while RunsOn is down. Once it merges, `main`'s CI runs on GitHub's
+runners too.
 
-- **A `main` commit pushed before the rollback** may have jobs still waiting
-  for a RunsOn runner. Cancel its run with `gh run cancel <run>`, or GitHub
-  fails it after 24 hours.
+**That brings CI back, but it deploys nothing.** No service watches
+`.github/`, so Railway makes no deployment for a commit that changes only the
+workflow: `0030d68` passed CI on 2026-12-20 and got none. An earlier commit
+whose CI waits for a RunsOn runner goes on waiting, and after two hours Railway
+skips its deploy. To ship it, wait for CI to pass on the rollback's commit,
+which contains its code too. Then deploy the rollback's commit on each service
+left behind, in each environment, and check in the dashboard that it is the
+active deployment:
+
+```bash
+# main's newest commit, as "Deploy Latest Commit" does in the dashboard (Cmd+K)
+railway redeploy --service <service> --environment <production|devnet> --from-source
+```
+
+The rollback doesn't reach two kinds of run:
+
+- **The earlier commit's CI** keeps asking for a RunsOn runner until GitHub
+  cancels it after 24 hours. Don't cancel it yourself while its deploy still
+  waits. Railway ignores a cancelled run when another one on the commit passed,
+  as CodeQL's does on every `main` commit, so it would deploy a commit whose CI
+  never finished.
 - **Other open pull requests** keep the workflow their first run used, and a
   re-run uses it again. Each needs a new push, or an update from `main`.
 
