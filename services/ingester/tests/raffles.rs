@@ -2472,8 +2472,9 @@ async fn the_schedule_sweeps_where_there_is_a_program(pool: PgPool) {
 /// The checkpoint passes nothing unasked. A run that ends past a slot — here
 /// on a transaction the node does not serve — has already put the slot's
 /// signatures it could not verify on the list, in the transaction that moved
-/// the checkpoint. The next run starts beyond that slot and asks after them
-/// by name all the same.
+/// the checkpoint. It asks after them before it ends, and where that comes
+/// to nothing, here because the node that answers is behind, the next run
+/// starts beyond that slot and asks after them by name all the same.
 #[sqlx::test(migrations = "../../crates/data-model/migrations")]
 #[ignore = "needs DATABASE_URL"]
 async fn a_run_that_ends_past_a_slot_leaves_its_signatures_to_be_asked_after(pool: PgPool) {
@@ -2488,17 +2489,23 @@ async fn a_run_that_ends_past_a_slot_leaves_its_signatures_to_be_asked_after(poo
 
     let raffles = follower(PROGRAM);
     let (das, node) = node(Chain::of(&all)).await;
-    node.lock()
-        .unwrap()
-        .answers
-        .insert(request.signature.clone(), Value::Null);
+    {
+        let mut chain = node.lock().unwrap();
+        chain.answers.insert(request.signature.clone(), Value::Null);
+        chain.status_slot = Some(chain.tip - 1);
+    }
     let error = sweep::run(&pool, &das, &raffles).await.unwrap_err();
     assert!(
         format!("{error:#}").contains("the node has no such transaction"),
         "{error:#}"
     );
-    // It never got to ask: nothing was asked of the node by name.
-    assert!(asked(&node, "getSignatureStatuses").is_empty());
+    // It asked, of a node that had no word to give, and fetched nothing on
+    // that.
+    assert_eq!(
+        asked(&node, "getSignatureStatuses")[0][0],
+        json!([stray.signature])
+    );
+    assert!(!fetched(&node).contains(&stray.signature));
     let state = swept(&pool).await;
     assert_eq!(state.status, "failed");
     assert_eq!(state.checkpoint.unwrap().slot, (SLOT + 1) as i64);
@@ -2508,9 +2515,14 @@ async fn a_run_that_ends_past_a_slot_leaves_its_signatures_to_be_asked_after(poo
     );
     assert!(!logged(&pool, &stray.signature).await.is_empty());
 
-    // The node serves it again. The run reads from the slot after the
-    // checkpoint, which the stray is behind.
-    node.lock().unwrap().answers.clear();
+    // The node serves it again, and the one that answers has caught up. The
+    // run reads from the slot after the checkpoint, which the stray is
+    // behind.
+    {
+        let mut chain = node.lock().unwrap();
+        chain.answers.clear();
+        chain.status_slot = None;
+    }
     let report = sweep::run(&pool, &das, &raffles).await.unwrap();
     assert_eq!(report.from_slot, (SLOT + 2) as i64);
     assert_eq!(
@@ -3101,6 +3113,16 @@ async fn an_answer_with_an_instruction_that_cannot_be_read_deletes_nothing(pool:
             }),
         ),
         (
+            // All there, by its shape, and an event without the account that
+            // makes it one: read as something else, and not counted.
+            "is not read as an event",
+            with_event(&|event| event["accounts"] = json!([])),
+        ),
+        (
+            "is not read as an event",
+            with_event(&|event| event["accounts"] = json!([pk(WALLET)])),
+        ),
+        (
             // As a node gives an instruction of a program it knows: names,
             // and no bytes.
             "an instruction of the program without its data",
@@ -3183,4 +3205,82 @@ async fn a_signature_the_run_fails_on_does_not_keep_the_rest_from_their_turn(poo
         to_ask_after(&pool).await,
         std::slice::from_ref(&first.signature)
     );
+}
+
+/// A listed transaction the run cannot read ends the listing there, with the
+/// checkpoint before it, run after run for as long as it stays that way.
+/// What is already on the list of what is still to be asked after lies
+/// behind the checkpoint and depends on none of that: it has its turn in the
+/// same run, and the run ends as failed all the same.
+#[sqlx::test(migrations = "../../crates/data-model/migrations")]
+#[ignore = "needs DATABASE_URL"]
+async fn a_listing_that_cannot_be_read_does_not_keep_the_list_waiting(pool: PgPool) {
+    let [create, claim, request, fulfill] = lifecycle();
+    let complete = complete_log(&pool, &[&create, &claim, &request, &fulfill]).await;
+    deliver(&pool, &[&create, &claim]).await;
+    raffles::drain(&pool).await;
+
+    let raffles = follower(PROGRAM);
+    let (das, node) = node(Chain::of(&[&create, &claim])).await;
+    let report = sweep::run(&pool, &das, &raffles).await.unwrap();
+    assert!(report.is_noop());
+    assert_eq!(
+        swept(&pool).await.checkpoint.unwrap().slot,
+        (SLOT + 1) as i64
+    );
+
+    // A lane writes a transaction of a dropped fork behind the checkpoint,
+    // and the last one of the raffle ahead of it. The chain goes on with a
+    // transaction the node serves without its meta.
+    let stray = claim_by(7, SLOT + 1, 21, 1);
+    deliver(&pool, &[&stray, &fulfill]).await;
+    assert_eq!(
+        to_ask_after(&pool).await,
+        std::slice::from_ref(&stray.signature)
+    );
+    {
+        let mut chain = node.lock().unwrap();
+        chain.finalize(&request);
+        chain.finalize(&fulfill);
+        let mut unreadable = request.answer();
+        unreadable["meta"] = Value::Null;
+        chain.answers.insert(request.signature.clone(), unreadable);
+    }
+    let statuses = asked(&node, "getSignatureStatuses").len();
+    let error = sweep::run(&pool, &das, &raffles).await.unwrap_err();
+    let error = format!("{error:#}");
+    assert!(error.contains(&request.signature), "{error}");
+    let state = swept(&pool).await;
+    assert_eq!(state.status, "failed");
+    assert_eq!(state.last_error.as_deref(), Some(error.as_str()));
+    assert_eq!(state.checkpoint.unwrap().slot, (SLOT + 1) as i64);
+
+    // The stray is gone all the same, and the run says so.
+    assert!(logged(&pool, &stray.signature).await.is_empty());
+    assert!(to_ask_after(&pool).await.is_empty());
+    assert_eq!(state.progress["removed"], 1);
+    assert_eq!(state.progress["pending"], 0);
+    // Asked after alone: what the log holds above the checkpoint is not, by
+    // a run that does not have the whole listing of those slots.
+    let asked_after = asked(&node, "getSignatureStatuses");
+    assert_eq!(asked_after.len(), statuses + 1);
+    assert_eq!(asked_after.last().unwrap()[0], json!([stray.signature]));
+    assert_eq!(logged(&pool, &fulfill.signature).await.len(), 1);
+
+    // With nothing on the list the next run ends where this one did, and
+    // asks after nothing.
+    let error = sweep::run(&pool, &das, &raffles).await.unwrap_err();
+    assert!(format!("{error:#}").contains(&request.signature));
+    assert_eq!(asked(&node, "getSignatureStatuses").len(), statuses + 1);
+
+    // Once the node serves it, the listing is read to its end.
+    node.lock().unwrap().answers.clear();
+    let report = sweep::run(&pool, &das, &raffles).await.unwrap();
+    assert_eq!(
+        (report.signatures, report.recovered, report.unchanged),
+        (2, 1, 1)
+    );
+    assert_eq!(swept(&pool).await.status, "done");
+    raffles::drain(&pool).await;
+    assert_eq!(rows(&pool, false).await, complete);
 }

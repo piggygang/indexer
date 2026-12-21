@@ -20,7 +20,7 @@ use indexer_data_model::PgPool;
 use indexer_ingest::decode;
 use indexer_ingest::{RawPayload, TransactionUpdate};
 use indexer_raffles::projection::{self, ProjectError, Projected, Settlement};
-use indexer_raffles::{Decoder, Event, Pubkey};
+use indexer_raffles::{Decoder, Event, Pubkey, SkipReason};
 use serde_json::Value;
 
 fn dir() -> PathBuf {
@@ -40,6 +40,7 @@ struct Recording {
 }
 
 struct Fixtures {
+    program_id: Pubkey,
     decoder: Decoder,
     /// In the order they ran: the manifest's.
     recordings: Vec<Recording>,
@@ -75,6 +76,7 @@ impl Fixtures {
             })
             .collect();
         Fixtures {
+            program_id,
             decoder: Decoder::new(program_id).expect("the pinned IDL"),
             recordings,
         }
@@ -776,4 +778,79 @@ async fn a_finalized_reading_without_a_block_time_stores_no_event(pool: PgPool) 
     assert_eq!((replaced.removed, replaced.inserted), (1, 0));
     assert_eq!(replaced.flagged, [fixtures.raffle("create_raffle")]);
     assert!(!store::holds(&pool, &failed.update.signature).await.unwrap());
+}
+
+/// A reading takes the place of what the log holds, by the number of events
+/// it says the transaction emitted. One in which an event's bytes are there
+/// and the instruction is not read as an event, here because the answer lost
+/// the event's accounts, counts that event out. The program takes those
+/// bytes only from itself, so no transaction that succeeded has such an
+/// instruction: the reading is refused, and the log keeps the event.
+#[sqlx::test(migrations = "../data-model/migrations")]
+#[ignore = "needs DATABASE_URL"]
+async fn a_finalized_reading_that_miscounts_its_events_is_refused(pool: PgPool) {
+    let fixtures = Fixtures::load();
+    let create = fixtures.get("create_raffle");
+    let claim = fixtures.get("claim_entries");
+    fixtures.record_all(&pool, [create, claim]).await;
+    settle(&pool).await;
+    let before = snapshot(&pool, true).await;
+
+    // The claim's answer, with the accounts gone from every instruction the
+    // program ran under it: the event authority among them.
+    let RawPayload::Json(mut payload) = claim.update.raw.clone() else {
+        panic!("a recording is JSON");
+    };
+    let program = fixtures.program_id.to_string();
+    let mut emptied = 0;
+    for group in payload["meta"]["innerInstructions"]
+        .as_array_mut()
+        .expect("inner instructions")
+    {
+        for instruction in group["instructions"].as_array_mut().expect("a list") {
+            if instruction["programId"] == program.as_str() {
+                instruction["accounts"] = serde_json::json!([]);
+                emptied += 1;
+            }
+        }
+    }
+    assert_eq!(emptied, 1, "the claim's one event");
+    let update = TransactionUpdate {
+        raw: RawPayload::Json(payload),
+        ..claim.update.clone()
+    };
+    // All there, as far as its shape goes: every instruction names a program
+    // and carries its accounts and its data.
+    assert_eq!(
+        decode::execution(&update),
+        Some(decode::Execution::Succeeded)
+    );
+    let decoded = fixtures.decoder.decode(&update);
+    assert_eq!((decoded.events.len(), decoded.emitted), (0, 0));
+    assert!(decoded
+        .skipped
+        .iter()
+        .any(|skipped| skipped.reason == SkipReason::NotAnEvent));
+
+    let secs = decode::block_time(&update).expect("a recording has its block time");
+    let refused = projection::settle(
+        &pool,
+        &decoded,
+        &update.signature,
+        update.slot,
+        DateTime::from_timestamp(secs, 0),
+        "reconcile",
+    )
+    .await;
+    assert!(
+        matches!(refused, Err(ProjectError::Miscounted { .. })),
+        "{refused:?}"
+    );
+    assert_eq!(snapshot(&pool, true).await, before);
+
+    // An event of a later release is another matter: read as an event and
+    // counted, it takes nothing from the log.
+    let settlement = fixtures.finalize(&pool, claim).await;
+    assert!(matches!(&settlement.settled, store::Settled::Recorded(r) if r.inserted == 0));
+    assert_eq!(snapshot(&pool, true).await, before);
 }

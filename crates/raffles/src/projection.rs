@@ -24,7 +24,7 @@ use indexer_data_model::PgPool;
 use indexer_ingest::TransactionUpdate;
 use serde_json::{Map, Value};
 
-use crate::decoder::{Decoded, DecodedEvent, Decoder};
+use crate::decoder::{Decoded, DecodedEvent, Decoder, SkipReason};
 use crate::events::{self, Event};
 use crate::model::{
     padded_text, CancelReason, EscrowKind, MembershipRule, PrizeKind, RaffleState, RuleKind,
@@ -68,6 +68,11 @@ pub enum ProjectError {
     Slot { signature: String, slot: u64 },
     #[error("{signature}: it has events to store and no block time")]
     Untimed { signature: String },
+    #[error(
+        "{signature}: an instruction of the program carries an event's bytes and is not read as \
+         an event, so the reading does not say how many it emitted"
+    )]
+    Miscounted { signature: String },
     #[error(transparent)]
     Record(#[from] store::RecordError),
 }
@@ -141,6 +146,14 @@ pub async fn record_decoded(
 /// (`indexer_ingest::decode::execution`); a failed transaction's `decoded` is
 /// the empty one, which deletes what the log holds of it.
 ///
+/// A reading in which the decoder met an event's bytes and could not take
+/// them for an event ([`SkipReason::NotAnEvent`]) is
+/// [`ProjectError::Miscounted`] and writes nothing. The program takes those
+/// bytes only from itself, with its event authority signing, and fails any
+/// other instruction that starts with them. So a transaction that succeeded
+/// has none, and a reading that shows one is not the transaction's: an event
+/// lost its accounts or its place on the way, and `emitted` is one short.
+///
 /// `block_time` is `None` where the caller has none. A reading with events to
 /// store is then [`ProjectError::Untimed`] and writes nothing, never an
 /// invented time; one with none carries no time and needs none.
@@ -156,6 +169,15 @@ pub async fn settle(
         signature: signature.to_owned(),
         slot,
     })?;
+    if decoded
+        .skipped
+        .iter()
+        .any(|skipped| skipped.reason == SkipReason::NotAnEvent)
+    {
+        return Err(ProjectError::Miscounted {
+            signature: signature.to_owned(),
+        });
+    }
     let (transaction, unprojectable) = transaction(
         decoded,
         signature,

@@ -44,10 +44,15 @@
 //!   filling it in.
 //! - **Nothing is skipped.** A transaction that cannot be fetched, a payload
 //!   that does not say what became of it, an event without a block time: the
-//!   run ends there, with the checkpoint before it, and the next one starts
-//!   from the same place. Its row says `failed` and why. A sweep that passes
-//!   over what it cannot read has an event missing behind its checkpoint,
-//!   where nothing looks again.
+//!   listing ends there, with the checkpoint before it, and the next run
+//!   starts from the same place. Its row says `failed` and why. A sweep that
+//!   passes over what it cannot read has an event missing behind its
+//!   checkpoint, where nothing looks again.
+//! - **And what is already on the list does not wait for it.** A listed
+//!   transaction that cannot be read may stay that way for days. The
+//!   signatures still to be asked after lie behind the checkpoint, and
+//!   nothing about them depends on the slots ahead of it: they have their
+//!   turn in the same run, before it ends as failed.
 //! - **"Emitted nothing" is only ever the node's word.** The stored events of
 //!   a transaction are deleted when its finalized reading has none, and the
 //!   ones past the number it has. So a reading is taken only from a payload
@@ -363,11 +368,79 @@ async fn sweep(
         // handed a page of history each time.
         until: checkpoint.as_ref().map(|c| c.signature.as_str()),
     };
-    let listing = list(das, program_id, &read, budget).await?;
-    report.behind = listing.behind;
-
     // The newest slot the checkpoint has passed, as far as this run took it.
     let mut passed = floor - 1;
+    let listed = settle_listed(pool, das, raffles, &read, budget, &mut passed, report).await;
+
+    // The slots above the checkpoint that this run has the whole listing of:
+    // up to the finalized slot it began at when it read the listing to its
+    // end, and none when it left some of it behind or stopped at a
+    // transaction it could not read.
+    let through = match &listed {
+        Ok(Listed::Whole) => tip,
+        Ok(Listed::Behind) | Err(_) => passed,
+    };
+    let asked = Unlisted {
+        slots: (passed + 1, through),
+        tip,
+        // What the listing left of the run's allowance, and its own share
+        // of it where that is more.
+        budget: budget
+            .saturating_sub(report.fetched as usize)
+            .max(reserve(budget)),
+    };
+    // Whether or not the listing was read: what is on the list is behind the
+    // checkpoint, and a listed transaction that cannot be read must not keep
+    // it there for as long as that lasts.
+    let after = unlisted(pool, das, raffles, &asked, report).await;
+    match (listed, after) {
+        (Ok(listed), Ok(after)) => {
+            report.pending = after.left;
+            report.behind = listed == Listed::Behind || after.more;
+            report.through_slot = Some(through);
+            Ok(())
+        }
+        (Ok(_), Err(error)) => Err(error),
+        // The run ends on what the listing stopped at, with what the asking
+        // did in its counters.
+        (Err(error), Ok(after)) => {
+            report.pending = after.left;
+            Err(error)
+        }
+        (Err(error), Err(also)) => {
+            log::warn!("raffles sweep: and the asking by name failed as well: {also:#}");
+            Err(error)
+        }
+    }
+}
+
+/// How far a run read the listing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Listed {
+    /// To its end: everything the finalized chain lists up to the run's
+    /// finalized slot is settled.
+    Whole,
+    /// As far as the budget went, with the newest left for the next run.
+    Behind,
+}
+
+/// Reads the listing and settles it oldest first, moving the checkpoint past
+/// each slot once its last transaction is settled. `passed` is the newest
+/// slot the checkpoint has passed, kept up to date as it moves, so that a
+/// caller knows how far a run got that ended in an error.
+async fn settle_listed(
+    pool: &PgPool,
+    das: &DasClient,
+    raffles: &Raffles,
+    unread: &Unread<'_>,
+    budget: usize,
+    passed: &mut i64,
+    report: &mut Report,
+) -> anyhow::Result<Listed> {
+    let program_id = &raffles.program().program_id;
+    let listing = list(das, program_id, unread, budget).await?;
+    report.behind = listing.behind;
+
     // The signatures of the slot being read that the log now holds as the
     // finalized chain has them, each with how many events that is.
     let mut verified: Vec<Verified> = Vec::new();
@@ -409,34 +482,20 @@ async fn sweep(
             // What the log holds in the slots being passed that was not just
             // verified, or is not what was verified any more, is on the list
             // before the checkpoint is past it, in one transaction: asked
-            // after below, or by the next run if this one does not get that
-            // far.
-            state::advance(pool, program_id, &reached, passed + 1, &verified)
+            // after by this run, or by the next if this one does not get
+            // that far.
+            state::advance(pool, program_id, &reached, *passed + 1, &verified)
                 .await
                 .context("moving the raffles sweep's checkpoint")?;
-            passed = entry.slot;
+            *passed = entry.slot;
             verified.clear();
         }
     }
-
-    // The slots this run has the whole listing of: up to the newest one it
-    // took up when it left some behind, and up to the finalized slot it began
-    // at when it did not.
-    let through = if listing.behind { passed } else { tip };
-    let asked = Unlisted {
-        slots: (passed + 1, through),
-        tip,
-        // What the listing left of the run's allowance, and its own share
-        // of it where that is more.
-        budget: budget
-            .saturating_sub(report.fetched as usize)
-            .max(reserve(budget)),
-    };
-    let after = unlisted(pool, das, raffles, &asked, report).await?;
-    report.pending = after.left;
-    report.behind |= after.more;
-    report.through_slot = Some(through);
-    Ok(())
+    Ok(if listing.behind {
+        Listed::Behind
+    } else {
+        Listed::Whole
+    })
 }
 
 /// What a run has to read of the listing.

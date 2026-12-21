@@ -2221,7 +2221,8 @@ signatures every `RAFFLES_SWEEP_INTERVAL_SECS` (600):
   without its meta or its inner instructions, or with an instruction that
   cannot be read whole (no program, an account or data the answer does not
   carry, an instruction of the program itself given as names without its
-  bytes: the reader passes over such an instruction or takes it for something
+  bytes, or with an event's bytes and not the account that makes it an event:
+  the reader passes over such an instruction or takes it for something
   else, and it may have been an event, which a reading that replaces the
   stored one would then delete), another slot or another outcome
   than the listing gave it, an event with no block time (the payload's, the
@@ -2230,7 +2231,12 @@ signatures every `RAFFLES_SWEEP_INTERVAL_SECS` (600):
   `last_error`, and the next run, an interval later, starts from the same
   place. A sweep that passed over what it could not read would have an event
   missing behind its checkpoint, where nothing looks again. This way a sweep
-  that is stuck says so.
+  that is stuck says so. What is already on the list of what is still to be
+  asked after does not wait for it: those signatures lie behind the
+  checkpoint, so the run asks after them before it ends as `failed`, and a
+  transaction that stays unreadable for days holds up the slots ahead of it
+  and nothing else. (What the log holds above the checkpoint is left for a
+  run that has the whole listing of those slots.)
 - **A run is bounded**: 250 transactions fetched, the listing's oldest first
   and never cut inside a slot, and then, from what is left of the 250, the ones
   it asks after by name. One that leaves signatures of either kind behind says
@@ -2346,8 +2352,9 @@ read their slot, a node that answers from behind the slot a signature is held
 in, a node without the block of that slot (a hole around it, nothing that old,
 a block that lists what the node says it does not know), a slot the chain
 skipped shown by the block built past it, a signature the node cannot decide
-beside one it can, an answer with an instruction that cannot be read, a
-backlog read in turns, what is asked after by name kept within the run's
+beside one it can, an answer with an instruction that cannot be read or an
+event that is not read as one, a listing that cannot be read with signatures
+on the list all the same, a backlog read in turns, what is asked after by name kept within the run's
 budget and given its share of it, signatures with no last word, and one the
 run fails on, taking turns with the rest, and the schedule running it where
 there is a program.
