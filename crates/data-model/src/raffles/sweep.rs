@@ -266,10 +266,47 @@ pub async fn advance(
 /// No run reads those slots again, so each run asks after these, and one
 /// leaves the list only in the transaction that settles or removes it
 /// (`raffles::settle`, `raffles::remove`).
-pub async fn pending(pool: &PgPool) -> sqlx::Result<Vec<String>> {
-    sqlx::query_scalar("SELECT signature FROM raffle_sweep_pending ORDER BY signature")
-        .fetch_all(pool)
-        .await
+///
+/// In the order they take their turns in: the ones no run has fetched yet,
+/// then the ones a run fetched for nothing, longest ago first ([`asked`]).
+pub async fn pending(pool: &PgPool) -> sqlx::Result<Vec<Pending>> {
+    sqlx::query_as(
+        "SELECT signature, asked_at FROM raffle_sweep_pending \
+          ORDER BY asked_at NULLS FIRST, flagged_at, signature",
+    )
+    .fetch_all(pool)
+    .await
+}
+
+/// A signature still to be asked after.
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct Pending {
+    pub signature: String,
+    /// When a run last fetched its transaction and got no last word on it.
+    pub asked_at: Option<DateTime<Utc>>,
+}
+
+/// Records that a run fetched `signature`'s transaction and got no last word
+/// on it: it goes to the back of the list, behind every signature not asked
+/// after since. A run fetches only so many, and one the node will neither
+/// finalize nor disown would otherwise be fetched first by every run, with
+/// the ones behind it never reached.
+///
+/// It is put on the list if it was not there: a signature above the
+/// checkpoint, asked after from the log, has a turn to keep as well. That
+/// costs nothing it did not owe. It is asked after anyway while it is above
+/// the checkpoint, and goes on the list when the checkpoint passes it.
+pub async fn asked(pool: &PgPool, signature: &str) -> sqlx::Result<()> {
+    // The clock's time and not the transaction's: two of one run are in the
+    // order they were asked in.
+    sqlx::query(
+        "INSERT INTO raffle_sweep_pending (signature, asked_at) VALUES ($1, clock_timestamp()) \
+         ON CONFLICT (signature) DO UPDATE SET asked_at = clock_timestamp()",
+    )
+    .bind(signature)
+    .execute(pool)
+    .await?;
+    Ok(())
 }
 
 /// Takes `signature` off the list, for the writer that has just settled or

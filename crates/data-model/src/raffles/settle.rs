@@ -234,6 +234,52 @@ pub async fn slots_of(pool: &PgPool, signatures: &[String]) -> sqlx::Result<Vec<
     .await
 }
 
+/// A transaction the sweep has read from the finalized chain, to hold a node's
+/// answer about another one against: `(signature, slot)`.
+///
+/// A node says "I do not know it" of a transaction that was dropped with its
+/// fork, and of every transaction older than the history it keeps. Only the
+/// first is a reason to delete, and the answer alone does not tell them
+/// apart. An answer that also knows a transaction which is on the finalized
+/// chain, in the slot the log holds the other in or an earlier one, comes
+/// from a history that reaches that slot.
+///
+/// Such a transaction is one the log holds in the slots `since..=behind`,
+/// from the program's first to the one the checkpoint has passed, and which
+/// is not on the list of what is still to be asked after: every signature
+/// there was either read from the finalized listing or put on that list
+/// (`sweep::advance`). The newest at or below `slot` is the one, as near the
+/// asked-after slot as there is. Where the log has none that old, its oldest:
+/// good for the signatures from its slot on, which the caller has to check,
+/// and for nothing older. `None` where the sweep has vouched for nothing yet.
+pub async fn witness(
+    pool: &PgPool,
+    slot: i64,
+    since: i64,
+    behind: i64,
+) -> sqlx::Result<Option<(String, i64)>> {
+    const VOUCHED: &str = "FROM raffle_events e \
+        WHERE e.slot >= $1 AND e.slot <= $2 \
+          AND NOT EXISTS (SELECT 1 FROM raffle_sweep_pending p WHERE p.signature = e.signature)";
+    let nearest: Option<(String, i64)> = sqlx::query_as(&format!(
+        "SELECT e.signature, e.slot {VOUCHED} ORDER BY e.slot DESC, e.signature DESC LIMIT 1"
+    ))
+    .bind(since)
+    .bind(behind.min(slot))
+    .fetch_optional(pool)
+    .await?;
+    if nearest.is_some() {
+        return Ok(nearest);
+    }
+    sqlx::query_as(&format!(
+        "SELECT e.signature, e.slot {VOUCHED} ORDER BY e.slot, e.signature LIMIT 1"
+    ))
+    .bind(since)
+    .bind(behind)
+    .fetch_optional(pool)
+    .await
+}
+
 /// The raffle of each event the log holds of `signature`, `None` for a config
 /// or registry event's: read with no lock held, to know what to lock.
 async fn stored_addresses(pool: &PgPool, signature: &str) -> sqlx::Result<Vec<Option<String>>> {

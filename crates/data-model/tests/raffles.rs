@@ -5040,6 +5040,7 @@ async fn pending(pool: &PgPool) -> std::collections::BTreeSet<String> {
         .await
         .unwrap()
         .into_iter()
+        .map(|pending| pending.signature)
         .collect()
 }
 
@@ -5483,5 +5484,130 @@ async fn the_checkpoint_is_moved_back_by_hand_without_losing_the_list(pool: PgPo
     assert_eq!(
         sweep::last_run(&pool, &program).await.unwrap(),
         LastRun::Unfinished
+    );
+}
+
+/// What is still to be asked after is asked in turns, and a node's word on
+/// one of them is held against a transaction the sweep has read. A signature
+/// fetched for nothing goes to the back, behind every one not asked after
+/// since, so the ones a node gives no last word on cannot keep a run's budget
+/// from the rest. And the transaction that shows a node's history reaches a
+/// slot is one of that slot or an earlier one, behind the checkpoint and not
+/// itself waiting to be asked after.
+#[sqlx::test]
+#[ignore = "needs DATABASE_URL"]
+async fn the_list_is_asked_in_turns_and_held_against_what_the_sweep_has_read(pool: PgPool) {
+    use raffles::sweep::{self, Checkpoint};
+    let program = pk(77);
+    let turns = || async {
+        let pending = sweep::pending(&pool).await.unwrap();
+        pending
+            .into_iter()
+            .map(|p| (p.signature, p.asked_at.is_some()))
+            .collect::<Vec<_>>()
+    };
+    let witness = |slot: i64, since: i64, behind: i64| {
+        let pool = pool.clone();
+        async move { raffles::witness(&pool, slot, since, behind).await.unwrap() }
+    };
+    record_all(
+        &pool,
+        &[
+            &tx(1, 10, vec![created("turns")]),
+            &tx(2, 11, vec![claimed(20, 0, 2, 30)]),
+            &tx(3, 12, vec![claimed(21, 2, 1, 31)]),
+            &tx(4, 13, vec![claimed(22, 3, 1, 32)]),
+        ],
+    )
+    .await;
+    // Before the sweep has passed a slot it has vouched for nothing.
+    assert_eq!(witness(13, 1, 0).await, None);
+
+    sweep::begin(&pool, &program, at(1)).await.unwrap();
+    let reached = Checkpoint {
+        signature: sig(3),
+        slot: 12,
+    };
+    sweep::advance(
+        &pool,
+        &program,
+        &reached,
+        1,
+        &[verified(1, 1), verified(3, 1)],
+    )
+    .await
+    .unwrap();
+    assert_eq!(turns().await, [(sig(2), false)]);
+
+    // The nearest the sweep has read, at the slot asked about or before it:
+    // not the one still on the list, and nothing above the checkpoint.
+    assert_eq!(witness(12, 1, 12).await, Some((sig(3), 12)));
+    assert_eq!(witness(13, 1, 12).await, Some((sig(3), 12)));
+    assert_eq!(witness(11, 1, 12).await, Some((sig(1), 10)));
+    assert_eq!(witness(10, 1, 12).await, Some((sig(1), 10)));
+    // Where it has read nothing that old, its oldest, which says nothing of
+    // an older slot: the caller holds the slot against the one it asks about.
+    assert_eq!(witness(9, 1, 12).await, Some((sig(1), 10)));
+    // Nothing from before the program was there.
+    assert_eq!(witness(11, 11, 12).await, Some((sig(3), 12)));
+    assert_eq!(witness(12, 13, 12).await, None);
+
+    // Two more behind the checkpoint, from a lane: on the list in the order
+    // they came, none of them asked after yet.
+    insert_as_any_writer(&pool, 5, 0, 11).await;
+    insert_as_any_writer(&pool, 6, 0, 11).await;
+    assert_eq!(
+        turns().await,
+        [(sig(2), false), (sig(5), false), (sig(6), false)]
+    );
+    // Fetched for nothing: to the back, each behind the one before it.
+    sweep::asked(&pool, &sig(2)).await.unwrap();
+    assert_eq!(
+        turns().await,
+        [(sig(5), false), (sig(6), false), (sig(2), true)]
+    );
+    sweep::asked(&pool, &sig(5)).await.unwrap();
+    assert_eq!(
+        turns().await,
+        [(sig(6), false), (sig(2), true), (sig(5), true)]
+    );
+    sweep::asked(&pool, &sig(2)).await.unwrap();
+    assert_eq!(
+        turns().await,
+        [(sig(6), false), (sig(5), true), (sig(2), true)]
+    );
+    // One above the checkpoint, asked after from the log, has a turn to keep
+    // too: it is on the list from then on.
+    sweep::asked(&pool, &sig(4)).await.unwrap();
+    assert_eq!(
+        turns().await,
+        [
+            (sig(6), false),
+            (sig(5), true),
+            (sig(2), true),
+            (sig(4), true)
+        ]
+    );
+    // A delivery of one that is on the list leaves it where it is.
+    insert_as_any_writer(&pool, 5, 1, 11).await;
+    assert_eq!(turns().await[1], (sig(5), true));
+
+    // Settled, it is off the list; and written behind the checkpoint again,
+    // it is one nobody has asked after.
+    let settled = finalize(&pool, &tx(2, 11, vec![claimed(20, 0, 2, 30)])).await;
+    assert!(matches!(&settled, raffles::Settled::Recorded(r) if r.inserted == 0));
+    assert_eq!(
+        turns().await,
+        [(sig(6), false), (sig(5), true), (sig(4), true)]
+    );
+    assert_eq!(witness(11, 1, 12).await, Some((sig(2), 11)));
+    assert!(matches!(
+        raffles::remove(&pool, &sig(5), Some(11)).await.unwrap(),
+        raffles::Removal::Removed(_)
+    ));
+    insert_as_any_writer(&pool, 5, 0, 11).await;
+    assert_eq!(
+        turns().await,
+        [(sig(6), false), (sig(5), false), (sig(4), true)]
     );
 }

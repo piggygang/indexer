@@ -32,7 +32,12 @@
 --     nothing in their place. If it runs again later, that execution is listed
 --     and read like any other. "Does not have" is about the execution the log
 --     held when the chain was asked: where the log holds the signature in
---     another slot by the time its lock is had, nothing is deleted.
+--     another slot by the time its lock is had, nothing is deleted. And it is
+--     a node's word only while that node's history is shown to reach the
+--     signature's slot: the answer that does not know the signature has to
+--     know a transaction the sweep has already read from the finalized chain,
+--     in that slot or an earlier one (`raffles::witness`). A node that is
+--     missing its older history says "not there" of everything in it.
 --   * The sweep reads a slot once, so nothing the log holds in a slot its
 --     checkpoint has passed may go unasked. The checkpoint moves past a slot
 --     in one transaction with putting on the list of what is still to be
@@ -99,9 +104,16 @@ CREATE INDEX raffle_events_slot ON raffle_events (slot, signature);
 -- that grows is not rewritten whole for each entry. One list for the
 -- database, as the log is one: an event does not say which program's sweep it
 -- is behind.
+--
+-- `asked_at` is when a run last fetched the transaction and got no last word
+-- on it, NULL until one has. A run fetches so many and no more, the ones
+-- never asked after first and then the ones asked longest ago, so signatures
+-- a node will neither finalize nor disown take their turn with the rest and
+-- cannot keep the ones behind them from ever being asked after.
 CREATE TABLE raffle_sweep_pending (
     signature   text COLLATE "C" PRIMARY KEY CHECK (is_signature(signature)),
-    flagged_at  timestamptz NOT NULL DEFAULT now()
+    flagged_at  timestamptz NOT NULL DEFAULT now(),
+    asked_at    timestamptz
 );
 
 -- An event stored in a slot the sweep's checkpoint has passed: its signature

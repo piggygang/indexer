@@ -2159,6 +2159,15 @@ signatures every `RAFFLES_SWEEP_INTERVAL_SECS` (600):
   flagged, and it is counted `removed`. (The second slot is the higher one
   when a run's finalized slot came from a node that was behind: a signature on
   the list is behind the checkpoint, which an earlier run's node took further.)
+  **And only a node whose history reaches that slot is believed.** A node that
+  keeps nothing older than some slot knows no transaction from before it, and
+  says so of one the chain has in the words it uses for one the chain dropped.
+  So every `getSignatureStatuses` request carries one more signature: the
+  newest transaction the sweep has itself read from the finalized chain at the
+  asked-after slot or before it (behind the checkpoint, and not on the list).
+  "Not known" counts only from an answer that calls that one finalized in its
+  slot; from any other, nothing is fetched and nothing removed, and the run
+  says so in a `warn`.
   Only the execution the node was asked about
   goes: if another writer has stored the signature in another slot meanwhile,
   that is the execution it got once its fork was dropped, and it stays. If a
@@ -2211,9 +2220,16 @@ signatures every `RAFFLES_SWEEP_INTERVAL_SECS` (600):
   `behind` and is due again on the schedule's next pass, after the other jobs
   had their turn, so a backlog — the first run on a program with a history — is
   read in turns. What it did not get to ask after keeps its place on the list,
-  untouched. (A run that spent its budget and got a last word on none of what
-  it asked after is not due at once: another turn would be the same turn, so
-  it waits for the interval.) Every turn
+  untouched. The asking by name has a tenth of the budget whatever the listing
+  took (25, so a run can reach 275), or a backlog of the listing would leave a
+  signature the sweep already owes an answer on in the log for as long as it
+  lasts. And it goes in turns: the signatures no run has fetched yet, oldest
+  slot first, then the ones fetched for nothing, longest ago first
+  (`raffle_sweep_pending.asked_at`), so the ones a node gives no last word on
+  cannot take every run's budget ahead of the rest. (A run that spent its
+  budget and got a last word on none of what it fetched is not due at once: it
+  would go round the same list for nothing, so it waits for the interval.)
+  Every turn
   lists all that is still unread to find its oldest 250. That is fine for the
   weeks a program has run before its cluster is turned on, and no way to read
   years: those are `backfill-raffles`' (PIG-159).
@@ -2236,8 +2252,10 @@ and on a healthy deployment it is 0 run after run. `recovered` is what the
 lanes lost; a `replaced` or a `removed` is rare enough to look at each, and the
 log line (`warn`) names its signature. `progress.pending` is what the run
 had to ask after and got no last word on, and `raffle_sweep_pending` is the
-list itself, with when each signature was put there: one that stays run after
-run is one the node will neither finalize nor disown. `status = 'running'` with no
+list itself, with when each signature was put there (`flagged_at`) and when a
+run last fetched it for nothing (`asked_at`): one that stays run after
+run is one the node will neither finalize nor disown, or one from before the
+history the node keeps, which the run's `warn` tells apart. `status = 'running'` with no
 `finished_at` is a run under way or one that left a backlog, and `failed` with
 the same `last_error` every time is a sweep stuck on one transaction: nothing
 past that slot is mended until it is read, so the fix is whatever makes it
@@ -2277,7 +2295,14 @@ is an error the next run reports.
 
 **What it leaves.** The sweep reads what the node lists and serves. A
 transaction its `getSignaturesForAddress` omits, which no lane delivered
-either, is not in the log, and nothing here finds it. What the log holds is
+either, is not in the log, and nothing here finds it. A removal is a node's
+word, checked as far as an answer can be: the node has seen the slot, and its
+history reaches it. A node with a hole in the middle of its history, around
+the signature asked after and not around the older one it is held against, is
+not told apart from the chain not having the transaction. And a signature
+older than everything the sweep has read from the chain has nothing to be held
+against, so the sweep never removes it: it stays in the log and on the list,
+for someone to look at. What the log holds is
 held against the chain's transactions, never against its accounts: that check
 is the snapshot diff's (PIG-156).
 
@@ -2290,8 +2315,10 @@ transactions, a signature the chain lacks, one the listing lacks and the node
 serves, each answer a run stops at, a run that ends past a slot with a
 signature there still to ask after, deliveries that come after the sweep has
 read their slot, a node that answers from behind the slot a signature is held
-in, a backlog read in turns, what is asked after by name kept within the run's
-budget, and the schedule running it where there is a program.
+in, a node whose history does not reach it, a backlog read in turns, what is
+asked after by name kept within the run's budget and given its share of it,
+signatures with no last word taking turns with the rest, and the schedule
+running it where there is a program.
 `crates/data-model/tests/raffles.rs` holds the writer to the contract: among
 the rest, a bare `INSERT` behind the checkpoint, as a release from before the
 sweep would make it, lands on the list, and a signature a delivery added to
