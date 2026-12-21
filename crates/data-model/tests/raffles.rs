@@ -4236,18 +4236,24 @@ async fn the_log_only_grows(pool: PgPool) {
     record(&pool, &tx(2, 11, vec![claimed(20, 0, 2, 30)])).await;
     let before = snapshot(&pool, true).await;
 
-    // The same signature read another way: a different event at index 0,
-    // and one more after it. Nothing of it is written.
-    let other = tx(2, 11, vec![claimed(21, 0, 2, 30), claimed(22, 2, 1, 31)]);
-    let recorded = record(&pool, &other).await;
-    assert_eq!(recorded.contradicted, Some(0));
-    assert_eq!((recorded.inserted, recorded.applied), (0, 0));
-    let stored: i64 = sqlx::query_scalar("SELECT count(*) FROM raffle_events")
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-    assert_eq!(stored, 2);
-    assert_eq!(snapshot(&pool, true).await, before);
+    // The same signature read another way, a different event at index 0 and
+    // one more after it: nothing of it is written. Nor is it when the one
+    // after is the stored event, which is how a whole reading looks beside
+    // one that was short of its first event. That event isn't stored twice.
+    for events in [
+        vec![claimed(21, 0, 2, 30), claimed(22, 2, 1, 31)],
+        vec![claimed(21, 2, 1, 31), claimed(20, 0, 2, 30)],
+    ] {
+        let recorded = record(&pool, &tx(2, 11, events)).await;
+        assert_eq!(recorded.contradicted, Some(0));
+        assert_eq!((recorded.inserted, recorded.applied), (0, 0));
+        let stored: i64 = sqlx::query_scalar("SELECT count(*) FROM raffle_events")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(stored, 2);
+        assert_eq!(snapshot(&pool, true).await, before);
+    }
 
     // A reading that only adds to the stored one is a redelivery and more.
     let more = tx(2, 11, vec![claimed(20, 0, 2, 30), claimed(22, 2, 1, 31)]);

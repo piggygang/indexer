@@ -652,6 +652,18 @@ refused on every other.
    ([why, and how to reopen them](#the-raffles-program-followed-live-pig-149)).
 4. Register the program with the webhook, after checking that the command names
    it ([Registering it](#registering-it)).
+5. Reopen what the older ingester retired unread since the program was deployed:
+   a transaction of the program that names a tracked NFT was delivered before
+   step 4 too, for the NFT. It is [the statement for a
+   rollback](#the-raffles-program-followed-live-pig-149), with the time of the
+   deployment.
+
+**Do all of it before the first raffle is created.** The program's other
+transactions from before step 4 were never delivered, so nothing here brings
+them in: reading the program's history, from `deploy_slot` on, is
+`backfill-raffles`' job (PIG-159), which is still to come. Until then a raffle
+created too early is missing from the log, and every later event of it waits for
+its create.
 
 ## Data model
 
@@ -1844,8 +1856,8 @@ runs: no filter, no decoder, no task, and the spec is the one it was.
   ```sql
   UPDATE webhook_inbox
      SET processed_at = NULL, claimed_at = NULL, attempts = 0
-   WHERE processed_at >= '<when the rollback was started>' AND NOT failed
-     AND body::text LIKE '%<program id>%';
+   WHERE processed_at BETWEEN '<when the rollback was started>' AND now()
+     AND NOT failed AND body::text LIKE '%<program id>%';
   ```
 
   `body` is what Helius sent, every account the transaction names included, so
@@ -2439,8 +2451,11 @@ future index-form decoder would read instead of re-fetching.
   ```sql
   UPDATE webhook_inbox
      SET processed_at = NULL, claimed_at = NULL, attempts = 0
-   WHERE processed_at IS NOT NULL AND last_error IS NOT NULL;
+   WHERE processed_at <= now() AND last_error IS NOT NULL;
   ```
+
+  A `processed_at` still to come is an attempt past the cap that may be under
+  way: pending until then, for `gave_up` as for the watermark.
 - **A failure settles a row only while its claim stands.** A worker that
   outlived its lease may still be at a row another has claimed since, and its
   failure says nothing about that attempt. Its success does settle the row: the
@@ -2569,8 +2584,8 @@ SELECT 'raffles', count(*),
 -- And the queue's own health: a pending count that only grows means the drain
 -- is behind, or stuck behind a poison row, and `gave_up` is what was delivered
 -- and never processed, so it has to be zero too, or each row accounted for.
-SELECT count(*) FILTER (WHERE processed_at IS NULL) AS pending,
-       count(*) FILTER (WHERE processed_at IS NOT NULL AND last_error IS NOT NULL) AS gave_up
+SELECT count(*) FILTER (WHERE processed_at IS NULL OR processed_at > now()) AS pending,
+       count(*) FILTER (WHERE processed_at <= now() AND last_error IS NOT NULL) AS gave_up
   FROM webhook_inbox;
 ```
 

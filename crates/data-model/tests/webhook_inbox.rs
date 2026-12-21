@@ -341,6 +341,11 @@ async fn an_attempt_past_the_cap_settles_its_row_in_advance(pool: PgPool) {
         ]
     );
     assert_eq!(watermark().await, Some(99), "all four may be under way");
+    let queue = || async {
+        let coverage = webhook_inbox::coverage(&pool, LEASE).await.unwrap();
+        (coverage.pending, coverage.gave_up)
+    };
+    assert_eq!(queue().await, (5, 0), "so none is given up on yet");
 
     // The first is written, the second is not, and of the rest nothing is heard.
     webhook_inbox::mark_processed(&pool, claimed[0].id)
@@ -351,6 +356,7 @@ async fn an_attempt_past_the_cap_settles_its_row_in_advance(pool: PgPool) {
         .await
         .unwrap();
     assert_eq!(watermark().await, Some(101));
+    assert_eq!(queue().await, (3, 1));
     assert_eq!(
         rows().await,
         [
@@ -369,8 +375,7 @@ async fn an_attempt_past_the_cap_settles_its_row_in_advance(pool: PgPool) {
         .await
         .unwrap();
     assert_eq!(watermark().await, Some(103), "it moves past all four");
-    let coverage = webhook_inbox::coverage(&pool, LEASE).await.unwrap();
-    assert_eq!((coverage.pending, coverage.gave_up), (1, 3));
+    assert_eq!(queue().await, (1, 3));
     let next = webhook_inbox::claim(&pool, 10, Duration::ZERO)
         .await
         .unwrap();

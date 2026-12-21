@@ -663,22 +663,28 @@ async fn webhook_lane(pool: &PgPool, transactions: &[&Tx], attempts: i16) -> Con
     consumer(pool, Lane::webhook(Cluster::Devnet), Arc::new(inbox))
 }
 
-/// A delivery's attempts, and why it was given up on, once it is settled.
-async fn settled(pool: &PgPool, tx: &Tx) -> (i16, Option<String>) {
+/// The attempts a delivery took, once it is retired as written. Its row may say
+/// otherwise until then: an attempt past the cap settles it in advance, as one
+/// that nobody settled.
+async fn written(pool: &PgPool, tx: &Tx) -> i16 {
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
-        let settled = sqlx::query_as(
-            "SELECT attempts, last_error FROM webhook_inbox \
-              WHERE signature = $1 AND processed_at IS NOT NULL",
+        let (attempts, retired, error): (i16, bool, Option<String>) = sqlx::query_as(
+            "SELECT attempts, processed_at IS NOT NULL, last_error \
+               FROM webhook_inbox WHERE signature = $1",
         )
         .bind(&tx.signature)
-        .fetch_optional(pool)
+        .fetch_one(pool)
         .await
         .unwrap();
-        if let Some(settled) = settled {
-            return settled;
+        if retired && error.is_none() {
+            return attempts;
         }
-        assert!(Instant::now() < deadline, "{} still pending", tx.signature);
+        assert!(
+            Instant::now() < deadline,
+            "{} not written: attempts {attempts}, retired {retired}, {error:?}",
+            tx.signature
+        );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
@@ -925,8 +931,8 @@ async fn the_webhook_lane_delivers_again_what_was_not_written(pool: PgPool) {
     let lane = webhook_lane(&pool, &[&raffle, &transfer], 5).await;
     let (stop, shutdown) = watch::channel(false);
     let run = tokio::spawn(async move { lane.run(shutdown).await });
-    assert_eq!(settled(&pool, &transfer).await, (1, None));
-    assert_eq!(settled(&pool, &raffle).await, (2, None));
+    assert_eq!(written(&pool, &transfer).await, 1);
+    assert_eq!(written(&pool, &raffle).await, 2);
     stop.send(true).unwrap();
     // One run took all of it: nothing here restarts a consumer that ended.
     let stats = run.await.unwrap().unwrap();
@@ -983,7 +989,7 @@ async fn write_behind_a_failing_transfer(pool: &PgPool, charged: i16) {
         }
         failed
     });
-    assert_eq!(settled(pool, &raffle).await, (charged + 1, None));
+    assert_eq!(written(pool, &raffle).await, charged + 1);
     stop.send(true).unwrap();
     assert!(runs.await.unwrap() > 0, "no run ended at the transfer");
     assert_eq!(total_entries(pool).await, Some(0));

@@ -338,13 +338,13 @@ pub struct Coverage {
     /// stays small even if webhooks are perfect. Coverage is the test; wins are
     /// a curiosity.
     pub written_by_webhook: i64,
-    /// Deliveries still unprocessed. A number that only grows means the drain
-    /// is not keeping up, or is stuck behind a poison row.
+    /// Deliveries still unprocessed, one settled in advance ([`count_attempt`])
+    /// among them until its lease runs out, as for [`watermark`]. A number that
+    /// only grows means the drain is not keeping up, or is stuck behind a poison
+    /// row.
     pub pending: i64,
     /// Deliveries retired unsuccessfully, over everything retained: delivered,
-    /// and still not processed. Must be zero too, or be accounted for. One that
-    /// is settled in advance ([`count_attempt`]) counts while its last attempt
-    /// is under way.
+    /// and still not processed. Must be zero too, or be accounted for.
     pub gave_up: i64,
 }
 
@@ -363,9 +363,10 @@ pub async fn coverage<'e>(
                AND NOT EXISTS (SELECT 1 FROM webhook_inbox w WHERE w.signature = e.signature)), \
            (SELECT count(*) FROM activity \
              WHERE source = 'webhook' AND block_time > now() - $1::interval), \
-           (SELECT count(*) FROM webhook_inbox WHERE processed_at IS NULL), \
            (SELECT count(*) FROM webhook_inbox \
-             WHERE processed_at IS NOT NULL AND last_error IS NOT NULL)",
+             WHERE processed_at IS NULL OR processed_at > now()), \
+           (SELECT count(*) FROM webhook_inbox \
+             WHERE processed_at <= now() AND last_error IS NOT NULL)",
     )
     .bind(window)
     .fetch_one(exec)
