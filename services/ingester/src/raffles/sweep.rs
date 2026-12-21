@@ -376,8 +376,8 @@ async fn sweep(
         floor,
         tip,
         // Asks the node to stop where the last run did. The floor is what
-        // decides; this keeps a run that has nothing to read from being
-        // handed a page of history each time.
+        // decides, and `list` holds the listing to it; this keeps a run that
+        // has nothing to read from being handed a page of history each time.
         until: checkpoint.as_ref().map(|c| c.signature.as_str()),
     };
     // The newest slot the checkpoint has passed, as far as this run took it.
@@ -517,7 +517,12 @@ struct Unread<'a> {
     /// The cluster's finalized slot when the run began: nothing above it is
     /// taken up.
     tip: i64,
-    /// The newest signature of the slot before `floor`, where there is one.
+    /// The checkpoint's signature, where there is a checkpoint: where the
+    /// node is asked to end the listing. That is the slot before `floor` only
+    /// as far as the checkpoint's two halves agree on the finalized chain,
+    /// which a run's own do and one put there by hand need not: it is the
+    /// log's reading of some signature, and a lane may have read that on a
+    /// fork, slots before the chain finalized it.
     until: Option<&'a str>,
 }
 
@@ -534,6 +539,14 @@ struct Listing {
 /// the oldest `budget` are kept, and with them the rest of the newest slot
 /// kept: a run is never cut inside a slot, since the checkpoint can only
 /// stand between two.
+///
+/// It is read down to the floor, and `until` only saves the node the pages
+/// below it. The node ends the listing at that signature wherever the
+/// finalized chain has it, and in a slot after `floor` that would leave the
+/// slots between unlisted with the checkpoint moved past them, where no run
+/// reads again. So a listing that ended there is asked on for its next entry
+/// without it: one below the floor is the end, and anything else is read on
+/// from, by the floor alone.
 async fn list(
     das: &DasClient,
     program_id: &str,
@@ -544,14 +557,24 @@ async fn list(
     let mut behind = false;
     let mut before: Option<String> = None;
     let mut newer_slot = i64::MAX;
+    let mut until = unread.until;
+    let mut limit = PAGE;
     loop {
         let page = das
-            .get_finalized_signatures(program_id, before.as_deref(), unread.until, PAGE)
+            .get_finalized_signatures(program_id, before.as_deref(), until, limit)
             .await
             .context("listing the program's finalized signatures")?;
+        limit = PAGE;
         // Paged until a page is empty, never until one is short: a node may
         // give fewer than it was asked for with more to come.
         let Some(last) = page.last() else {
+            // The end of the program's history, or the signature the node
+            // was asked to stop at. One entry from there on tells which
+            // slot that was.
+            if until.take().is_some() {
+                limit = 1;
+                continue;
+            }
             break;
         };
         ensure!(

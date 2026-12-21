@@ -1786,7 +1786,16 @@ async fn the_sweep_recovers_an_event_no_lane_delivered(pool: PgPool) {
     assert_eq!(rows(&pool, true).await, before);
     assert_eq!(fetched(&node).len(), 4);
     let listings = asked(&node, "getSignaturesForAddress");
-    assert_eq!(listings.last().unwrap()[1]["until"], fulfill.signature);
+    let [.., ended, next] = listings.as_slice() else {
+        panic!("two requests for the listing: {listings:?}");
+    };
+    assert_eq!(ended[1]["until"], fulfill.signature);
+    // And for the one entry from where that ended, which is the checkpoint's
+    // own: the listing was read down to the slots already read.
+    assert_eq!(
+        (&next[1]["until"], &next[1]["limit"]),
+        (&Value::Null, &json!(1))
+    );
     assert_eq!(swept(&pool).await.progress["corrections"], 0);
 }
 
@@ -2421,6 +2430,127 @@ async fn a_run_reads_from_the_programs_first_slot_to_the_finalized_one(pool: PgP
     );
     assert_eq!(fetched(&node).last(), Some(&fulfill.signature));
     assert!(logged(&pool, &before.signature).await.is_empty());
+}
+
+/// A checkpoint put back by hand stands on a signature of the log's, in the
+/// slot the log holds it in. That is a lane's reading, and the chain may
+/// have finalized the transaction slots later, among the slots to be read
+/// again. The node ends the listing at that signature wherever the chain has
+/// it, so the run asks on from there and goes by the slot: what the chain
+/// has between the two is read, a transaction no lane delivered included.
+#[sqlx::test(migrations = "../../crates/data-model/migrations")]
+#[ignore = "needs DATABASE_URL"]
+async fn a_checkpoint_on_a_signature_finalized_later_passes_nothing(pool: PgPool) {
+    // README's statement for reading again from one slot on ("Moving the
+    // checkpoint by hand"), as written there but for the slot, bound here.
+    const FROM_ONE_SLOT_ON: &str = "UPDATE raffle_job_state \
+           SET cursor = coalesce( \
+                   (SELECT jsonb_build_object('signature', e.signature, 'slot', e.slot) \
+                      FROM raffle_events e \
+                     WHERE e.slot < $1 \
+                     ORDER BY e.slot DESC LIMIT 1), \
+                   '{}'::jsonb), \
+               finished_at = NULL \
+         WHERE kind = 'signature_sweep'";
+    let create = create(SLOT);
+    // Read on a fork in one slot, finalized three slots on.
+    let (read, landed) = (claim(SLOT + 1), claim(SLOT + 4));
+    // On the chain between the two, and delivered by no lane.
+    let dropped = claim_by(8, SLOT + 2, 22, 1);
+    let newest = claim_by(9, SLOT + 6, 23, 2);
+    let finalized = [&create, &dropped, &landed, &newest];
+    let complete = complete_log(&pool, &finalized).await;
+    deliver(&pool, &[&create, &read, &newest]).await;
+
+    // The checkpoint goes onto the newest transaction the log has from
+    // before the slot to read again: the one a lane read on the fork.
+    let program = pk(PROGRAM);
+    sweep_state::begin(&pool, &program, at(SLOT)).await.unwrap();
+    sqlx::query(FROM_ONE_SLOT_ON)
+        .bind((SLOT + 2) as i64)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        swept(&pool).await.checkpoint,
+        Some(sweep_state::Checkpoint {
+            signature: read.signature.clone(),
+            slot: (SLOT + 1) as i64,
+        })
+    );
+
+    let raffles = follower(PROGRAM);
+    let (das, node) = node(Chain::of(&finalized)).await;
+    let tip = node.lock().unwrap().tip as i64;
+    let report = sweep::run(&pool, &das, &raffles).await.unwrap();
+    assert_eq!(
+        report,
+        Report {
+            from_slot: (SLOT + 2) as i64,
+            through_slot: Some(tip),
+            tip,
+            signatures: 3,
+            fetched: 3,
+            unchanged: 1,
+            recovered: 1,
+            events_recovered: 1,
+            replaced: 1,
+            events_deleted: 1,
+            events_restored: 1,
+            ..Report::default()
+        }
+    );
+    assert_eq!(
+        fetched(&node),
+        [
+            dropped.signature.clone(),
+            landed.signature.clone(),
+            newest.signature.clone()
+        ]
+    );
+    assert_eq!(
+        logged(&pool, &dropped.signature).await,
+        [(0, "EntriesClaimed".to_string(), (SLOT + 2) as i64)]
+    );
+    assert_eq!(
+        logged(&pool, &landed.signature).await,
+        [(0, "EntriesClaimed".to_string(), (SLOT + 4) as i64)]
+    );
+
+    // The node ended the listing at the checkpoint's signature, in the slot
+    // the chain has it in. The run asked for the one entry from there on,
+    // found it above the slots already read, and read on without it.
+    let listings: Vec<(Value, Value, Value)> = asked(&node, "getSignaturesForAddress")
+        .iter()
+        .map(|params| {
+            let options = &params[1];
+            (
+                options["before"].clone(),
+                options["until"].clone(),
+                options["limit"].clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        listings,
+        [
+            (Value::Null, json!(read.signature), json!(1_000)),
+            (json!(newest.signature), json!(read.signature), json!(1_000)),
+            (json!(newest.signature), Value::Null, json!(1)),
+            (json!(landed.signature), Value::Null, json!(1_000)),
+        ]
+    );
+
+    assert_eq!(
+        swept(&pool).await.checkpoint,
+        Some(sweep_state::Checkpoint {
+            signature: newest.signature.clone(),
+            slot: (SLOT + 6) as i64,
+        })
+    );
+    assert!(to_ask_after(&pool).await.is_empty());
+    raffles::drain(&pool).await;
+    assert_eq!(rows(&pool, false).await, complete);
 }
 
 /// An event is dated by the chain: its transaction's own block time, the

@@ -665,12 +665,12 @@ refused on every other.
 transactions from before step 4 were never delivered. The signature sweep
 (PIG-120) is what brings them in: it starts with the ingester of step 3, its
 first run reads from `deploy_slot`, and it takes the program's finalized
-history 250 transactions a run, oldest first. So a raffle created too early is
-in the log once the sweep has reached it, minutes later than a lane would have
-had it, and until then every later event of it waits for its create. What the
-sweep cannot bring is a history the node's `getSignaturesForAddress` no longer
-lists: reading the program from an archive is `backfill-raffles`' job
-(PIG-159), which is still to come.
+history about 250 transactions a run, oldest first. So a raffle created too
+early is in the log once the sweep has reached it, minutes later than a lane
+would have had it, and until then every later event of it waits for its
+create. What the sweep cannot bring is a history the node's
+`getSignaturesForAddress` no longer lists: reading the program from an archive
+is `backfill-raffles`' job (PIG-159), which is still to come.
 
 ## Data model
 
@@ -2218,7 +2218,10 @@ signatures every `RAFFLES_SWEEP_INTERVAL_SECS` (600):
   once a slot's last transaction is settled, never inside a slot and never
   back, so nothing depends on the order of a slot's transactions in the
   listing. A run reads the cluster's finalized slot first and takes up nothing
-  the listing has above it. The first run starts at `deploy_slot`.
+  the listing has above it. The first run starts at `deploy_slot`. The slot is
+  what a run goes by, and the signature only tells the node where it may end
+  the listing: a listing that ended there is asked on for its next entry, and
+  read on from it unless that one is in a slot already read.
 - **Nothing is skipped.** A transaction the node does not serve, an answer
   without its meta or its inner instructions, or with an instruction that
   cannot be read whole (no program, an account or data the answer does not
@@ -2239,23 +2242,27 @@ signatures every `RAFFLES_SWEEP_INTERVAL_SECS` (600):
   transaction that stays unreadable for days holds up the slots ahead of it
   and nothing else. (What the log holds above the checkpoint is left for a
   run that has the whole listing of those slots.)
-- **A run is bounded**: 250 transactions fetched, the listing's oldest first
-  and never cut inside a slot, and then, from what is left of the 250, the ones
-  it asks after by name. One that leaves signatures of either kind behind says
+- **A run is bounded**: about 250 transactions fetched, the listing's oldest
+  first, and then, from what is left of the 250, the ones it asks after by
+  name. Two things take a run past that number. A slot's transactions are
+  never split between two runs, because the checkpoint can only stand between
+  two slots: the slot the 250th is in is read to its end, however many it
+  holds. And the asking by name has a tenth of the budget whatever the listing
+  took (25, so 275 and the rest of that slot), or a backlog of the listing
+  would leave a signature the sweep already owes an answer on in the log for
+  as long as it lasts. A run that leaves signatures of either kind behind says
   `behind` and is due again on the schedule's next pass, after the other jobs
   had their turn, so a backlog — the first run on a program with a history — is
   read in turns. What it did not get to ask after keeps its place on the list,
-  untouched. The asking by name has a tenth of the budget whatever the listing
-  took (25, so a run can reach 275), or a backlog of the listing would leave a
-  signature the sweep already owes an answer on in the log for as long as it
-  lasts. And it goes in turns: the signatures no run has fetched yet, oldest
-  slot first, then the ones fetched for nothing, longest ago first
-  (`raffle_sweep_pending.asked_at`), so the ones a node gives no last word on
-  cannot take every run's budget ahead of the rest. One the run fails on (an
-  answer it cannot read) goes to the back the same way before the run ends, or
-  every run would begin with it and end on it. (A run that spent its
-  budget and got a last word on none of what it fetched is not due at once: it
-  would go round the same list for nothing, so it waits for the interval.)
+  untouched. The asking by name goes in turns: the signatures no run has
+  fetched yet, oldest slot first, then the ones fetched for nothing, longest
+  ago first (`raffle_sweep_pending.asked_at`), so the ones a node gives no
+  last word on cannot take every run's budget ahead of the rest. One the run
+  fails on (an answer it cannot read) goes to the back the same way before the
+  run ends, or every run would begin with it and end on it. (A run that spent
+  its budget and got a last word on none of what it fetched is not due at
+  once: it would go round the same list for nothing, so it waits for the
+  interval.)
   The block reads are on top of the budget: two requests for each slot a
   signature the node neither knows nor serves is held in, so never more than
   two for each transaction fetched by name, and none on a chain that dropped
@@ -2307,8 +2314,8 @@ transactions an older decoder read short — put the checkpoint back, with the
 ingester stopped (a run under way writes its own checkpoint over yours):
 
 ```sql
--- From the program's first slot: everything is read again, 250 a run, and
--- what the log already has in full changes nothing.
+-- From the program's first slot: everything is read again, about 250 a run,
+-- and what the log already has in full changes nothing.
 UPDATE raffle_job_state
    SET cursor = '{}'::jsonb, finished_at = NULL
  WHERE kind = 'signature_sweep';
@@ -2331,6 +2338,13 @@ is a table of its own (`raffle_sweep_pending`) and stays as it is: it names
 signatures that may lie behind wherever the checkpoint is put, so leave it
 alone. A cursor has both `signature` and `slot` or neither; half a checkpoint
 is an error the next run reports.
+
+The second statement takes the signature and its slot from the log, and that
+can be a lane's reading of a transaction from a fork, slots before the chain
+finalized it. The next run reads from the slot after the checkpoint's all the
+same: it does not take the signature for the place the listing reached (the
+checkpoint, above), so what the chain has between the two is read too, at the
+price of one more request.
 
 **After a rollback past the sweep.** The rebuild of a release from before the
 sweep never lowers an address's `applied_slot`: it keeps the greater of the
@@ -3148,9 +3162,10 @@ finalized slot; `no_last_word`, `to_ask_after` and `to_refold` all 0, since a
 run is `done` with signatures still to ask after and with addresses its
 corrections left for the rebuild; and `corrections` 0, or each one accounted
 for. Read it over several runs with no deploy among them: while two ingesters
-overlap, the row carries the counters of whichever finished last. After the
-cutover, `recovered` in that row is the webhook lane's loss for the program,
-measured run by run.
+overlap, the row is the run's that began last, and a run that began before it
+leaves its counters in its own log line and not there. After the cutover,
+`recovered` in that row is the webhook lane's loss for the program, measured
+run by run.
 
 Cutover is then `INGEST_TRANSPORTS=webhook`, with no code change. Expect
 `ownership_dirty` to rise *after* the cutover rather than during the dual run
