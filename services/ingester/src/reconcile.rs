@@ -1042,8 +1042,8 @@ async fn settle_burn(
 ///   always a refusal: "Block not available for slot", "Node is behind by N
 ///   slots" and their like are the node describing itself, not the request.
 ///   [`DasError::is_final`] holds the codes.
-/// - **The database failed mid-walk.** Chosen, not obvious: the walk writes
-///   one transaction per event, so a failure can be confined to one of them —
+/// - **The database failed mid-walk.** Chosen, not obvious: the walk commits
+///   each transaction it replays, so a failure can be confined to one of them —
 ///   a pool timeout, a serialization failure — and the state write that
 ///   follows a walk would then go through and close the question. The events
 ///   the decoder produces satisfy the schema's checks by construction, so a
@@ -1071,7 +1071,10 @@ fn inconclusive(error: &anyhow::Error) -> bool {
 /// The floor's own slot is walked too, except for what is on record of it. An
 /// asset can be listed and bought in one slot, and with only the listing
 /// recorded a walk that stopped short of that slot would never find the
-/// purchase: the timeline would end on the marketplace, sweep after sweep.
+/// purchase: the timeline would end on the marketplace, sweep after sweep. Of a
+/// transaction either all is on record that was read of it, or nothing
+/// (`Pipeline::write`); what the decoder of the day could not read of one is
+/// `backfill-activity`'s to add.
 ///
 /// Shared by every caller that needs to rebuild a timeline: the scheduled
 /// sweep and the tip probe. There is exactly one implementation on purpose — a
@@ -1120,9 +1123,8 @@ pub(crate) async fn recover_asset(
             // Asked first, so that an asset that stays in the backlog does not
             // cost a `getTransaction` a sweep to learn what is known of it.
             if info.slot == floor {
-                let known = [asset.id];
                 let on_record =
-                    activity::stored_for_signature(pool, &known, &info.signature).await?;
+                    activity::stored_for_signature(pool, asset.id, &info.signature).await?;
                 if !on_record.is_empty() {
                     continue;
                 }

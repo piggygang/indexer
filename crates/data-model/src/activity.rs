@@ -340,6 +340,19 @@ pub async fn record(
     Ok(applied)
 }
 
+/// Makes every other writer of this asset wait until `tx` is over.
+///
+/// [`record`] does so by itself. A writer that first holds its reading of a
+/// transaction against the stored one ([`contradicts`]) does it before it
+/// looks, or another could store a different reading in between.
+pub async fn lock(tx: &mut Transaction<'_, Postgres>, asset_id: i64) -> sqlx::Result<()> {
+    sqlx::query("SELECT 1 FROM assets WHERE id = $1 FOR UPDATE")
+        .bind(asset_id)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
 /// A stored event, reduced to what identifies it inside its transaction.
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
 pub struct StoredEvent {
@@ -350,19 +363,18 @@ pub struct StoredEvent {
     pub to_owner: Option<String>,
 }
 
-/// What is stored for these assets under one signature — the live and
-/// reconcile paths' half of [`contradicts`], asked once per transaction.
+/// What is stored for one asset under one signature — the live and reconcile
+/// paths' half of [`contradicts`].
 pub async fn stored_for_signature<'e>(
     exec: impl PgExecutor<'e>,
-    asset_ids: &[i64],
+    asset_id: i64,
     signature: &str,
 ) -> sqlx::Result<Vec<StoredEvent>> {
     sqlx::query_as(
         "SELECT asset_id, signature, seq, kind, to_owner FROM activity \
-          WHERE asset_id = ANY($1::bigint[]) AND signature = $2 \
-          ORDER BY asset_id, seq",
+          WHERE asset_id = $1 AND signature = $2 ORDER BY seq",
     )
-    .bind(asset_ids)
+    .bind(asset_id)
     .bind(signature)
     .fetch_all(exec)
     .await
@@ -563,10 +575,7 @@ pub async fn reset_for_reclassify(
 ) -> sqlx::Result<Vec<String>> {
     // The asset first, as in [`record`]: an event the live pipeline is just
     // writing is then either committed and seen below, or waits for this.
-    sqlx::query("SELECT 1 FROM assets WHERE id = $1 FOR UPDATE")
-        .bind(asset_id)
-        .execute(&mut **tx)
-        .await?;
+    lock(tx, asset_id).await?;
     sqlx::query("DELETE FROM ownership_history WHERE asset_id = $1")
         .bind(asset_id)
         .execute(&mut **tx)

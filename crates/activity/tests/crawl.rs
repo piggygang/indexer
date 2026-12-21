@@ -276,6 +276,28 @@ fn history(mint: &str, ata_a: &str, ata_b: &str, a: &str, b: &str, venue: &str) 
     (mint_tx.value(), sale_tx.value())
 }
 
+/// Until a statement in this test's own database waits for a lock.
+async fn until_waiting(pool: &PgPool) {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let waiting: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                WHERE datname = current_database() AND wait_event_type = 'Lock')",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        if waiting {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "nobody came to wait"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
 async fn run(pool: &PgPool, das: &DasClient, venues: &Venues) -> indexer_activity::Report {
     indexer_activity::run(pool, das, venues, &Options::default(), |_| {})
         .await
@@ -411,6 +433,16 @@ async fn a_recrawl_does_not_write_a_new_reading_over_an_older_one(pool: PgPool) 
         .fetch_one(&pool)
         .await
         .unwrap();
+    let block_time = sqlx::types::chrono::DateTime::from_timestamp(1_700_000_300, 0).unwrap();
+    let known = activity::CrawledSignature {
+        signature: sig(5),
+        slot: 300,
+        block_time: Some(block_time),
+        failed: false,
+    };
+    activity::record_signatures(&pool, asset_id, &[known])
+        .await
+        .unwrap();
     let mut tx = pool.begin().await.unwrap();
     activity::record(
         &mut tx,
@@ -420,7 +452,7 @@ async fn a_recrawl_does_not_write_a_new_reading_over_an_older_one(pool: PgPool) 
             signature: &sig(5),
             seq: 0,
             slot: 300,
-            block_time: sqlx::types::chrono::DateTime::from_timestamp(1_700_000_300, 0).unwrap(),
+            block_time,
             kind: EventKind::Burn,
             from_owner: Some(&holder),
             to_owner: None,
@@ -432,7 +464,6 @@ async fn a_recrawl_does_not_write_a_new_reading_over_an_older_one(pool: PgPool) 
     )
     .await
     .unwrap();
-    tx.commit().await.unwrap();
 
     let round_trip_and_burn = Tx {
         signature: sig(5),
@@ -477,8 +508,12 @@ async fn a_recrawl_does_not_write_a_new_reading_over_an_older_one(pool: PgPool) 
         .unwrap()
     };
 
-    // A plain re-crawl: nothing of the new reading is written, and it says so.
-    let report = run(&pool, &das, &venues).await;
+    // A plain re-crawl: nothing of the new reading is written, and it says so,
+    // even where the live pipeline is still writing the old one.
+    let (report, ()) = tokio::join!(run(&pool, &das, &venues), async {
+        until_waiting(&pool).await;
+        tx.commit().await.unwrap();
+    });
     let totals = report.totals();
     assert_eq!(totals.contradicted, 3, "{totals:?}");
     assert_eq!(totals.events, 0);

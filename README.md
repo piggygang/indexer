@@ -1562,10 +1562,11 @@ slot.
 `price_lamports` is **what the buyer's wallet actually paid**: their lamport
 outflow, less their transaction fee, less the rent they funded into token
 accounts. Rent is the whole difficulty — a sale moves price, fee and account
-rent through the same balances. Whose rent it is comes from the instruction that
-paid it, because it need not be the wallet that pays the fee (PIG-187): a sponsor
-can sign and leave the buyer to open their own account, and a bid's escrow can
-open the bidder's. The rent in an account that is closed goes to whoever
+rent through the same balances. Whose rent it is comes from the instructions that
+paid it, and is whoever paid the most into the account, because it need not be
+the wallet that pays the fee (PIG-187): a sponsor can sign and leave the buyer to
+open their own account, and a bid's escrow can open the bidder's. The rent in an
+account that is closed goes to whoever
 `closeAccount` names, and makes the NFT no cheaper for them. Checked against
 Helius's own parser on 25 sales it can price, 19 match to the lamport. The six that differ are Magic Eden
 charging a taker fee or royalty *on top* of the list price (+0.3% to +7.5%), so
@@ -1854,13 +1855,14 @@ one owner: `backfill-activity --address <mint> --reclassify`, which replaces an
 asset's rows as a set and prices what it re-inserts. The live path, every
 recovery walk and the crawl itself all go through the same rule.
 
-The limit of that rule: it is a check followed by a write, not one statement.
-Two writers running *different* decoders that reach the same transaction at the
-same moment — the overlap of a rolling deploy, a rollback — can still leave a
-mixture, because the unique key deduplicates rows, not readings. Closing that
-would mean writing a signature's events for an asset in one transaction under
-the asset lock, which the writer contract describes and the pipeline has never
-done (it commits per event).
+The comparison and all the events are one Postgres transaction under the asset's
+lock (PIG-187). Two writers running *different* decoders that reach the same
+transaction at the same moment — the overlap of a rolling deploy, a rollback, a
+crawl beside the live pipeline — therefore take turns, and the second is held
+against what the first has stored. And a process that ends between two events of
+an asset leaves neither. The pipeline used to commit each on its own, and unless
+the transport delivered the transaction again, the second was lost: a recovery
+walk does not read one again that something of is on record.
 
 **Metaplex Core has no token balances, so its moves are read from the
 instruction.** A Core asset instruction opens with `(asset, collection)`, and the
@@ -2262,8 +2264,8 @@ three things:
   slot not reached (-32016), long-term storage unreachable (-32019). The client
   now keeps the code, and `DasError::is_final` holds the list. An unsupported
   transaction version is -32015, and final;
-- the database failed under the walk. It writes one transaction per event, so a
-  failure can be confined to one of them and the state write after it would
+- the database failed under the walk. It commits each transaction it replays, so
+  a failure can be confined to one of them and the state write after it would
   still go through.
 
 Nothing final has been learned about the asset in any of these, and marking it
@@ -2477,7 +2479,9 @@ is **the asset's own `last_activity_slot`**: "walk back to the last event we
 already recorded for it". The floor's own slot is walked as well, except for the
 transactions something of is on record (PIG-187): a pig can be listed and bought
 in one slot, and with only the listing recorded, a walk that stopped short of
-that slot would leave it with the marketplace, sweep after sweep.
+that slot would leave it with the marketplace, sweep after sweep. Of those
+nothing is missing that the decoder of the day could read, because what a
+transaction says of an asset is stored whole or not at all.
 
 It used to be the *stream cursor*, and that made the whole tier a no-op. The
 on-connect sweep passes the pre-restart cursor, which is correct — but the

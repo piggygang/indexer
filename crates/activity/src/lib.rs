@@ -485,6 +485,9 @@ async fn write_asset(
 
     let mut dirty = false;
     let mut tx = pool.begin().await?;
+    // First of all, so that what is stored is still what is stored when the
+    // events are written.
+    activity::lock(&mut tx, asset.id).await?;
     if options.reclassify {
         // Without a block time a transaction's events cannot be written, and
         // so nothing would take the place of the ones that are.

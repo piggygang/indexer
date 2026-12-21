@@ -153,8 +153,8 @@ pub struct Decoded {
     /// token account is a lamport movement like any other, and counting it
     /// would report a 1.95 SOL sale as 1.952.
     pub token_accounts: Vec<String>,
-    /// Account → who first paid lamports into it here, as the instruction that
-    /// moved them states. For a token account opened here that is whose rent
+    /// Account → who paid the most lamports into it here, as the instructions
+    /// that moved them state. For a token account opened here that is whose rent
     /// is in it, and it need not be the fee payer: a marketplace that sponsors
     /// the fee leaves the rest to the buyer.
     pub funded_by: BTreeMap<String, String>,
@@ -236,6 +236,8 @@ pub fn decode_json(payload: &Value, ctx: &DecodeContext) -> Decoded {
     let mut seq_by_address: BTreeMap<String, i16> = BTreeMap::new();
     let mut core_seen = BTreeSet::new();
     let mut ledger = Ledger::new(&pre, &post, ctx);
+    // Who paid the most into each account so far, and how much that was.
+    let mut funders: BTreeMap<&str, (&str, u64)> = BTreeMap::new();
 
     for instruction in flatten_instructions(message, meta) {
         if let Some(program_id) = instruction.get("programId").and_then(Value::as_str) {
@@ -296,11 +298,11 @@ pub fn decode_json(payload: &Value, ctx: &DecodeContext) -> Decoded {
         let Some(info) = parsed.get("info") else {
             continue;
         };
-        if let Some((account, payer)) = funded_account(name, info) {
-            decoded
-                .funded_by
-                .entry(account.to_string())
-                .or_insert_with(|| payer.to_string());
+        if let Some((account, payer, lamports)) = funded_account(name, info) {
+            let most = funders.entry(account).or_insert((payer, lamports));
+            if lamports > most.1 {
+                *most = (payer, lamports);
+            }
         }
         if let Some((account, receiver)) = closed_account(name, info) {
             decoded
@@ -337,6 +339,10 @@ pub fn decode_json(payload: &Value, ctx: &DecodeContext) -> Decoded {
         );
     }
 
+    decoded.funded_by = funders
+        .into_iter()
+        .map(|(account, (payer, _))| (account.to_string(), payer.to_string()))
+        .collect();
     decoded
 }
 
@@ -642,23 +648,32 @@ fn opened_account<'a>(name: &str, info: &'a Value) -> Option<(&'a str, &'a str)>
     ))
 }
 
-/// The account an instruction pays lamports into, and who pays.
+/// The account an instruction pays lamports into, who pays, and how many.
 ///
 /// A token account is opened by the Associated Token Account program's
 /// `create`/`createIdempotent`, by the System program's `createAccount*`, or by
 /// a plain System `transfer` to an address that is then made a token account.
 /// All of them name the `source`. The token program has a `transfer` too, of
 /// tokens: only the System program's states `lamports`.
-fn funded_account<'a>(name: &str, info: &'a Value) -> Option<(&'a str, &'a str)> {
+///
+/// `create` states no amount and counts as the least: what it pays, it pays by
+/// a call of its own to the System program, out of the same wallet. A stated
+/// zero is no payment at all, and the System program takes those too.
+fn funded_account<'a>(name: &str, info: &'a Value) -> Option<(&'a str, &'a str, u64)> {
+    let lamports = info.get("lamports").and_then(Value::as_u64);
     let account = match name {
         "create" | "createIdempotent" => "account",
         "createAccount" | "createAccountWithSeed" => "newAccount",
-        "transfer" if info.get("lamports").is_some() => "destination",
+        "transfer" if lamports.is_some() => "destination",
         _ => return None,
     };
+    if lamports == Some(0) {
+        return None;
+    }
     Some((
         info.get(account).and_then(Value::as_str)?,
         info.get("source").and_then(Value::as_str)?,
+        lamports.unwrap_or(0),
     ))
 }
 
@@ -1433,10 +1448,54 @@ mod tests {
                     "transfer",
                     json!({"destination": pk(22), "source": buyer, "lamports": 2_039_280}),
                 ),
-                // Topped up by somebody else, it is still the buyer's rent.
+                // Topped up by somebody else, it is still the buyer's rent, and
+                // so it is where somebody else's lamport came first.
                 system(
                     "transfer",
                     json!({"destination": pk(22), "source": sponsor, "lamports": 1}),
+                ),
+                system(
+                    "transfer",
+                    json!({"destination": pk(26), "source": sponsor, "lamports": 1}),
+                ),
+                system(
+                    "transfer",
+                    json!({"destination": pk(26), "source": buyer, "lamports": 2_039_279}),
+                ),
+                // The System program moves nothing as readily, and that pays
+                // for nothing: not for this account, and not for one that is
+                // opened empty.
+                system(
+                    "transfer",
+                    json!({"destination": pk(27), "source": sponsor, "lamports": 0}),
+                ),
+                json!({
+                    "program": "spl-associated-token-account",
+                    "programId": pk(91),
+                    "parsed": {"type": "create",
+                               "info": {"account": pk(27), "source": buyer, "wallet": buyer}},
+                }),
+                // Nor does whoever asks for an account that is there already,
+                // or for one that somebody has paid for.
+                json!({
+                    "program": "spl-associated-token-account",
+                    "programId": pk(91),
+                    "parsed": {"type": "createIdempotent",
+                               "info": {"account": pk(27), "source": sponsor, "wallet": buyer}},
+                }),
+                system(
+                    "transfer",
+                    json!({"destination": pk(29), "source": sponsor, "lamports": 2_039_280}),
+                ),
+                json!({
+                    "program": "spl-associated-token-account",
+                    "programId": pk(91),
+                    "parsed": {"type": "create",
+                               "info": {"account": pk(29), "source": buyer, "wallet": buyer}},
+                }),
+                system(
+                    "createAccount",
+                    json!({"newAccount": pk(28), "source": sponsor, "lamports": 0}),
                 ),
                 spl(
                     "transfer",
@@ -1466,8 +1525,11 @@ mod tests {
             BTreeMap::from([
                 (pk(20), buyer.clone()),
                 (pk(21), escrow),
-                (pk(22), buyer),
-                (pk(25), sponsor),
+                (pk(22), buyer.clone()),
+                (pk(25), sponsor.clone()),
+                (pk(26), buyer.clone()),
+                (pk(27), buyer),
+                (pk(29), sponsor),
             ])
         );
     }

@@ -1,7 +1,8 @@
 //! Applying decoded events to the database.
 //!
 //! One transaction per (signature × asset), because the writer contract asks
-//! for it and because holding exactly one asset lock at a time makes
+//! for it, because a walk takes a signature something of is on record for one
+//! that all of is, and because holding exactly one asset lock at a time makes
 //! asset↔asset deadlock structurally impossible.
 //!
 //! A pipeline that follows the raffles program (PIG-149) also reads every
@@ -22,7 +23,7 @@ use indexer_data_model::assets;
 use indexer_data_model::rarity;
 use indexer_data_model::types::EventKind;
 use indexer_data_model::PgPool;
-use indexer_ingest::decode::{self, CoreTouch, DecodeContext, DecodedKind};
+use indexer_ingest::decode::{self, CoreTouch, DecodeContext, DecodedKind, TokenEvent};
 use indexer_ingest::TransactionUpdate;
 use indexer_raffles::{projection, Decoded};
 use serde_json::{json, Value};
@@ -241,7 +242,7 @@ impl Pipeline {
     }
 
     /// The NFT ownership path: what this pipeline did before it followed the
-    /// raffles program, unchanged.
+    /// raffles program.
     async fn handle_ownership(
         &self,
         update: &TransactionUpdate,
@@ -273,28 +274,36 @@ impl Pipeline {
         // exactly that.
         let classified: BTreeSet<&str> =
             decoded.events.iter().map(|e| e.address.as_str()).collect();
-        let mut core_events: Vec<(String, DecodedKind, Option<String>, Option<String>)> =
-            Vec::new();
+        let mut core_events: Vec<TokenEvent> = Vec::new();
         for touch in &decoded.core {
             let decided = classified.contains(touch.asset.as_str());
             match self.resolve_core(touch, slot, decided).await {
-                Ok(Some(event)) => {
+                Ok(Some((address, kind, from_owner, to_owner))) => {
                     outcome.hydrated += 1;
-                    core_events.push(event);
+                    core_events.push(TokenEvent {
+                        address,
+                        kind,
+                        from_owner,
+                        to_owner,
+                        seq: 0,
+                        instruction: "core".to_string(),
+                    });
                 }
                 Ok(None) => {}
                 Err(error) => log::warn!("core resolve {}: {error:#}", touch.asset),
             }
         }
 
-        let mut wanted: BTreeSet<String> =
-            decoded.events.iter().map(|e| e.address.clone()).collect();
-        wanted.extend(core_events.iter().map(|(address, ..)| address.clone()));
-        if wanted.is_empty() {
+        // What this transaction says of each asset, in the order it says it.
+        let mut readings: BTreeMap<&str, Vec<&TokenEvent>> = BTreeMap::new();
+        for event in decoded.events.iter().chain(&core_events) {
+            readings.entry(&event.address).or_default().push(event);
+        }
+        if readings.is_empty() {
             return Ok(outcome);
         }
 
-        let addresses: Vec<String> = wanted.into_iter().collect();
+        let addresses: Vec<String> = readings.keys().map(|a| a.to_string()).collect();
         let known: BTreeMap<String, AssetRef> = activity::assets_by_address(&self.pool, &addresses)
             .await?
             .into_iter()
@@ -317,66 +326,19 @@ impl Pipeline {
             return Ok(outcome);
         };
 
-        // A transaction can reach this point twice — a redelivery, a recovery
-        // walk, another asset's walk through a transaction they share — and
-        // not always under the decoder that stored it the first time. Where
-        // the two readings disagree, nothing of the new one is written for
-        // that asset: see `activity::contradicts` for what the alternative
-        // does to a timeline.
-        let contradicted = self
-            .contradicted(update, &decoded.events, &core_events, &known)
-            .await?;
-
-        for event in &decoded.events {
-            let Some(asset) = known.get(&event.address) else {
-                outcome.untracked += 1;
-                continue;
-            };
-            if contradicted.contains(&asset.id) {
-                outcome.contradicted += 1;
-                continue;
-            }
-            let mut event_details = details.clone();
-            event_details["instruction"] = json!(event.instruction);
-            outcome.add(
-                self.apply(
-                    asset,
-                    &update.signature,
-                    event.seq,
-                    slot,
-                    block_time,
-                    kind_of(event.kind),
-                    event.from_owner.as_deref(),
-                    event.to_owner.as_deref(),
-                    &event_details,
-                    source,
-                )
-                .await?,
-            );
-        }
-
-        for (address, kind, from, to) in &core_events {
+        for (address, reading) in readings {
             let Some(asset) = known.get(address) else {
-                outcome.untracked += 1;
+                outcome.untracked += reading.len() as u64;
                 continue;
             };
-            if contradicted.contains(&asset.id) {
-                outcome.contradicted += 1;
-                continue;
-            }
-            let mut event_details = details.clone();
-            event_details["instruction"] = json!("core");
             outcome.add(
-                self.apply(
+                self.write(
                     asset,
                     &update.signature,
-                    0,
                     slot,
                     block_time,
-                    kind_of(*kind),
-                    from.as_deref(),
-                    to.as_deref(),
-                    &event_details,
+                    &reading,
+                    &details,
                     source,
                 )
                 .await?,
@@ -514,117 +476,95 @@ impl Pipeline {
         }
     }
 
-    /// The assets for which this decoding contradicts what is already stored
-    /// under the same signature.
+    /// Writes what one transaction says of one asset: all of it, or nothing.
     ///
-    /// One query per transaction, and only for assets that already have rows
-    /// under it is there anything to compare — a first delivery compares
-    /// nothing.
-    async fn contradicted(
-        &self,
-        update: &TransactionUpdate,
-        events: &[decode::TokenEvent],
-        core_events: &[(String, DecodedKind, Option<String>, Option<String>)],
-        known: &BTreeMap<String, AssetRef>,
-    ) -> anyhow::Result<BTreeSet<i64>> {
-        let ids: Vec<i64> = known.values().map(|asset| asset.id).collect();
-        let stored = activity::stored_for_signature(&self.pool, &ids, &update.signature).await?;
-        if stored.is_empty() {
-            return Ok(BTreeSet::new());
-        }
-
-        let mut out = BTreeSet::new();
-        for asset in known.values() {
-            let rows: Vec<&activity::StoredEvent> = stored
-                .iter()
-                .filter(|row| row.asset_id == asset.id)
-                .collect();
-            if rows.is_empty() {
-                continue;
-            }
-            // Exactly what the two loops in `handle_as` would write for it.
-            let reading: Vec<(i16, EventKind, Option<&str>)> = events
-                .iter()
-                .filter(|event| event.address == asset.address)
-                .map(|event| (event.seq, kind_of(event.kind), event.to_owner.as_deref()))
-                .chain(
-                    core_events
-                        .iter()
-                        .filter(|(address, ..)| *address == asset.address)
-                        .map(|(_, kind, _, to)| (0, kind_of(*kind), to.as_deref())),
-                )
-                .collect();
-            // Nothing decoded for it is nothing to write, whatever is stored:
-            // a pre-2022 transfer the crawl could name owners for, and this
-            // path cannot, is not a disagreement worth a line in the log.
-            if reading.is_empty() {
-                continue;
-            }
-            if activity::contradicts(&rows, &reading) {
-                log::warn!(
-                    "{}/{}: stored under another reading of this transaction ({} row(s) on \
-                     record, {} event(s) decoded now); nothing written — \
-                     `backfill-activity --address {} --reclassify` re-derives it",
-                    update.signature,
-                    asset.address,
-                    rows.len(),
-                    reading.len(),
-                    asset.address,
-                );
-                out.insert(asset.id);
-            }
-        }
-        Ok(out)
-    }
-
-    /// One asset, one transaction. Retries once on a commit-time conflict —
-    /// the exclusion constraint is deferred, so a genuine overlap only
-    /// surfaces at `commit()` and would otherwise look like a transport fault.
+    /// A transaction can hold two events of an asset, and the process can end
+    /// between them. With the first one stored alone the second would be lost:
+    /// a recovery walk does not read a transaction again that something of is
+    /// on record (`reconcile::recover_asset`).
+    ///
+    /// And it can reach this point twice — a redelivery, a recovery walk,
+    /// another asset's walk through a transaction they share — and not always
+    /// under the decoder that stored it the first time. Where the two readings
+    /// disagree, nothing of the new one is written: see
+    /// [`activity::contradicts`] for what the alternative does to a timeline.
+    /// It is asked under the lock the events are written under, so of two
+    /// decoders at one transaction, as in a rolling deploy, the second is held
+    /// against what the first has stored.
+    ///
+    /// Retries once on a commit-time conflict — the exclusion constraint is
+    /// deferred, so a genuine overlap only surfaces at `commit()` and would
+    /// otherwise look like a transport fault.
     #[allow(clippy::too_many_arguments)]
-    async fn apply(
+    async fn write(
         &self,
         asset: &AssetRef,
         signature: &str,
-        seq: i16,
         slot: i64,
         block_time: DateTime<Utc>,
-        kind: EventKind,
-        from_owner: Option<&str>,
-        to_owner: Option<&str>,
+        reading: &[&TokenEvent],
         details: &Value,
         source: &str,
     ) -> anyhow::Result<Outcome> {
-        let event = LiveEvent {
-            asset_id: asset.id,
-            collection_id: asset.collection_id,
-            signature,
-            seq,
-            slot,
-            block_time,
-            kind,
-            from_owner,
-            to_owner,
-            // The live path never prices a sale: it has no venue registry and
-            // no reason to re-read a transaction. It records an honest
-            // transfer and hands the program ids to ALG-622 in `details`.
-            price_lamports: None,
-            marketplace: None,
-            details: Some(details),
-            source,
-        };
+        let decoded: Vec<(i16, EventKind, Option<&str>)> = reading
+            .iter()
+            .map(|event| (event.seq, kind_of(event.kind), event.to_owner.as_deref()))
+            .collect();
 
         for attempt in 0..2 {
             let mut tx = self.pool.begin().await?;
-            let applied = activity::record(&mut tx, &event).await?;
+            activity::lock(&mut tx, asset.id).await?;
+            let stored = activity::stored_for_signature(&mut *tx, asset.id, signature).await?;
+            if activity::contradicts(&stored.iter().collect::<Vec<_>>(), &decoded) {
+                log::warn!(
+                    "{signature}/{}: stored under another reading of this transaction ({} row(s) \
+                     on record, {} event(s) decoded now); nothing written — \
+                     `backfill-activity --address {} --reclassify` re-derives it",
+                    asset.address,
+                    stored.len(),
+                    reading.len(),
+                    asset.address,
+                );
+                return Ok(Outcome {
+                    contradicted: reading.len() as u64,
+                    ..Outcome::default()
+                });
+            }
+
+            let mut outcome = Outcome::default();
+            for event in reading {
+                let mut details = details.clone();
+                details["instruction"] = json!(event.instruction);
+                let applied = activity::record(
+                    &mut tx,
+                    &LiveEvent {
+                        asset_id: asset.id,
+                        collection_id: asset.collection_id,
+                        signature,
+                        seq: event.seq,
+                        slot,
+                        block_time,
+                        kind: kind_of(event.kind),
+                        from_owner: event.from_owner.as_deref(),
+                        to_owner: event.to_owner.as_deref(),
+                        // The live path never prices a sale: it has no venue
+                        // registry and no reason to re-read a transaction. It
+                        // records an honest transfer and hands the program ids
+                        // to ALG-622 in `details`.
+                        price_lamports: None,
+                        marketplace: None,
+                        details: Some(&details),
+                        source,
+                    },
+                )
+                .await?;
+                outcome.recorded += u64::from(!applied.is_redelivery());
+                outcome.redelivered += u64::from(applied.is_redelivery());
+                outcome.dirty += u64::from(applied.dirty);
+            }
+
             match tx.commit().await {
-                Ok(()) => {
-                    return Ok(Outcome {
-                        recorded: u64::from(!applied.is_redelivery()),
-                        redelivered: u64::from(applied.is_redelivery()),
-                        dirty: u64::from(applied.dirty),
-                        ..Outcome::default()
-                    })
-                }
+                Ok(()) => return Ok(outcome),
                 Err(error) if attempt == 0 && activity::is_retryable_conflict(&error) => {
                     log::warn!("{signature}/{}: retrying after {error}", asset.address);
                 }

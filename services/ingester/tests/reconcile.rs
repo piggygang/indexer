@@ -1002,6 +1002,107 @@ async fn a_purchase_in_the_slot_of_a_recorded_listing_is_recovered(pool: PgPool)
     assert_eq!(activity::drifted_count(&pool).await.unwrap(), 0);
 }
 
+/// Two moves in one transaction: into an account the marketplace opens for the
+/// asset, and out of it to the buyer.
+fn sale_through_escrow_tx(mint: &str, seller: &str, escrow: &str, buyer: &str, slot: i64) -> Value {
+    let (from, passing, to) = (pk(60), pk(61), pk(62));
+    let spl = |name: &str, info: Value| {
+        json!({"program": "spl-token", "programId": pk(90),
+               "parsed": {"type": name, "info": info}})
+    };
+    let balance = |index: u64, owner: &str| {
+        json!([{
+            "accountIndex": index, "mint": mint, "owner": owner,
+            "uiTokenAmount": {"amount": "1", "decimals": 0},
+        }])
+    };
+    json!({
+        "slot": slot,
+        "transaction": {"message": {
+            "accountKeys": [{"pubkey": buyer}, {"pubkey": from}, {"pubkey": passing}, {"pubkey": to}],
+            "instructions": [
+                spl("initializeAccount3",
+                    json!({"account": passing, "mint": mint, "owner": escrow})),
+                spl("transfer", json!({"source": from, "destination": passing, "amount": "1"})),
+                spl("transfer", json!({"source": passing, "destination": to, "amount": "1"})),
+            ],
+        }},
+        "meta": {
+            "err": null,
+            "fee": 5_000,
+            "preTokenBalances": balance(1, seller),
+            "postTokenBalances": balance(3, buyer),
+            "innerInstructions": [],
+        },
+    })
+}
+
+/// A transaction can move an asset twice, and the process can end between the
+/// two. A walk does not read a transaction again that something of is on
+/// record, so with the first move stored alone the asset would stay with the
+/// marketplace for good. It is stored whole or not at all, and the next sweep
+/// finds it.
+#[sqlx::test(migrations = "../../crates/data-model/migrations")]
+#[ignore = "needs DATABASE_URL"]
+async fn a_transaction_that_could_not_be_stored_whole_is_left_to_the_sweep(pool: PgPool) {
+    let (mint, seller, escrow, buyer) = (pk(1), pk(10), pk(11), pk(12));
+    let collection_id = allowlist_collection(&pool, std::slice::from_ref(&mint)).await;
+    insert_asset(&pool, collection_id, &mint, &seller, 100).await;
+    record_prior_event(&pool, collection_id, &mint, 400).await;
+
+    let sale = sale_through_escrow_tx(&mint, &seller, &escrow, &buyer, 500);
+    let mut fake = FakeHelius::bind().await;
+    fake.serve(Script {
+        slot: 1_000,
+        assets: BTreeMap::from([(mint.clone(), das_asset(&mint, &buyer, false))]),
+        signatures: BTreeMap::from([(
+            mint.clone(),
+            vec![signature_at(&sig(1), 500), signature_at(&sig(99), 400)],
+        )]),
+        transactions: BTreeMap::from([(sig(1), sale.clone())]),
+        ..Script::default()
+    });
+    let das = fake.client();
+    let pipeline = pipeline(&pool, &das);
+    let at = chrono::Utc.timestamp_opt(1_700_000_500, 0).unwrap();
+    pipeline.block_times().insert(500, at).await;
+
+    // The database is gone after the first of the two.
+    for statement in [
+        "CREATE FUNCTION gone() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN RAISE EXCEPTION 'gone'; END $$",
+        "CREATE TRIGGER gone BEFORE INSERT ON activity \
+           FOR EACH ROW WHEN (NEW.seq = 1) EXECUTE FUNCTION gone()",
+    ] {
+        sqlx::query(statement).execute(&pool).await.unwrap();
+    }
+    assert!(pipeline.replay(&sig(1), 500, &sale).await.is_err());
+    sqlx::query("DROP TRIGGER gone ON activity")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(asset_state(&pool, &mint).await.1, Some(seller.clone()));
+
+    let report = reconcile::run(&pool, &das, &pipeline, Some(1_000))
+        .await
+        .unwrap();
+    assert_eq!(report.recorded(), 2, "{:?}", report.collections);
+    let held: Vec<(String, i64, Option<i64>)> =
+        sqlx::query_as("SELECT owner, from_slot, to_slot FROM ownership_history ORDER BY id")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        held,
+        [
+            (seller, 400, Some(500)),
+            (escrow, 500, Some(500)),
+            (buyer, 500, None),
+        ]
+    );
+    assert_eq!(activity::drifted_count(&pool).await.unwrap(), 0);
+}
+
 #[sqlx::test(migrations = "../../crates/data-model/migrations")]
 #[ignore = "needs DATABASE_URL"]
 async fn the_probe_corrects_a_stale_owner_without_reading_every_asset(pool: PgPool) {
@@ -1223,6 +1324,28 @@ fn move_and_burn_tx(mint: &str, escrow: &str, burner: &str, slot: i64) -> Value 
 
 fn signature_at(signature: &str, slot: i64) -> Value {
     json!({"signature": signature, "slot": slot, "blockTime": 1_700_000_000 + slot, "err": null})
+}
+
+/// Until a statement in this test's own database waits for a lock.
+async fn until_waiting(pool: &PgPool) {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let waiting: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                WHERE datname = current_database() AND wait_event_type = 'Lock')",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        if waiting {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "nobody came to wait"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
 }
 
 async fn asset_state(pool: &PgPool, address: &str) -> (bool, Option<String>, Option<i64>) {
@@ -2003,7 +2126,6 @@ async fn a_transaction_stored_under_an_older_reading_is_not_half_rewritten(pool:
     )
     .await
     .unwrap();
-    tx.commit().await.unwrap();
 
     let spl = |name: &str, info: Value| {
         json!({"program": "spl-token", "programId": pk(90),
@@ -2040,13 +2162,19 @@ async fn a_transaction_stored_under_an_older_reading_is_not_half_rewritten(pool:
     let fake = FakeHelius::bind().await;
     let das = fake.client();
     let pipeline = pipeline(&pool, &das);
-    let outcome = pipeline
-        .replay(&sig(1), 500, &round_trip_and_burn)
-        .await
-        .unwrap();
-    assert_eq!(outcome.contradicted, 3, "{outcome:?}");
-    assert_eq!((outcome.recorded, outcome.redelivered), (0, 0));
-    assert!(outcome.is_noop(), "nothing written is nothing corrected");
+    let signature = sig(1);
+    let replay = || pipeline.replay(&signature, 500, &round_trip_and_burn);
+    // The old reading is still being written when the new one gets there, as
+    // in a rolling deploy, and is long on record the second time.
+    let (racing, ()) = tokio::join!(replay(), async {
+        until_waiting(&pool).await;
+        tx.commit().await.unwrap();
+    });
+    for outcome in [racing.unwrap(), replay().await.unwrap()] {
+        assert_eq!(outcome.contradicted, 3, "{outcome:?}");
+        assert_eq!((outcome.recorded, outcome.redelivered), (0, 0));
+        assert!(outcome.is_noop(), "nothing written is nothing corrected");
+    }
 
     let rows: Vec<(String, i16)> =
         sqlx::query_as("SELECT kind, seq FROM activity WHERE asset_id = $1 ORDER BY seq")
@@ -2165,7 +2293,7 @@ async fn a_node_that_says_not_yet_leaves_the_burn_for_the_next_sweep(pool: PgPoo
 #[sqlx::test(migrations = "../../crates/data-model/migrations")]
 #[ignore = "needs DATABASE_URL"]
 async fn a_database_failure_inside_the_walk_defers_the_burn_too(pool: PgPool) {
-    // The walk writes one transaction per event, so the database can fail
+    // The walk commits each transaction it replays, so the database can fail
     // under one of them and still take the state write that follows. That
     // write would close the question with the burn event unwritten — so a
     // failure that is not the RPC's final answer leaves the asset alone.
