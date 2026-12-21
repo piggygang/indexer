@@ -1150,8 +1150,9 @@ Two things about this repository decide what a move may change:
 - **Railway's Wait for CI waits on every check suite of a `main` commit**
   (Railway gotchas, above), and each workflow run is one suite. A job waiting
   for a runner holds back its commit's deploy until the job ends, or until
-  GitHub gives up on it after 24 hours. That is why the pilot below never runs
-  on `main`, and why the rollback is a single pull request.
+  GitHub gives up on it after 24 hours. That is why the pilot's legs below
+  never run on a commit that `main` has, and why the rollback is a single pull
+  request.
 - **The only check branch protection requires is `CodeRabbit`**, which an app
   reports, not a job (read on 2026-12-21, and no ruleset applies). Renaming a
   job could not block a merge. A move keeps every name anyway, the workflow's
@@ -1162,8 +1163,8 @@ Two things about this repository decide what a move may change:
 ### The runner pilot
 
 `.github/workflows/runner-pilot.yml` tries a RunsOn runner before any job moves
-to one. Its job, `fmt`, runs `check`'s steps up to its fmt step on one commit,
-in two legs:
+to one. Its `fmt` job runs `check`'s steps up to its fmt step on one commit, in
+two legs:
 
 - `fmt (baseline)` runs on `ubuntu-latest`.
 - `fmt (pilot)` runs on `runs-on=${{ github.run_id }}/runner=2cpu-linux-x64`,
@@ -1175,15 +1176,27 @@ step instead: `check` has the cache that a move has to show working, and
 `openapi` has none.
 
 Only a maintainer's dispatch runs the pilot, never a pull request, so no fork's
-code reaches the RunsOn runner. The job skips itself on `main`, so a pilot run
-can't fail or hold up a commit that Railway is waiting to deploy. A copy of the
-repository skips it too, because it has no RunsOn runner to give it.
+code reaches the RunsOn runner. A copy of the repository skips the whole run,
+because it has no RunsOn runner to give it.
+
+**The legs run only on a commit that `main` doesn't have**, so a pilot run
+can't block or hold up a commit that Railway is waiting to deploy. The ref
+alone doesn't tell: a branch just cut from `main`, or a tag, can be on
+`main`'s commit. So a first job on GitHub's runner, `gate`, asks GitHub to
+compare the commit with `main`. The legs run when it is `ahead` or has
+`diverged`. On any other answer, or none, they are skipped, and a warning on
+the run says why. A dispatch on `main` itself skips `gate` too.
+
+A merged branch leaves its pilot runs behind. `main`'s history has to be
+linear, so a merge is a squash or a rebase, and GitHub makes new commits for
+both. Only a commit pushed straight to `main`, which branch protection leaves
+to an admin, would bring its pilot runs along, so don't push one that has any.
 
 Two inputs make a run's first attempt go wrong, so that a re-run has something
 to put right:
 
 ```bash
-B=<a branch, never main>
+B=<a branch with a commit of its own, if only an empty one>
 gh workflow run runner-pilot.yml --ref "$B"               # both legs
 gh workflow run runner-pilot.yml --ref "$B" -f fail=true  # the check fails on the first attempt
 gh workflow run runner-pilot.yml --ref "$B" -f hold=5     # the first attempt waits 5 minutes before the check
@@ -1228,6 +1241,19 @@ runs-on: ${{ github.event_name == 'pull_request' && github.event.pull_request.he
 
 A matrix leg moves the way the pilot's does: it gets a `runner` beside its
 `os`, read as `matrix.runner || matrix.os` behind the same condition.
+
+**That check is not what keeps a fork off the runners.** A fork's pull request
+runs the workflow as the fork has it, so a fork can rewrite the check. What
+stops it is GitHub's approval: the repository and the org are both set to
+`all_external_contributors` (read on 2026-12-21), so no job of an outside
+contributor's pull request starts until a maintainer approves the run. Members
+of the org and collaborators here need no approval. Before approving a run,
+read what the pull request changes under `.github/`. The setting reads back
+with:
+
+```bash
+gh api repos/piggygang/indexer/actions/permissions/fork-pr-contributor-approval
+```
 
 **The rollback puts the same lines back, in one pull request.** A job's
 `runs-on` returns to `ubuntu-latest`, or a leg loses its `runner` line. No

@@ -6,11 +6,6 @@ name: runner-pilot
 # found. Only a maintainer's dispatch runs it, never a pull request, so no
 # fork's code reaches the RunsOn runner (.github-private, runners/ISOLATION.md).
 on:
-  # PILOT ONLY, and the pilot's last commit takes it out: GitHub dispatches a
-  # workflow on a branch only once it has registered it, and this push is what
-  # registers it. The filter names the pilot's branch alone, never main.
-  push:
-    branches: [feature/pig-456-pilot-one-linux-job-and-test-failure-retry]
   workflow_dispatch:
     inputs:
       fail:
@@ -33,14 +28,39 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # no leg runs on a commit that main has: Railway's Wait for CI waits on every
+  # check suite of a main commit, so a leg there that failed, or waited for a
+  # runner, would block that commit's deploy. The ref alone doesn't tell, since
+  # a branch just cut from main, or a tag, can be on main's commit, so this job
+  # asks GitHub before either leg asks for a runner. Without a clear answer no
+  # leg runs, and the job still passes: its failure would block the deploy too
+  gate:
+    # a copy of the repository has no RunsOn runner, and main needs no asking
+    if: github.repository == 'piggygang/indexer' && github.ref != 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      off-main: ${{ steps.commit.outputs.off-main }}
+    steps:
+      - name: commit
+        id: commit
+        run: |
+          status=$(gh api "repos/$GITHUB_REPOSITORY/compare/main...$GITHUB_SHA" --jq .status) || status=unknown
+          echo "main...$GITHUB_SHA: $status"
+          case "$status" in
+            ahead | diverged) echo "off-main=true" >> "$GITHUB_OUTPUT" ;;
+            identical | behind) echo "::warning::main has this commit, so neither leg runs: Railway waits on every check suite of a main commit. Dispatch on a branch with a commit of its own" ;;
+            *) echo "::warning::GitHub did not say whether main has this commit, so neither leg runs. Dispatch again" ;;
+          esac
+        env:
+          GH_TOKEN: ${{ github.token }}
+
   fmt:
     # no check that branch protection requires has either leg's name (CodeRabbit
     # is the only one, an app's), so a pilot run neither passes nor blocks a merge
     name: fmt (${{ matrix.leg }})
-    # a copy of the repository has no RunsOn runner. And never on main: Railway's
-    # Wait for CI waits on every check suite of a main commit, so a pilot run
-    # there that failed, or waited for a runner, would hold that commit's deploy
-    if: github.repository == 'piggygang/indexer' && github.ref != 'refs/heads/main'
+    needs: gate
+    if: needs.gate.outputs.off-main == 'true'
     strategy:
       fail-fast: false
       matrix:
