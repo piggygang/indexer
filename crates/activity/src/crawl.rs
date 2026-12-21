@@ -8,7 +8,8 @@
 //!    never needs `getBlockTime`.
 //! 2. Harvest a token-account → wallet map from those transactions, because
 //!    pre-2022 token balances carry no `owner` and would otherwise decode to
-//!    nothing.
+//!    nothing. It moves on as the transactions are read, since an account can
+//!    be given to another wallet.
 //! 3. Decode, classify, and check the resulting ownership chain against
 //!    itself and against DAS.
 //! 4. Only if that check fails, expand to the asset's token accounts and go
@@ -23,7 +24,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result};
 use indexer_das::{ArchivedTx, DasClient};
-use indexer_data_model::activity::{AssetRef, CrawledSignature};
+use indexer_data_model::activity::{in_timeline_order, AssetRef, CrawledSignature, Hop};
 use indexer_ingest::decode::{
     self, harvest_token_account_owners, token_accounts_for_mint, CoreCollections, DecodeContext,
     TokenEvent,
@@ -47,7 +48,8 @@ const MAX_ROUNDS: usize = 3;
 pub struct AssetCrawl {
     /// Every signature seen, for `asset_signatures`.
     pub signatures: Vec<CrawledSignature>,
-    /// Classified events in `(slot, seq)` order.
+    /// Classified events, in the order they happened in
+    /// ([`in_timeline_order`]).
     pub events: Vec<TimelineEvent>,
     pub chain: Chain,
     pub verdict: Verdict,
@@ -132,8 +134,16 @@ async fn page_address(das: &DasClient, address: &str) -> Result<Vec<ArchivedTx>>
 /// Decodes and classifies everything crawled so far, then judges it.
 ///
 /// The owner map is harvested across *all* transactions before any of them is
-/// decoded: a token account created in 2021 is named by the `create`
-/// instruction of that year's transaction, and needed by every transfer after.
+/// decoded, and starts each token account out with the first owner any of them
+/// names: an account created in 2021 is named by the `create` instruction of
+/// that year's transaction, and needed by every transfer after.
+///
+/// Then it follows the accounts, transaction by transaction. A 2021 listing
+/// signs the seller's whole account over to the marketplace, so the token that
+/// leaves it at the sale comes from the marketplace, and one that returns to
+/// the seller is a delisting. With one owner per account for all time, both
+/// would leave the seller, and a delisting would read as a wallet moving its
+/// own token: no event, and a timeline that ends on the marketplace.
 fn analyze(
     venues: &Venues,
     core_collections: &CoreCollections,
@@ -141,17 +151,6 @@ fn analyze(
     transactions: &BTreeMap<String, ArchivedTx>,
     rounds: usize,
 ) -> AssetCrawl {
-    let mut token_account_owners = BTreeMap::new();
-    for tx in transactions.values() {
-        for (account, owner) in harvest_token_account_owners(&tx.value) {
-            token_account_owners.entry(account).or_insert(owner);
-        }
-    }
-    let ctx = DecodeContext {
-        core_collections: core_collections.clone(),
-        token_account_owners,
-    };
-
     let mut ordered: Vec<&ArchivedTx> = transactions.values().collect();
     ordered.sort_by(|a, b| {
         a.slot
@@ -159,11 +158,25 @@ fn analyze(
             .then_with(|| a.signature.cmp(&b.signature))
     });
 
+    let named: Vec<Vec<(String, String)>> = ordered
+        .iter()
+        .map(|tx| harvest_token_account_owners(&tx.value))
+        .collect();
+    let mut ctx = DecodeContext {
+        core_collections: core_collections.clone(),
+        ..DecodeContext::default()
+    };
+    for (account, owner) in named.iter().flatten() {
+        ctx.token_account_owners
+            .entry(account.clone())
+            .or_insert_with(|| owner.clone());
+    }
+
     let mut out = AssetCrawl {
         rounds,
         ..AssetCrawl::default()
     };
-    for tx in ordered {
+    for (tx, named) in ordered.into_iter().zip(named) {
         out.signatures.push(CrawledSignature {
             signature: tx.signature.clone(),
             slot: tx.slot,
@@ -178,6 +191,8 @@ fn analyze(
         });
 
         let decoded = decode::decode_json(&tx.value, &ctx);
+        // The transactions after this one find these accounts as it left them.
+        ctx.token_account_owners.extend(named);
         let mine: Vec<&TokenEvent> = decoded
             .events
             .iter()
@@ -202,8 +217,13 @@ fn analyze(
         }
     }
 
-    out.events
-        .sort_by(|a, b| a.slot.cmp(&b.slot).then_with(|| a.seq.cmp(&b.seq)));
+    out.events = in_timeline_order(std::mem::take(&mut out.events), |event| Hop {
+        slot: event.slot,
+        signature: &event.signature,
+        seq: event.seq,
+        from_owner: event.from_owner.as_deref(),
+        to_owner: event.to_owner.as_deref(),
+    });
     out.chain = chain::derive(&out.events);
     out.verdict = chain::verify(&out.chain, asset);
     out

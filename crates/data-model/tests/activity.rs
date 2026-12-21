@@ -439,6 +439,31 @@ async fn a_same_slot_handoff_is_legal(pool: PgPool) {
         intervals(&pool, a).await,
         vec![(pk(50), 100, Some(100)), (pk(51), 100, None)]
     );
+    assert_eq!(
+        owner_of(&pool, a).await,
+        (Some(pk(51)), Some(100), false),
+        "and the owner is the one it was handed to last"
+    );
+
+    // An owner observed later still outranks an event read afterwards.
+    sqlx::query("UPDATE assets SET owner = $2, owner_slot = 500 WHERE id = $1")
+        .bind(a)
+        .bind(pk(53))
+        .execute(&pool)
+        .await
+        .unwrap();
+    write(
+        &pool,
+        a,
+        c,
+        &sig(3),
+        499,
+        EventKind::Transfer,
+        Some(&pk(51)),
+        Some(&pk(52)),
+    )
+    .await;
+    assert_eq!(owner_of(&pool, a).await, (Some(pk(53)), Some(500), false));
 }
 
 /// Kinds with no ownership meaning are stored and nothing else.
@@ -615,6 +640,51 @@ async fn rebuild_repairs_an_out_of_order_asset(pool: PgPool) {
         .await
         .unwrap();
     assert_eq!(mismatches, 0);
+}
+
+/// A bot buys an asset out of an escrow and sells it on inside one slot. The
+/// sale was stored first, and `(slot, seq, id)` therefore read it first: the
+/// timeline ended on the bot, and stayed there, since no event is missing.
+#[sqlx::test]
+#[ignore = "needs DATABASE_URL"]
+async fn rebuild_tells_a_slots_transactions_apart_by_who_held_the_asset(pool: PgPool) {
+    let c = collection(&pool).await;
+    let a = asset(&pool, c, 1).await;
+    let (seller, escrow, bot, buyer) = (pk(50), pk(51), pk(52), pk(53));
+    let moves = [
+        (sig(1), 100, EventKind::Mint, None, &seller),
+        (sig(2), 200, EventKind::Transfer, Some(&seller), &escrow),
+        (sig(3), 300, EventKind::Transfer, Some(&bot), &buyer),
+        (sig(4), 300, EventKind::Transfer, Some(&escrow), &bot),
+    ];
+    for (signature, slot, kind, from, to) in &moves {
+        let from = from.map(String::as_str);
+        write(&pool, a, c, signature, *slot, *kind, from, Some(to)).await;
+    }
+    assert!(
+        is_dirty(&pool, a).await,
+        "the sale came before its purchase"
+    );
+    assert_eq!(owner_of(&pool, a).await.0, Some(bot.clone()));
+
+    let mut tx = pool.begin().await.unwrap();
+    activity::rebuild_ownership(&mut tx, a).await.unwrap();
+    tx.commit().await.unwrap();
+
+    assert_eq!(
+        intervals(&pool, a).await.last(),
+        Some(&(buyer.clone(), 300, None)),
+        "the buyer holds it"
+    );
+    assert_eq!(owner_of(&pool, a).await.0, Some(buyer));
+    let gaps: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM ownership_history h JOIN activity x ON x.id = h.closed_by \
+          WHERE x.from_owner <> h.owner",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(gaps, 0, "every interval was ended by the one who held it");
 }
 
 #[sqlx::test]
@@ -1253,10 +1323,10 @@ async fn drift_is_a_contradicted_timeline_not_an_uncrawled_one(pool: PgPool) {
         .unwrap();
 
     // An owner and no activity at all. This is NOT drift, and that assertion
-    // is the load-bearing one here: 35% of production's tracked assets are in
-    // this state because the archival backfill has never covered the whole
-    // catalogue. Counting it would put thousands of un-crawled assets into
-    // every hourly sweep, against a 10 rps budget.
+    // is the load-bearing one here: a newly added collection is nothing but
+    // such assets until the archival backfill has been over it, and 35% of
+    // production's were when this was written. Counting it would put thousands
+    // of un-crawled assets into every hourly sweep, against a 10 rps budget.
     sqlx::query("UPDATE assets SET owner = $2, owner_slot = 999 WHERE id = $1")
         .bind(never_crawled)
         .bind(pk(13))

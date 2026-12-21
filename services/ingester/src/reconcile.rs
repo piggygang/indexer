@@ -657,11 +657,12 @@ pub async fn run(
         // column. The gap between the two is the whole failure.
         //
         // An asset we have never recorded anything for falls back to the
-        // cursor rather than to 0. That is not timidity: 35% of tracked assets
-        // are in that state because the archival backfill has never covered
-        // the whole catalogue, and walking each one's full history inline would
-        // turn an hourly sweep into an archival crawl. `backfill-activity` owns
-        // that; this owns the gap between what we recorded and what moved.
+        // cursor rather than to 0. That is not timidity: a collection the
+        // archival backfill has not been over yet is nothing but such assets
+        // (and 35% of the catalogue was when this was written), and walking
+        // each one's full history inline would turn an hourly sweep into an
+        // archival crawl. `backfill-activity` owns that; this owns the gap
+        // between what we recorded and what moved.
         let floor = candidate
             .last_activity_slot
             .unwrap_or(from.unwrap_or(0) as i64);

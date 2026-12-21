@@ -27,6 +27,11 @@
 //!   neither. `Ledger` therefore starts from the pre-balances and carries
 //!   each NFT along as the instructions move it, so the second step is read
 //!   from where the first one left the token.
+//! - **An NFT also changes hands without moving.** `setAuthority` can give a
+//!   whole token account to another wallet, with the token still in it. That
+//!   is how Magic Eden's second program and the escrow marketplaces before it
+//!   take a listing into custody, and give it back. No `transfer` runs, so it
+//!   is read from that instruction, as the transfer it is.
 //! - **No on-chain address appears in this file.** `jsonParsed` labels SPL
 //!   instructions by *name*, so matching is on strings. Metaplex Core is not
 //!   parsed by the RPC, so it is recognised structurally against the
@@ -62,16 +67,18 @@ pub struct DecodeContext {
     /// reading ownership from such an instruction safe: without one, every
     /// instruction naming the collection stays a bare touch.
     pub core_collections: CoreCollections,
-    /// Token account → wallet, consulted wherever a token balance omits
-    /// `owner`.
+    /// Token account → wallet as this transaction finds them, consulted
+    /// wherever neither a token balance nor an instruction of the transaction
+    /// names the owner.
     ///
     /// Solana only added `owner` to transaction token balances in late 2021;
     /// before that the field is absent on every entry, so a transfer decoded
     /// from a 2021 transaction has no receiver and is dropped by
     /// `activity_transfer_shape`. The archival crawl (ALG-622) walks an
     /// asset's history in slot order and can supply the map from the
-    /// `create` / `initializeAccount` instructions it has already seen — see
-    /// [`harvest_token_account_owners`]. Empty for the live path, where every
+    /// transactions around it — see [`harvest_token_account_owners`]. An
+    /// account can change owner, so what the crawl supplies moves on with
+    /// every transaction it decodes. Empty for the live path, where every
     /// balance carries its own owner.
     pub token_account_owners: BTreeMap<String, String>,
 }
@@ -194,8 +201,8 @@ pub fn decode_json(payload: &Value, ctx: &DecodeContext) -> Decoded {
     };
 
     let keys = account_keys(message, meta);
-    let pre = balances(meta, "preTokenBalances", &keys, ctx);
-    let post = balances(meta, "postTokenBalances", &keys, ctx);
+    let pre = balances(meta, "preTokenBalances", &keys);
+    let post = balances(meta, "postTokenBalances", &keys);
 
     let mut token_accounts: Vec<String> = pre.keys().chain(post.keys()).cloned().collect();
     token_accounts.sort();
@@ -276,29 +283,57 @@ pub fn decode_json(payload: &Value, ctx: &DecodeContext) -> Decoded {
         let event = match name {
             "transfer" | "transferChecked" => ledger.transfer(info),
             "burn" | "burnChecked" => ledger.burn(info),
-            "mintTo" | "mintToChecked" => token_mint(info, &post),
+            "mintTo" | "mintToChecked" => ledger.mint(info),
+            SET_AUTHORITY => {
+                ledger.hand_over(info);
+                None
+            }
             _ => {
                 ledger.open(name, info);
                 None
             }
         };
-
-        if let Some((address, kind, from_owner, to_owner)) = event {
-            let seq = seq_by_address.entry(address.clone()).or_insert(0);
-            decoded.events.push(TokenEvent {
-                address,
-                kind,
-                from_owner,
-                to_owner,
-                seq: *seq,
-                instruction: name.to_string(),
-            });
-            *seq += 1;
+        if let Some(event) = event {
+            push_event(&mut decoded.events, &mut seq_by_address, event, name);
         }
+    }
+
+    // Last, because only now is it known which hand-overs lasted: each one
+    // left is the last thing that happened to its NFT here.
+    for event in ledger.handed_over() {
+        push_event(
+            &mut decoded.events,
+            &mut seq_by_address,
+            event,
+            SET_AUTHORITY,
+        );
     }
 
     decoded
 }
+
+/// Appends a token program event under its asset's next ordinal.
+fn push_event(
+    events: &mut Vec<TokenEvent>,
+    seq_by_address: &mut BTreeMap<String, i16>,
+    (address, kind, from_owner, to_owner): Classified,
+    instruction: &str,
+) {
+    let seq = seq_by_address.entry(address.clone()).or_insert(0);
+    events.push(TokenEvent {
+        address,
+        kind,
+        from_owner,
+        to_owner,
+        seq: *seq,
+        instruction: instruction.to_string(),
+    });
+    *seq += 1;
+}
+
+/// The token program's instruction that can give a token account, and what is
+/// in it, to another wallet.
+const SET_AUTHORITY: &str = "setAuthority";
 
 type Classified = (String, DecodedKind, Option<String>, Option<String>);
 
@@ -309,6 +344,12 @@ struct Unit {
     mint: String,
     /// The wallet the holding account belongs to, when anything names it.
     owner: Option<String>,
+    /// A transfer of this transaction brought it to that account, so `owner`
+    /// is a receiver already reported.
+    arrived: bool,
+    /// The account was given to another wallet with the token in it: who
+    /// signed it away first, and who has it since.
+    handed: Option<(String, String)>,
 }
 
 /// Where each NFT is while the instructions are walked.
@@ -340,6 +381,21 @@ struct Unit {
 /// decimals, and can only be moved from where the ledger already has it; a
 /// `burn` of `"1"` from an account the ledger knows nothing about is one base
 /// unit of somebody's fungible token, and stays unread.
+///
+/// An NFT also changes hands while it stays where it is, when `setAuthority`
+/// gives its whole account to another wallet (PIG-187). Magic Eden's second
+/// program lists that way, and so did the escrow marketplaces of 2021: the
+/// seller signs the account over, and a delisting signs it back. Nothing
+/// moves, so the decoder read nothing. On 2026-12-21 the history of 1 247
+/// assets ended on a wallet that no longer had them; of 60 looked at, 56 end
+/// on the right one once this is read.
+///
+/// Such a hand-over is reported **only when it is what the transaction leaves
+/// behind**. A marketplace that takes a listing and fills it in one
+/// transaction signs the account over and then transfers out of it, which is
+/// one move from the seller to the buyer and has always been read as one.
+/// Reporting the escrow in between would renumber the stored event after it
+/// (`seq` is an ordinal) and put the price of one trade on two moves.
 struct Ledger<'a> {
     pre: &'a BTreeMap<String, Balance>,
     post: &'a BTreeMap<String, Balance>,
@@ -365,7 +421,12 @@ impl<'a> Ledger<'a> {
                     account.clone(),
                     Unit {
                         mint: balance.mint.clone(),
-                        owner: balance.owner.clone(),
+                        owner: balance
+                            .owner
+                            .clone()
+                            .or_else(|| ctx.token_account_owners.get(account).cloned()),
+                        arrived: false,
+                        handed: None,
                     },
                 )
             })
@@ -391,7 +452,9 @@ impl<'a> Ledger<'a> {
     /// The post-balance when there is one, as before. An account closed by the
     /// end of the transaction has none: it is then named by its pre-balance if
     /// it existed at the start, and by the instruction that opened it if it
-    /// did not.
+    /// did not. What the caller knows from other transactions comes last: it
+    /// is whose the account was until now, and an account can be closed and
+    /// opened again for somebody else.
     fn owner_of(&self, account: &str) -> Option<String> {
         self.post
             .get(account)
@@ -421,6 +484,8 @@ impl<'a> Ledger<'a> {
             Unit {
                 mint: sent.mint.clone(),
                 owner: to_owner.clone(),
+                arrived: true,
+                handed: None,
             },
         );
 
@@ -443,6 +508,67 @@ impl<'a> Ledger<'a> {
         }
         let held = self.units.remove(account)?;
         Some((held.mint, DecodedKind::Burn, held.owner, None))
+    }
+
+    fn mint(&self, info: &Value) -> Option<Classified> {
+        let account = info.get("account").and_then(Value::as_str)?;
+        let minted = self.post.get(account)?;
+        if !minted.is_nft_unit() {
+            return None;
+        }
+        let to_owner = self.owner_of(account);
+        // `activity_mint_shape` requires a receiver and forbids a sender.
+        to_owner.as_ref()?;
+        Some((minted.mint.clone(), DecodedKind::Mint, None, to_owner))
+    }
+
+    /// Notes that an account was given to another wallet with an NFT in it.
+    /// Handed over again, it went from the first wallet to the last.
+    ///
+    /// An account the ledger has nothing in is somebody's empty one. A
+    /// marketplace hands those back by the dozen after a sale.
+    fn hand_over(&mut self, info: &Value) {
+        let Some((account, from, to)) = handed_account(info) else {
+            return;
+        };
+        if let Some(unit) = self.units.get_mut(account) {
+            let from = match unit.handed.take() {
+                Some((first, _)) => first,
+                None => from.to_string(),
+            };
+            unit.handed = Some((from, to.to_string()));
+        }
+    }
+
+    /// The hand-overs nothing undid: every NFT that ends the transaction in an
+    /// account of another wallet than the one last known to have it.
+    ///
+    /// For a token that sat in its account all along that is whoever signed
+    /// the account away. One that a transfer brought there already has a
+    /// receiver on record, and where the balances carry owners that receiver
+    /// was read from the end of the transaction: a listing that moves the
+    /// token into a fresh account and then signs the account over is that one
+    /// transfer, to the escrow, and nothing more.
+    fn handed_over(&self) -> Vec<Classified> {
+        self.units
+            .values()
+            .filter_map(|unit| {
+                let (from, to) = unit.handed.as_ref()?;
+                let last_known = if unit.arrived {
+                    unit.owner.as_ref()
+                } else {
+                    Some(from)
+                };
+                (last_known != Some(to)).then(|| {
+                    (
+                        unit.mint.clone(),
+                        DecodedKind::Transfer,
+                        Some(from.clone()),
+                        Some(to.clone()),
+                    )
+                })
+            })
+            .collect()
     }
 }
 
@@ -484,16 +610,25 @@ fn opened_account<'a>(name: &str, info: &'a Value) -> Option<(&'a str, &'a str)>
     ))
 }
 
-fn token_mint(info: &Value, post: &BTreeMap<String, Balance>) -> Option<Classified> {
-    let account = info.get("account").and_then(Value::as_str)?;
-    let minted = post.get(account)?;
-    if !minted.is_nft_unit() {
+/// The token account a `setAuthority` gives away, the wallet that signed it
+/// away and the wallet that has it now.
+///
+/// The token program accepts that signature from the account's owner alone, so
+/// the first wallet is a statement of who owned it until then. It is named
+/// `multisigAuthority` where the account belongs to a program and further
+/// signers were passed along, as a marketplace's escrow does. The other
+/// authority types (`mintTokens`, `freezeAccount`, `closeAccount`) change
+/// nobody's token.
+fn handed_account(info: &Value) -> Option<(&str, &str, &str)> {
+    let named = |field: &str| info.get(field).and_then(Value::as_str);
+    if named("authorityType")? != "accountOwner" {
         return None;
     }
-    let to_owner = minted.owner.clone();
-    // `activity_mint_shape` requires a receiver and forbids a sender.
-    to_owner.as_ref()?;
-    Some((minted.mint.clone(), DecodedKind::Mint, None, to_owner))
+    Some((
+        named("account")?,
+        named("authority").or_else(|| named("multisigAuthority"))?,
+        named("newAuthority")?,
+    ))
 }
 
 /// Metaplex Core's instruction discriminators: the first byte of the data, an
@@ -646,13 +781,17 @@ fn native_deltas(meta: &Value, keys: &[String]) -> Vec<(String, i64)> {
         .collect()
 }
 
-/// Token account → wallet, from everything one transaction can tell us.
+/// Token account → wallet, from everything one transaction can tell us, in the
+/// order it was true: an account's first entry is its owner as the transaction
+/// found it, its last the owner it was left with.
 ///
-/// Three sources, in increasing order of desperation: a balance that carries
-/// `owner`; the Associated Token Account program's `create`/`createIdempotent`
-/// (which names the `wallet` it is created for); and `initializeAccount*`
-/// (which names the `owner` outright). Matching is on parsed instruction
-/// names, so no on-chain address enters this file.
+/// The sources are the balances that carry `owner`, on either side; the
+/// Associated Token Account program's `create`/`createIdempotent` (which names
+/// the `wallet` it is created for); `initializeAccount*` (which names the
+/// `owner` outright); and a `setAuthority` that gives the account away (which
+/// names the owner before and after). Matching is on parsed instruction names,
+/// so no on-chain address enters this file. A failed transaction opened and
+/// gave away nothing, so only its balances count.
 ///
 /// The archival crawl accumulates these across an asset's whole history and
 /// feeds them back as [`DecodeContext::token_account_owners`].
@@ -667,39 +806,33 @@ pub fn harvest_token_account_owners(payload: &Value) -> Vec<(String, String)> {
         return Vec::new();
     };
     let keys = account_keys(message, meta);
-    let mut out = Vec::new();
+    let stated = |field: &str| -> Vec<(String, String)> {
+        balances(meta, field, &keys)
+            .into_iter()
+            .filter_map(|(account, balance)| Some((account, balance.owner?)))
+            .collect()
+    };
 
-    for field in ["preTokenBalances", "postTokenBalances"] {
-        let Some(list) = meta.get(field).and_then(Value::as_array) else {
-            continue;
-        };
-        for entry in list {
-            let (Some(index), Some(owner)) = (
-                entry.get("accountIndex").and_then(Value::as_u64),
-                entry.get("owner").and_then(Value::as_str),
+    let mut out = stated("preTokenBalances");
+    if meta.get("err").is_none_or(Value::is_null) {
+        for instruction in flatten_instructions(message, meta) {
+            let (Some(name), Some(info)) = (
+                instruction.pointer("/parsed/type").and_then(Value::as_str),
+                instruction.pointer("/parsed/info"),
             ) else {
                 continue;
             };
-            if let Some(address) = keys.get(index as usize) {
-                out.push((address.clone(), owner.to_string()));
+            if name == SET_AUTHORITY {
+                if let Some((account, from, to)) = handed_account(info) {
+                    out.push((account.to_string(), from.to_string()));
+                    out.push((account.to_string(), to.to_string()));
+                }
+            } else if let Some((account, owner)) = opened_account(name, info) {
+                out.push((account.to_string(), owner.to_string()));
             }
         }
     }
-
-    for instruction in flatten_instructions(message, meta) {
-        let Some(parsed) = instruction.get("parsed") else {
-            continue;
-        };
-        let (Some(name), Some(info)) = (
-            parsed.get("type").and_then(Value::as_str),
-            parsed.get("info"),
-        ) else {
-            continue;
-        };
-        if let Some((account, owner)) = opened_account(name, info) {
-            out.push((account.to_string(), owner.to_string()));
-        }
-    }
+    out.extend(stated("postTokenBalances"));
     out
 }
 
@@ -746,12 +879,7 @@ pub fn token_accounts_for_mint(payload: &Value, mint: &str) -> Vec<String> {
 
 /// Token balances re-keyed from `accountIndex` to the token account address,
 /// which is what the parsed instructions actually name.
-fn balances(
-    meta: &Value,
-    field: &str,
-    keys: &[String],
-    ctx: &DecodeContext,
-) -> BTreeMap<String, Balance> {
+fn balances(meta: &Value, field: &str, keys: &[String]) -> BTreeMap<String, Balance> {
     let mut out = BTreeMap::new();
     let Some(list) = meta.get(field).and_then(Value::as_array) else {
         return out;
@@ -771,12 +899,12 @@ fn balances(
             Balance {
                 mint: mint.to_string(),
                 // "Omitted if the validator did not record it." — always, on
-                // pre-2022 transactions, hence the context fallback.
+                // pre-2022 transactions, where the ledger falls back to what
+                // the instructions and the context say.
                 owner: entry
                     .get("owner")
                     .and_then(Value::as_str)
-                    .map(str::to_string)
-                    .or_else(|| ctx.token_account_owners.get(address).cloned()),
+                    .map(str::to_string),
                 amount: entry
                     .pointer("/uiTokenAmount/amount")
                     .and_then(Value::as_str)
@@ -1587,6 +1715,394 @@ mod tests {
             vec![balance(1, &mint, &owner, "1499999999", 9)],
         );
         assert!(decode(&p).events.is_empty());
+    }
+
+    /// `setAuthority` the way a node parses it: `from` signs the token account
+    /// over to `to`.
+    fn hand_over(account: &str, from: &str, to: &str) -> Value {
+        spl(
+            "setAuthority",
+            json!({"account": account, "authority": from,
+                   "authorityType": "accountOwner", "newAuthority": to}),
+        )
+    }
+
+    /// What was read, reduced to who had it, who has it and what said so.
+    fn hops(out: &Decoded) -> Vec<(Option<&str>, Option<&str>, i16, &str)> {
+        out.events
+            .iter()
+            .map(|e| {
+                (
+                    e.from_owner.as_deref(),
+                    e.to_owner.as_deref(),
+                    e.seq,
+                    e.instruction.as_str(),
+                )
+            })
+            .collect()
+    }
+
+    /// A listing that moves nothing: Magic Eden's second program has the
+    /// seller sign the token account over to its escrow wallet and leaves the
+    /// token in it. Only moves were read, so the timeline went on naming the
+    /// seller for as long as the pig stayed listed. The shape of a Pig Mud
+    /// listing of 2023-11-02, with synthetic keys (PIG-187).
+    #[test]
+    fn a_listing_that_signs_the_account_over_is_a_transfer_to_the_escrow() {
+        let (mint, account, marketplace) = (pk(1), pk(2), pk(92));
+        let (seller, escrow) = (pk(10), pk(11));
+        let keys = vec![seller.clone(), account.clone(), mint.clone()];
+        let mut p = payload(
+            &keys,
+            vec![json!({
+                "programId": marketplace,
+                "accounts": [seller, account, mint],
+                "data": "SYNsell",
+            })],
+            vec![balance(1, &mint, &seller, "1", 0)],
+            vec![balance(1, &mint, &escrow, "1", 0)],
+        );
+        p["transaction"]["meta"]["innerInstructions"] = json!([{
+            "index": 0,
+            "instructions": [hand_over(&account, &seller, &escrow)],
+        }]);
+        let out = decode(&p);
+        assert_eq!(
+            out.events,
+            vec![TokenEvent {
+                address: mint,
+                kind: DecodedKind::Transfer,
+                from_owner: Some(seller),
+                to_owner: Some(escrow),
+                seq: 0,
+                instruction: "setAuthority".into(),
+            }]
+        );
+        assert_eq!(out.programs, vec![marketplace, pk(90)]);
+    }
+
+    /// The way back, and the way one wallet emptied an old escrow in 2026: the
+    /// escrow is a program's address and signs along with other accounts, so
+    /// the node names it `multisigAuthority`. The accounts of the same NFT
+    /// handed over beside it are empty, and nobody's token changes hands with
+    /// them.
+    #[test]
+    fn an_escrow_hands_back_the_account_with_the_token_in_it() {
+        let (mint, account, empty, unseen) = (pk(1), pk(2), pk(3), pk(4));
+        let (escrow, taker) = (pk(11), pk(10));
+        let keys = vec![taker.clone(), account.clone(), empty.clone()];
+        let from_the_escrow = |account: &str| {
+            spl(
+                "setAuthority",
+                json!({"account": account, "authorityType": "accountOwner",
+                       "multisigAuthority": escrow, "signers": [escrow],
+                       "newAuthority": taker}),
+            )
+        };
+        let p = payload(
+            &keys,
+            vec![
+                from_the_escrow(&empty),
+                from_the_escrow(&account),
+                from_the_escrow(&unseen),
+            ],
+            vec![
+                balance(1, &mint, &escrow, "1", 0),
+                balance(2, &mint, &escrow, "0", 0),
+            ],
+            vec![
+                balance(1, &mint, &taker, "1", 0),
+                balance(2, &mint, &taker, "0", 0),
+            ],
+        );
+        assert_eq!(
+            hops(&decode(&p)),
+            vec![(
+                Some(escrow.as_str()),
+                Some(taker.as_str()),
+                0,
+                "setAuthority"
+            )]
+        );
+    }
+
+    /// The older kind of listing moves the token into an account opened for
+    /// it and then signs that account over. The transfer's receiver is read
+    /// from the end of the transaction, so it names the escrow already, and
+    /// that is how such a listing has always been stored. The hand-over after
+    /// it is not a second event.
+    #[test]
+    fn a_listing_through_a_fresh_account_is_still_one_transfer() {
+        let (mint, held, fresh) = (pk(1), pk(2), pk(3));
+        let (seller, escrow) = (pk(10), pk(11));
+        let keys = vec![seller.clone(), held.clone(), fresh.clone()];
+        let p = payload(
+            &keys,
+            vec![
+                spl(
+                    "initializeAccount",
+                    json!({"account": fresh, "mint": mint, "owner": seller}),
+                ),
+                spl(
+                    "transfer",
+                    json!({"source": held, "destination": fresh, "amount": "1"}),
+                ),
+                hand_over(&fresh, &seller, &escrow),
+            ],
+            vec![balance(1, &mint, &seller, "1", 0)],
+            vec![balance(2, &mint, &escrow, "1", 0)],
+        );
+        assert_eq!(
+            hops(&decode(&p)),
+            vec![(Some(seller.as_str()), Some(escrow.as_str()), 0, "transfer")]
+        );
+    }
+
+    /// A hand-over the transaction does not end with is a step on the way. A
+    /// marketplace that takes a listing and fills it at once has one sale, from
+    /// the seller to the buyer, stored since long before hand-overs were read;
+    /// naming the escrow in between would renumber it and price it twice.
+    #[test]
+    fn a_hand_over_followed_by_a_move_is_part_of_that_move() {
+        let (mint, account, bought) = (pk(1), pk(2), pk(3));
+        let (seller, escrow, buyer) = (pk(10), pk(11), pk(12));
+        let keys = vec![buyer.clone(), account.clone(), bought.clone()];
+        let filled = payload(
+            &keys,
+            vec![
+                hand_over(&account, &seller, &escrow),
+                spl(
+                    "transfer",
+                    json!({"source": account, "destination": bought, "amount": "1"}),
+                ),
+            ],
+            vec![balance(1, &mint, &seller, "1", 0)],
+            vec![balance(2, &mint, &buyer, "1", 0)],
+        );
+        assert_eq!(
+            hops(&decode(&filled)),
+            vec![(Some(seller.as_str()), Some(buyer.as_str()), 0, "transfer")]
+        );
+
+        let burned = payload(
+            &keys,
+            vec![
+                hand_over(&account, &seller, &buyer),
+                spl("burn", json!({"account": account, "amount": "1"})),
+            ],
+            vec![balance(1, &mint, &seller, "1", 0)],
+            vec![],
+        );
+        assert_eq!(
+            hops(&decode(&burned)),
+            vec![(Some(seller.as_str()), None, 0, "burn")]
+        );
+    }
+
+    /// Handed over twice, the account went from the first wallet to the last.
+    /// Handed over and back, it never changed hands.
+    #[test]
+    fn only_the_net_effect_of_several_hand_overs_is_a_transfer() {
+        let (mint, account) = (pk(1), pk(2));
+        let (seller, escrow, buyer) = (pk(10), pk(11), pk(12));
+        let keys = vec![seller.clone(), account.clone()];
+        let ends_with = |last: &str| {
+            payload(
+                &keys,
+                vec![
+                    hand_over(&account, &seller, &escrow),
+                    hand_over(&account, &escrow, last),
+                ],
+                vec![balance(1, &mint, &seller, "1", 0)],
+                vec![balance(1, &mint, last, "1", 0)],
+            )
+        };
+        assert_eq!(
+            hops(&decode(&ends_with(&buyer))),
+            vec![(
+                Some(seller.as_str()),
+                Some(buyer.as_str()),
+                0,
+                "setAuthority"
+            )]
+        );
+        assert!(decode(&ends_with(&seller)).events.is_empty());
+    }
+
+    /// `setAuthority` also passes on the right to close an account, to mint or
+    /// to freeze. Every mint of an edition does the last two.
+    #[test]
+    fn an_authority_that_is_not_the_owner_changes_nobodys_token() {
+        let (mint, account, holder) = (pk(1), pk(2), pk(10));
+        let keys = vec![holder.clone(), account.clone(), mint.clone()];
+        let unmoved = || vec![balance(1, &mint, &holder, "1", 0)];
+        for (subject, address, authority) in [
+            ("account", &account, "closeAccount"),
+            ("mint", &mint, "mintTokens"),
+            ("mint", &mint, "freezeAccount"),
+        ] {
+            let p = payload(
+                &keys,
+                vec![spl(
+                    "setAuthority",
+                    json!({subject: address, "authority": holder,
+                           "authorityType": authority, "newAuthority": pk(11)}),
+                )],
+                unmoved(),
+                unmoved(),
+            );
+            assert!(decode(&p).events.is_empty(), "{authority}");
+        }
+    }
+
+    /// A 2021 listing. The balances name no owner, so the transfer into the
+    /// fresh account is known to be the seller's own only because the account
+    /// was opened for the seller in the same transaction, and the hand-over
+    /// states both of its wallets itself. No owner map is needed, and an entry
+    /// about an earlier life of that account does not get in the way.
+    #[test]
+    fn a_2021_hand_over_names_both_wallets_itself() {
+        let (mint, held, fresh) = (pk(1), pk(2), pk(3));
+        let (seller, escrow) = (pk(10), pk(11));
+        let keys = vec![seller.clone(), held.clone(), fresh.clone()];
+        let open = spl(
+            "initializeAccount",
+            json!({"account": fresh, "mint": mint, "owner": seller}),
+        );
+        let transfer = spl(
+            "transfer",
+            json!({"source": held, "destination": fresh, "amount": "1"}),
+        );
+        let p = payload(
+            &keys,
+            vec![open, transfer, hand_over(&fresh, &seller, &escrow)],
+            vec![undated_balance(1, &mint, "1")],
+            vec![undated_balance(2, &mint, "1")],
+        );
+        let ctx = DecodeContext {
+            token_account_owners: [(held, seller.clone()), (fresh.clone(), pk(77))]
+                .into_iter()
+                .collect(),
+            ..DecodeContext::default()
+        };
+        assert_eq!(
+            hops(&decode_json(&p, &ctx)),
+            vec![(
+                Some(seller.as_str()),
+                Some(escrow.as_str()),
+                0,
+                "setAuthority"
+            )]
+        );
+
+        // Handed over where it lies, there is nothing to look up at all.
+        let p = payload(
+            &keys,
+            vec![hand_over(&fresh, &seller, &escrow)],
+            vec![undated_balance(2, &mint, "1")],
+            vec![undated_balance(2, &mint, "1")],
+        );
+        assert_eq!(
+            hops(&decode(&p)),
+            vec![(
+                Some(seller.as_str()),
+                Some(escrow.as_str()),
+                0,
+                "setAuthority"
+            )]
+        );
+    }
+
+    /// Read last, a hand-over takes the number after the events the older
+    /// decoder read, so a stored transaction read again is only added to
+    /// (`data-model::activity::contradicts`). Here a 2021 transfer reaches a
+    /// wallet whose account is then signed over, both in one transaction.
+    #[test]
+    fn a_hand_over_after_a_reported_transfer_is_the_next_event() {
+        let (mint, held, fresh) = (pk(1), pk(2), pk(3));
+        let (sender, holder, escrow) = (pk(9), pk(10), pk(11));
+        let keys = vec![sender.clone(), held.clone(), fresh.clone()];
+        let p = payload(
+            &keys,
+            vec![
+                spl(
+                    "initializeAccount",
+                    json!({"account": fresh, "mint": mint, "owner": holder}),
+                ),
+                spl(
+                    "transfer",
+                    json!({"source": held, "destination": fresh, "amount": "1"}),
+                ),
+                hand_over(&fresh, &holder, &escrow),
+            ],
+            vec![undated_balance(1, &mint, "1")],
+            vec![undated_balance(2, &mint, "1")],
+        );
+        let ctx = DecodeContext {
+            token_account_owners: [(held, sender.clone())].into_iter().collect(),
+            ..DecodeContext::default()
+        };
+        assert_eq!(
+            hops(&decode_json(&p, &ctx)),
+            vec![
+                (Some(sender.as_str()), Some(holder.as_str()), 0, "transfer"),
+                (
+                    Some(holder.as_str()),
+                    Some(escrow.as_str()),
+                    1,
+                    "setAuthority"
+                ),
+            ]
+        );
+    }
+
+    /// The owner map is built from these pairs twice over: the first pair of an
+    /// account says whose it was before, the last whose it is from here on.
+    #[test]
+    fn harvested_owners_come_in_the_order_they_held_the_account() {
+        let (mint, account, fresh) = (pk(1), pk(2), pk(3));
+        let (seller, escrow, wallet) = (pk(10), pk(11), pk(12));
+        let keys = vec![seller.clone(), account.clone(), fresh.clone()];
+        let opening = spl(
+            "initializeAccount3",
+            json!({"account": fresh, "mint": mint, "owner": wallet}),
+        );
+        let mut p = payload(
+            &keys,
+            vec![opening, hand_over(&account, &seller, &escrow)],
+            vec![undated_balance(1, &mint, "1")],
+            vec![undated_balance(1, &mint, "1")],
+        );
+        assert_eq!(
+            harvest_token_account_owners(&p),
+            vec![
+                (fresh.clone(), wallet),
+                (account.clone(), seller.clone()),
+                (account.clone(), escrow.clone()),
+            ]
+        );
+
+        // Balances that name the owner agree with it, before and after.
+        p["transaction"]["meta"]["preTokenBalances"] = json!([balance(1, &mint, &seller, "1", 0)]);
+        p["transaction"]["meta"]["postTokenBalances"] = json!([balance(1, &mint, &escrow, "1", 0)]);
+        let owners: Vec<String> = harvest_token_account_owners(&p)
+            .into_iter()
+            .filter(|(of, _)| *of == account)
+            .map(|(_, owner)| owner)
+            .collect();
+        assert_eq!(
+            owners,
+            vec![seller.clone(), seller.clone(), escrow.clone(), escrow]
+        );
+
+        // A failed transaction opened nothing and gave nothing away. What its
+        // balances say is still so.
+        p["transaction"]["meta"]["err"] = json!({"InstructionError": [1, "Custom"]});
+        p["transaction"]["meta"]["postTokenBalances"] = json!([balance(1, &mint, &seller, "1", 0)]);
+        assert_eq!(
+            harvest_token_account_owners(&p),
+            vec![(account.clone(), seller.clone()), (account, seller)]
+        );
     }
 
     /// One signature, two assets — the swap shape. Each asset's own counter

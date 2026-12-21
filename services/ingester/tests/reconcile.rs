@@ -825,6 +825,118 @@ async fn a_timeline_that_contradicts_the_owner_is_swept_back_in(pool: PgPool) {
     assert!(again.is_noop());
 }
 
+/// A token account signed over from one wallet to another, which is how
+/// marketplaces list and delist: the token stays in it. In the `getTransaction`
+/// nesting, inside the marketplace's own instruction.
+fn hand_over_tx(mint: &str, from: &str, to: &str, slot: i64) -> Value {
+    let account = pk(60);
+    let balance = |owner: &str| {
+        json!([{
+            "accountIndex": 1, "mint": mint, "owner": owner,
+            "uiTokenAmount": {"amount": "1", "decimals": 0},
+        }])
+    };
+    json!({
+        "slot": slot,
+        "transaction": {
+            "message": {
+                "accountKeys": [{"pubkey": from}, {"pubkey": account}],
+                "instructions": [{"programId": pk(92), "accounts": [from, account, mint]}],
+            },
+        },
+        "meta": {
+            "err": null,
+            "fee": 5_000,
+            "preTokenBalances": balance(from),
+            "postTokenBalances": balance(to),
+            "innerInstructions": [{"index": 0, "instructions": [{
+                "program": "spl-token",
+                "programId": pk(90),
+                "parsed": {"type": "setAuthority", "info": {
+                    "account": account, "authority": from,
+                    "authorityType": "accountOwner", "newAuthority": to,
+                }},
+            }]}],
+        },
+    })
+}
+
+/// PIG-187, the state 1 247 assets were in: listed on a marketplace, owned by
+/// its escrow, and a timeline that ends on the seller because no event in
+/// those transactions could be read. Every sweep walked them again and
+/// recorded nothing. Now one does, whatever happened since: listed, delisted
+/// and listed again, met newest first the way the walk goes.
+#[sqlx::test(migrations = "../../crates/data-model/migrations")]
+#[ignore = "needs DATABASE_URL"]
+async fn the_sweep_completes_the_timeline_of_an_asset_an_escrow_holds(pool: PgPool) {
+    let (mint, seller, escrow) = (pk(1), pk(10), pk(11));
+    let collection_id = allowlist_collection(&pool, std::slice::from_ref(&mint)).await;
+    insert_asset(&pool, collection_id, &mint, &seller, 100).await;
+    record_prior_event(&pool, collection_id, &mint, 400).await;
+    sqlx::query("UPDATE assets SET owner = $2, owner_slot = 999 WHERE address = $1")
+        .bind(&mint)
+        .bind(&escrow)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(activity::drifted_count(&pool).await.unwrap(), 1);
+
+    let moves = [
+        (sig(3), 700, &seller, &escrow),
+        (sig(2), 600, &escrow, &seller),
+        (sig(1), 500, &seller, &escrow),
+    ];
+    let mut fake = FakeHelius::bind().await;
+    fake.serve(Script {
+        slot: 1_000,
+        assets: BTreeMap::from([(mint.clone(), das_asset(&mint, &escrow, false))]),
+        signatures: BTreeMap::from([(
+            mint.clone(),
+            moves
+                .iter()
+                .map(|(signature, slot, ..)| signature_at(signature, *slot))
+                .collect(),
+        )]),
+        transactions: moves
+            .iter()
+            .map(|(signature, slot, from, to)| {
+                (signature.clone(), hand_over_tx(&mint, from, to, *slot))
+            })
+            .collect(),
+        ..Script::default()
+    });
+    let das = fake.client();
+    let pipeline = pipeline(&pool, &das);
+
+    let report = reconcile::run(&pool, &das, &pipeline, Some(1_000))
+        .await
+        .unwrap();
+    assert_eq!(report.recorded(), 3, "{:?}", report.collections);
+    assert_eq!(activity::drifted_count(&pool).await.unwrap(), 0);
+    assert!(report.integrity.is_healthy(), "{:?}", report.integrity);
+    let held: Vec<(String, i64, Option<i64>)> = sqlx::query_as(
+        "SELECT owner, from_slot, to_slot FROM ownership_history ORDER BY from_slot",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        held,
+        [
+            (seller.clone(), 400, Some(500)),
+            (escrow.clone(), 500, Some(600)),
+            (seller, 600, Some(700)),
+            (escrow, 700, None),
+        ]
+    );
+
+    let again = reconcile::run(&pool, &das, &pipeline, Some(1_000))
+        .await
+        .unwrap();
+    assert!(again.is_noop());
+    assert_eq!(again.signatures(), 0, "nothing left to walk for");
+}
+
 #[sqlx::test(migrations = "../../crates/data-model/migrations")]
 #[ignore = "needs DATABASE_URL"]
 async fn the_probe_corrects_a_stale_owner_without_reading_every_asset(pool: PgPool) {
@@ -1154,10 +1266,11 @@ async fn a_burn_das_never_flags_is_read_from_the_mint_and_recorded(pool: PgPool)
 #[sqlx::test(migrations = "../../crates/data-model/migrations")]
 #[ignore = "needs DATABASE_URL"]
 async fn a_burned_asset_with_no_history_gets_its_burn_and_nothing_older(pool: PgPool) {
-    // A third of the catalogue has never been crawled, and some of the 685
-    // were burned in 2022. Such an asset has no floor to walk back to, and
-    // this path prices nothing — so it takes the burn and stops, leaving the
-    // sale below it for `backfill-activity` to store as a sale.
+    // A third of the catalogue had never been crawled when the 685 were
+    // found, and some of them were burned in 2022. Such an asset has no floor
+    // to walk back to, and this path prices nothing — so it takes the burn and
+    // stops, leaving the sale below it for `backfill-activity` to store as a
+    // sale.
     let (mint, holder, seller) = (pk(1), pk(10), pk(11));
     let collection_id = allowlist_collection(&pool, std::slice::from_ref(&mint)).await;
     insert_asset(&pool, collection_id, &mint, &holder, 100).await;

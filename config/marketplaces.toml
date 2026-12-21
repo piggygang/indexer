@@ -57,18 +57,27 @@ label = "Tensor"
 program_id = "HYPERfwdTjyJ2SCaKHmpF2MtrXqWxrsotYDsTrshHWq8"
 label = "Hyperspace"
 
-# ---------------------------------------------------------------------------
-# Deliberately NOT enabled: HZaWndaNWHFDd9Dhk5pqUUtsmoBCqzb1MLu3NAh1VX6B
-#
-# It is certainly an escrow marketplace, and a busy one in this collection's
-# 2021-22 history: listings move the pig to the constant escrow wallet
-# 4pUQS4Jo2dsfWzt3VgHXy3H6RYnEDd11oWPiaM2rdAPw, and its sales pay a royalty to
-# the collection's update authority. Its instructions include `Unlist`.
-#
-# What could not be established is *whose* it is. Helius does not parse it and
-# it is in no public program-address mapping, so any label here would be a
-# guess — and `marketplace` is served verbatim to API clients. Its sales are
-# therefore recorded as honest transfers with the price already derived in
-# `details.price_candidate`, so identifying it later costs one line here plus
-# `backfill-activity --reprice-only`. No re-crawl.
-# ---------------------------------------------------------------------------
+# Magic Eden's AMM, which also fills its collection offers. Its own source
+# states the id: `declare_id!` in programs/mmm/src/lib.rs of
+# github.com/me-foundation/mmm (read on 2026-12-21).
+[[marketplaces]]
+program_id = "mmm3XBJg5gk8XJxEKBvdgptZz6SgK4tXvn36sodowMc"
+label = "Magic Eden"
+note = "mmm, for pools and collection offers."
+
+# Helius does not parse this program, and until PIG-187 it was left out:
+# plainly a marketplace (listings go to the escrow wallet
+# 4pUQS4Jo2dsfWzt3VgHXy3H6RYnEDd11oWPiaM2rdAPw, sales pay the collection's
+# royalty), but nothing found said whose. It is Alpha Art's, by sources that do
+# not repeat one another (read on 2026-12-21):
+#   - the label sets of Flipside and of SolanaFM, both kept in
+#     github.com/spire-fyi/spire_fyi, data/all_programs_*_labels.csv;
+#   - sale bots from when it traded. One, github.com/milktoastlab/SolanaNFTBot,
+#     links the program's sales to alpha.art and has one of them as a test;
+#   - the escrow wallet is AlphaArt's in three other projects, among them
+#     github.com/theskeletoncrew/air-support.
+# One tax tool (hodgerpodger/staketaxcsv) has it as Magic Eden's. Magic Eden's
+# programs are the three above.
+[[marketplaces]]
+program_id = "HZaWndaNWHFDd9Dhk5pqUUtsmoBCqzb1MLu3NAh1VX6B"
+label = "Alpha Art"

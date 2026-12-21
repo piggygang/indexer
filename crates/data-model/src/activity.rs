@@ -37,6 +37,8 @@
 //! at the offending statement. Callers must handle a failing commit; see
 //! [`is_retryable_conflict`].
 
+use std::collections::BTreeMap;
+
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 use sqlx::{PgExecutor, Postgres, Transaction};
@@ -297,11 +299,17 @@ pub async fn record(
         // Forward-only, and compares the OWNER not the slot — the same choice
         // `assets::UPSERT_ASSETS` makes, so a re-observation of an unchanged
         // owner never fires `assets_updated_at`.
+        //
+        // The slot the owner was last seen at counts as forward here, unlike
+        // there: this event was just found to come after the one before it, so
+        // the second move of a slot is the later one. Left where the first one
+        // put it, an asset that was listed and bought in one slot would belong
+        // to the escrow until a reconciliation looked.
         let moved = sqlx::query(
             "UPDATE assets \
                 SET owner = $2, owner_slot = $3 \
               WHERE id = $1 AND NOT burned \
-                AND (owner_slot IS NULL OR $3 > owner_slot) \
+                AND (owner_slot IS NULL OR $3 >= owner_slot) \
                 AND owner IS DISTINCT FROM $2",
         )
         .bind(event.asset_id)
@@ -715,13 +723,14 @@ pub async fn dirty_assets<'e>(
 /// which is provably wrong — a transfer moved the asset, a DAS state sweep
 /// patched the owner column, and the event that moved it was never recorded.
 ///
-/// Deliberately **not** "has an owner and no history at all". Measured on
-/// production, 35% of tracked assets are in that state, because the archival
-/// activity backfill has never been run over the whole catalogue — so it means
-/// "not crawled yet", not "the stream dropped something". Folding it in here
-/// would turn every hourly reconciliation into an archival crawl of 2,000
-/// assets against a 10 rps budget. `backfill-activity --slug` is the tool for
-/// that; this is the tool for a timeline that disagrees with itself.
+/// Deliberately **not** "has an owner and no history at all". That means "not
+/// crawled yet", not "the stream dropped something": 35% of production's
+/// assets were in that state when this was written, and every asset of a newly
+/// added collection is until the archival backfill has been over it
+/// ([`crate::coverage`] counts them). Folding it in here would turn every
+/// hourly reconciliation into an archival crawl of 2,000 assets against a
+/// 10 rps budget. `backfill-activity --slug` is the tool for that; this is the
+/// tool for a timeline that disagrees with itself.
 ///
 /// Read by both the reconciliation sweep and `backfill-activity --drifted`,
 /// for the reason [`owner_agrees`] states about its own predicate: the metric
@@ -806,12 +815,106 @@ pub async fn dirty_count<'e>(exec: impl PgExecutor<'e>) -> sqlx::Result<i64> {
         .await
 }
 
+/// One ownership event, as far as its place in a timeline goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Hop<'a> {
+    pub slot: i64,
+    pub signature: &'a str,
+    /// The event's ordinal within its transaction.
+    pub seq: i16,
+    pub from_owner: Option<&'a str>,
+    /// `None` is a burn.
+    pub to_owner: Option<&'a str>,
+}
+
+/// Puts one asset's ownership events in the order they happened in.
+///
+/// By slot, and inside a transaction by `seq`. Between two transactions of one
+/// slot nothing that is stored says which came first, but the token does: only
+/// its holder can send it. So a slot goes on with the transaction whoever
+/// holds the token at that point sent, and where none of them is — the move
+/// before is missing — with one that no other of the slot leads up to. What
+/// that leaves open, senders nobody could name above all, stays in the order
+/// given.
+///
+/// It is rare, and it is real: a bot buys a pig on one marketplace and sells
+/// it on another inside one slot. The other way round, the pig is sold before
+/// it is bought and its timeline ends on the bot, for good — no crawl finds
+/// an event that is missing, because none is. Until 2026-12 the order was
+/// `(slot, seq)` and then whichever row was stored first, which was wrong for
+/// two of the three assets that have such a slot; and a listing bought in the
+/// slot it was made in became the same case the day the decoder learned to
+/// read listings (PIG-187).
+///
+/// The one definition of the order: the ownership rebuild derives the
+/// intervals in it, and the archival crawl judges and writes its events in it.
+pub fn in_timeline_order<T>(events: Vec<T>, hop: impl for<'a> Fn(&'a T) -> Hop<'a>) -> Vec<T> {
+    let order = {
+        let hops: Vec<Hop<'_>> = events.iter().map(hop).collect();
+        timeline_order(&hops)
+    };
+    let mut events: Vec<Option<T>> = events.into_iter().map(Some).collect();
+    order.into_iter().filter_map(|i| events[i].take()).collect()
+}
+
+/// [`in_timeline_order`], as positions in `hops`.
+fn timeline_order(hops: &[Hop<'_>]) -> Vec<usize> {
+    // Each slot's transactions, in the order given.
+    let mut slots: BTreeMap<i64, Vec<Vec<usize>>> = BTreeMap::new();
+    for (i, hop) in hops.iter().enumerate() {
+        let transactions = slots.entry(hop.slot).or_default();
+        match transactions
+            .iter_mut()
+            .find(|tx| hops[tx[0]].signature == hop.signature)
+        {
+            Some(tx) => tx.push(i),
+            None => transactions.push(vec![i]),
+        }
+    }
+
+    let mut order = Vec::with_capacity(hops.len());
+    let mut holder: Option<&str> = None;
+    for mut waiting in slots.into_values() {
+        for tx in &mut waiting {
+            tx.sort_by_key(|&i| hops[i].seq);
+        }
+        while !waiting.is_empty() {
+            // From whom to whom each transaction takes the token, end to end.
+            let ends: Vec<_> = waiting
+                .iter()
+                .map(|tx| (hops[tx[0]].from_owner, hops[tx[tx.len() - 1]].to_owner))
+                .collect();
+            let follows = |to: Option<&str>, from: Option<&str>| to.is_some() && to == from;
+            // `min_by_key` keeps the first of equals: the order given.
+            let next = (0..ends.len())
+                .min_by_key(|&n| {
+                    let (from, to) = ends[n];
+                    let others = || (0..ends.len()).filter(move |&other| other != n);
+                    (
+                        !follows(holder, from),
+                        others().any(|other| follows(ends[other].1, from)),
+                        // Of two the holder sent, first the one it comes back
+                        // from: A to B and B to A before A to C.
+                        !others().any(|other| follows(to, ends[other].0)),
+                    )
+                })
+                .unwrap_or_default();
+            holder = ends[next].1;
+            order.extend(waiting.remove(next));
+        }
+    }
+    order
+}
+
 #[derive(sqlx::FromRow)]
 struct HistoryEvent {
     id: i64,
+    signature: String,
+    seq: i16,
     slot: i64,
     block_time: DateTime<Utc>,
     kind: String,
+    from_owner: Option<String>,
     to_owner: Option<String>,
 }
 
@@ -823,8 +926,8 @@ pub struct Rebuilt {
     pub was_dirty: bool,
 }
 
-/// Re-derives an asset's ownership intervals from its stored activity, in
-/// `(slot, seq)` order, and clears `ownership_dirty`.
+/// Re-derives an asset's ownership intervals from its stored activity, in the
+/// order [`in_timeline_order`] puts it in, and clears `ownership_dirty`.
 ///
 /// This is the repair half of the writer contract — the migration describes it
 /// as "delete the asset's intervals, re-derive from activity ordered by slot,
@@ -848,15 +951,22 @@ pub async fn rebuild_ownership(
         .await?;
 
     let events: Vec<HistoryEvent> = sqlx::query_as(
-        "SELECT id, slot, block_time, kind, to_owner \
+        "SELECT id, signature, seq, slot, block_time, kind, from_owner, to_owner \
            FROM activity \
           WHERE asset_id = $1 AND kind = ANY($2::text[]) \
-          ORDER BY slot, seq, id",
+          ORDER BY id",
     )
     .bind(asset_id)
     .bind(EventKind::public_strings())
     .fetch_all(&mut **tx)
     .await?;
+    let events = in_timeline_order(events, |event| Hop {
+        slot: event.slot,
+        signature: &event.signature,
+        seq: event.seq,
+        from_owner: event.from_owner.as_deref(),
+        to_owner: event.to_owner.as_deref(),
+    });
 
     // Walk the timeline, closing the previous interval at each ownership
     // change. `open` carries the row we have not written yet, so a burn or the
@@ -962,6 +1072,139 @@ mod tests {
 
     fn check(stored: &[StoredEvent], decoded: &[(i16, EventKind, Option<&str>)]) -> bool {
         contradicts(&stored.iter().collect::<Vec<_>>(), decoded)
+    }
+
+    /// `(slot, signature, seq, from, to)`; an empty name is nobody.
+    type Given = (i64, &'static str, i16, &'static str, &'static str);
+
+    /// The receivers, in the order the events are put in.
+    fn receivers(events: &[Given]) -> Vec<&'static str> {
+        let known = |name: &'static str| (!name.is_empty()).then_some(name);
+        in_timeline_order(events.to_vec(), |event: &Given| Hop {
+            slot: event.0,
+            signature: event.1,
+            seq: event.2,
+            from_owner: known(event.3),
+            to_owner: known(event.4),
+        })
+        .into_iter()
+        .map(|event| event.4)
+        .collect()
+    }
+
+    /// Whatever order they arrive in: slots in order, and the events of one
+    /// transaction in theirs, with no other transaction in between.
+    #[test]
+    fn a_timeline_goes_by_slot_and_within_a_transaction_by_seq() {
+        assert_eq!(
+            receivers(&[
+                (30, "z", 1, "C", "D"),
+                (20, "y", 0, "A", "B"),
+                (10, "x", 0, "", "A"),
+                (30, "z", 0, "B", "C"),
+            ]),
+            ["A", "B", "C", "D"]
+        );
+        // `(slot, seq)` alone would put the return between the two moves.
+        assert_eq!(
+            receivers(&[
+                (10, "x", 0, "", "A"),
+                (20, "back", 0, "C", "A"),
+                (20, "out", 0, "A", "B"),
+                (20, "out", 1, "B", "C"),
+            ]),
+            ["A", "B", "C", "A"]
+        );
+    }
+
+    /// Nothing stored orders two transactions of one slot, and the token does:
+    /// it can only be sent by who has it. Every pair is given both ways round,
+    /// because "the right one happened to come first" is what was wrong.
+    #[test]
+    fn a_slots_transactions_go_in_the_order_the_token_allows() {
+        let both_ways = |before: &[Given], one: Given, other: Given| {
+            let given = |pair: [Given; 2]| receivers(&[before, &pair].concat());
+            let read = given([one, other]);
+            assert_eq!(read, given([other, one]), "the order given decided");
+            read
+        };
+        let minted = (10, "mint", 0, "", "A");
+
+        // Listed, and bought in the same slot.
+        let listed = (20, "list", 0, "A", "escrow");
+        let bought = (20, "buy", 0, "escrow", "B");
+        assert_eq!(both_ways(&[minted], listed, bought), ["A", "escrow", "B"]);
+
+        // Bought and sold on, and the listing before it was never recorded:
+        // nobody the timeline knows sent either, and one still leads to the
+        // other.
+        let resold = (20, "resell", 0, "B", "C");
+        assert_eq!(both_ways(&[minted], bought, resold), ["A", "B", "C"]);
+
+        // Minted and moved in the slot of the mint.
+        let moved = (10, "move", 0, "A", "B");
+        assert_eq!(both_ways(&[], minted, moved), ["A", "B"]);
+
+        // Moved and burned.
+        let burned = (20, "burn", 0, "escrow", "");
+        assert_eq!(both_ways(&[minted], listed, burned), ["A", "escrow", ""]);
+
+        // The same, sent there by somebody nobody could name. A burn leaves
+        // the token with nobody, and that is not the unnamed sender.
+        let arrived = (20, "arrive", 0, "", "escrow");
+        assert_eq!(both_ways(&[minted], arrived, burned), ["A", "escrow", ""]);
+    }
+
+    /// Three moves in one slot, and the one that led to them is missing. Each
+    /// of the first two leads to another one, so only the one that nothing
+    /// leads up to can be the first.
+    #[test]
+    fn a_slot_starts_with_the_transaction_no_other_leads_up_to() {
+        let minted = (10, "mint", 0, "", "A");
+        let hops = [
+            (20, "one", 0, "escrow", "B"),
+            (20, "two", 0, "B", "C"),
+            (20, "three", 0, "C", "D"),
+        ];
+        for [i, j, k] in [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ] {
+            assert_eq!(
+                receivers(&[minted, hops[i], hops[j], hops[k]]),
+                ["A", "B", "C", "D"]
+            );
+        }
+    }
+
+    /// Two transactions the holder sent, one of which it gets the token back
+    /// from: that one was first, or the other could not have been sent.
+    #[test]
+    fn a_slot_does_not_leave_a_round_trip_behind() {
+        let out = (20, "out", 0, "A", "B");
+        let back = (20, "back", 0, "B", "A");
+        let gone = (20, "gone", 0, "A", "C");
+        for given in [[out, back, gone], [gone, back, out], [back, gone, out]] {
+            assert_eq!(
+                receivers(&[&[(10, "mint", 0, "", "A")], given.as_slice()].concat()),
+                ["A", "B", "A", "C"]
+            );
+        }
+    }
+
+    /// Where no sender is known there is nothing to go by, and the order given
+    /// stays: a rule that shuffled those would invent an order.
+    #[test]
+    fn unknown_senders_keep_the_order_they_came_in() {
+        let minted = (10, "mint", 0, "", "A");
+        let first = (20, "z", 0, "", "B");
+        let second = (20, "a", 0, "", "C");
+        assert_eq!(receivers(&[minted, first, second]), ["A", "B", "C"]);
+        assert_eq!(receivers(&[minted, second, first]), ["A", "C", "B"]);
     }
 
     /// The same reading again, and a reading that only adds to the stored one

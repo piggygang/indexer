@@ -1531,9 +1531,20 @@ the assets this issue exists for.
 
 The crawl therefore harvests a token-account → wallet map from the same
 transactions (the ATA program's `create` names the wallet; `initializeAccount`
-names the owner) and hands it to the decoder as
-`DecodeContext::token_account_owners`. On the pig above that resolved 11 of 11
-token accounts and produced a contiguous chain ending on the DAS owner.
+names the owner; a `setAuthority` names the owner before and after it) and
+hands it to the decoder as `DecodeContext::token_account_owners`. On the pig
+above that resolved 11 of 11 token accounts and produced a contiguous chain
+ending on the DAS owner.
+
+**The map moves on with the transactions** (PIG-187). A token account can be
+given to another wallet, which is how the marketplaces of 2021 took a listing
+([below](#escrow-custody-is-recorded-honestly)). The map used to hold one owner
+per account for all time, so a row stored for 2021 can name a wallet that got
+the account later: on 2026-12-21, 3 900 rows from before November 2021 named the
+Piggy staking vault, which is first seen taking a pig on 2021-11-21. Now every
+account starts with the first owner any transaction names and changes hands as
+the crawl reads on, in slot order. Only `--reclassify` corrects the rows already
+stored, because the new reading contradicts them.
 
 ### Pricing a sale
 
@@ -1546,6 +1557,25 @@ charging a taker fee or royalty *on top* of the list price (+0.3% to +7.5%), so
 our number is the larger, and one Solanart sale differs by a single lamport of
 rent rounding. We also price 20 sales Helius's parser cannot attribute at all.
 
+An accepted bid is paid out of an escrow, and the buyer's wallet does not move.
+The price is then **what that escrow gave** (PIG-187): the largest amount any
+one account gave, and never more than all of them gave less what came back to
+the buyer, since an escrow can hold more than the bid. Of 22 accepted bids whose
+price Magic Eden's own log states, 20 match to the lamport and two are 0.25%
+under, where the bidder got a rebate. `price_candidate.source` says which side a
+price was read from: `buyer`, `escrow` (`credited` in rows from before), or
+`seller` as a last resort, which is a lower bound.
+
+**Money in a transaction is not yet a price** (PIG-187):
+
+- Whoever gives an NFT away is not the one who pays for it, and whoever gets it
+  is not the one who is paid. Without that rule 451 DigitalEyes listings of 2021
+  were served as sales at 0.0116 SOL, which is what it cost to list.
+- An NFT that is paid for with another NFT has no price. The money beside it is
+  the marketplace's fee.
+- Below 0.006 SOL it is taken for account rent. All 9 sales stored below that
+  had rent in their price, and the cheapest one that had not cost 0.00615 SOL.
+
 A marketplace move we cannot price stays an honest `transfer`:
 `activity_sale_has_price` forbids a priceless sale, and inventing one would be
 worse. The derived amount goes into `details.price_candidate` either way —
@@ -1556,7 +1586,9 @@ sales in 0.1 s against a deliberately unroutable RPC endpoint.
 Only rows this backfill wrote carry a candidate; the live pipeline records the
 program ids but no amount, so repricing a transfer the *ingester* stored means
 re-crawling that asset (`--address <mint> --reclassify`) rather than
-`--reprice-only`.
+`--reprice-only`. And that pass takes the candidate as it finds it: one from
+before PIG-187 was read by the rules of its day, and only `--reclassify` reads it
+again.
 
 ### Venues live in config, never in Rust
 
@@ -1568,20 +1600,30 @@ can be learned without a contract change.
 
 Two entries were confirmed against this collection's own history (Helius parses
 their transactions as `NFT_SALE/MAGIC_EDEN` and `NFT_SALE/SOLANART`); the rest
-come from public program-address mappings. One busy escrow program
-(`HZaWnda…`) is deliberately **left out**: it is certainly a marketplace — pigs
-list into a constant escrow wallet and its sales pay the collection's royalty —
-but no public mapping names it, and a guessed brand would be served to API
-clients as fact. Its sales are honest transfers with the price already derived,
-so identifying it costs one line plus `--reprice-only`.
+come from public program-address mappings. One of them was **left out** at
+first. The program `HZaWnda…` was certainly a marketplace — pigs list into a
+constant escrow wallet and its sales pay the collection's royalty — but nothing
+found by then said whose, and a guessed brand would be served to API clients as
+fact. PIG-187 found it: it is **Alpha Art**, and the evidence is beside its
+entry. Its sales had been stored as honest transfers with the price already
+derived, so naming it takes that entry plus `--reprice-only`. The same issue
+added Magic Eden's third program, which fills its collection offers.
 
 ### Escrow custody is recorded honestly
 
-An escrow-era listing physically moves the pig to a marketplace-owned account,
-so the chain shows the escrow as owner for the listing period. That is what the
-chain says, and it is what keeps the derived history consistent with
-`assets.owner` — DAS reports the escrow as owner too — so
-`integrity_owner_mismatch` stays empty.
+A listing hands the pig to the marketplace, so the chain shows the escrow as
+owner for the listing period. That is what the chain says, and it is what keeps
+the derived history consistent with `assets.owner` — DAS reports the escrow as
+owner too — so `integrity_owner_mismatch` stays empty.
+
+There are two ways to hand it over. The token moves into an account of the
+marketplace's, or the seller signs their whole token account over to it and the
+token stays where it is. Magic Eden's first two programs, DigitalEyes, Solanart
+and the Piggy staking program do the second, and Alpha Art did both; a delisting
+or an unstaking signs the account back, and with Magic Eden's first program so
+does the sale, to the buyer. Only the first way was read until PIG-187
+([how it is now](#live-pipeline-alg-623)), so what was stored before lacks those
+events ([how much that was](#coverage-pig-187)).
 
 ### Metaplex Core is classified from its own instructions
 
@@ -1610,6 +1652,9 @@ after writing, so its `still disagree with DAS` count and this query cannot
 drift apart. Over 40 SOL Gang pigs: 1 055 signatures, 295 events, 45 sales,
 **0 mismatches**, and a second run with `--expect-unchanged` writes nothing.
 
+It says where a timeline *ends*, though, and nothing about what is missing on
+the way: `indexer-admin coverage` counts both ([Coverage](#coverage-pig-187)).
+
 An out-of-order event — one older than what the live pipeline already recorded
 — is stored but not applied, exactly as the writer contract says; the crawl
 then runs `rebuild_ownership` for that asset itself, so a backfill over a
@@ -1621,6 +1666,67 @@ the crawl writes none of that reading and counts the events as `contradicted`
 (the cross-check line prints the total, the log names each asset and signature).
 `--address <mint> --reclassify` is the remedy; see
 [Live pipeline](#live-pipeline-alg-623) for why half of it is worse than none.
+
+### Coverage (PIG-187)
+
+How much of each asset's history is recorded, and what the rest lacks:
+
+```sh
+cargo run -p indexer-admin -- coverage                        # one row per collection
+cargo run -p indexer-admin -- coverage --slug pig-mud --list  # and each incomplete asset, with why
+```
+
+It reads the database and nothing else, and prints a Markdown table. The
+baseline, production on 2026-12-21:
+
+| collection      | assets | burned | no mint | never crawled | unverifiable | owner mismatch | with a gap |  gaps | complete |
+| --------------- | -----: | -----: | ------: | ------------: | -----------: | -------------: | ---------: | ----: | -------: |
+| piggy-sol-gang  |  10000 |   2160 |       0 |             0 |            0 |           1041 |       3407 |  5577 |     5689 |
+| piggy-girl-gang |   5000 |    584 |       0 |             0 |            0 |            192 |       1371 |  2267 |     3499 |
+| pig-mud         |   2073 |     82 |       0 |             0 |            0 |             14 |          1 |     1 |     2058 |
+| piggy-gang      |    747 |      2 |       0 |             0 |            0 |              0 |          0 |     0 |      747 |
+
+(Counted from the public API, before the command was deployed. The command has
+one more column, `to rebuild`: assets with stored events that are not applied
+yet.)
+
+An asset is **complete** when its timeline has the mint, has no gap, and ends on
+the owner the asset has, or with the burn of a burned one.
+
+- **No mint**: the timeline does not start at the beginning.
+- **Never crawled**: neither an event nor a signature is stored.
+  **Unverifiable**: signatures are, and none of them became an event.
+- **Owner mismatch**: `integrity_owner_mismatch`, the timeline ends on somebody
+  else.
+- **With a gap**: a move is missing on the way, so the next event is sent by
+  somebody who, as far as the timeline knows, did not have the NFT. No integrity
+  view sees that, because the event after a lost one puts the owner right again.
+
+So every asset had been crawled, and what was missing had one cause: an NFT that
+changes hands together with its token account
+([Live pipeline](#live-pipeline-alg-623)). Stored timelines do not mend
+themselves when the decoder learns to read that, so each collection takes one
+more crawl.
+
+**Pig Mud lacked 15 events, one for each of its 15 incomplete assets**: 14 Magic
+Eden listings, and a pig that left Alpha Art's escrow in a version-1
+transaction. The hourly sweep adds the 14 that show as a mismatch. The crawl adds
+all of them, and turns 43 stored transfers into the Alpha Art sales they were,
+where the collection had one sale before:
+
+```sh
+indexer-admin backfill-activity --slug pig-mud --reclassify --marketplaces /app/config/marketplaces.toml
+```
+
+**SOL Gang and Girl Gang need `--reclassify` too, and never a plain crawl.**
+Their rows of 2021 can name wallets that got the token account later
+([above](#pre-2022-transactions-carry-no-owner)). The new reading contradicts
+those, so a plain crawl leaves them and adds only what is missing around them.
+Rehearsed on 37 pigs of the two collections, with their recorded mainnet
+transactions: 10 were complete to begin with, 6 after a plain crawl, and all 37
+after `--reclassify`. A run after that changed nothing. By the number of calls
+those pigs took, the whole of both is about 2 M Helius credits and 6 hours at the
+default 10 requests a second; Pig Mud is about 0.15 M and 25 minutes.
 
 ## Live pipeline (ALG-623)
 
@@ -1673,6 +1779,18 @@ wallet, `seq` 0 and 1 — and so does a move-and-burn through an account that wa
 there all along, empty, and a second hop in one transaction, neither of which
 was read before. A token enters the ledger only from a pre-balance of exactly
 one token with no decimals, so an instruction is never believed on its own.
+
+**An NFT also changes hands without moving** (PIG-187). `setAuthority` with
+`accountOwner` gives a whole token account to another wallet, with the token
+still in it. That is how a pig is listed on Magic Eden and staked with the Piggy
+program ([above](#escrow-custody-is-recorded-honestly)). No `transfer` runs, so
+the decoder read nothing, and the timeline went on naming the seller. It is now
+a `transfer` from the wallet that signed the account over to the one that has
+it, with `setAuthority` in `details.instruction`. Only what the transaction
+leaves behind is reported, as the asset's last event of it: where a marketplace
+takes a listing and fills it in one transaction, the account is signed over and
+the token then leaves it, and that is the one move from the seller to the buyer
+it has always been read as. An empty account handed over is nobody's NFT.
 
 **And the amount is read.** The token program accepts a `transfer` or a `burn`
 of zero. An account holding an NFT, named by one, used to decode as a real
@@ -1748,8 +1866,9 @@ through the *same* decoder and writer tagged `source = 'reconcile'`.
 What it cannot recover, stated rather than papered over: an ownership
 round-trip inside one gap (a state diff sees no change), and a transaction that
 never names the asset — a legacy `spl_token::transfer` between two existing
-ATAs carries no mint, so neither the filter nor `getSignaturesForAddress(mint)`
-sees it. In both cases the *state* is still corrected and no activity row is
+ATAs carries no mint, and neither does a bare `setAuthority`, so neither the
+filter nor `getSignaturesForAddress(mint)` sees it. In both cases the *state* is
+still corrected and no activity row is
 invented. Measure the second one before relying on the timeline being complete;
 if coverage is short, ALG-624's periodic sweep is load-bearing rather than
 optional.
@@ -1782,6 +1901,15 @@ asset's open interval — or one whose `from_owner` disagrees with it, which
 means an intermediate event was missed — is stored and sets
 `assets.ownership_dirty`. `indexer-admin rebuild-ownership` re-derives that
 asset's intervals from stored activity and clears the flag.
+
+**Inside one slot, the token says what came first** (PIG-187). Nothing stored
+orders two transactions of one slot, and a bot does buy a pig on one marketplace
+and sell it on another inside one. Only the holder can send it, so a slot goes on
+with the transaction its holder sent, and what that leaves open stays in the
+order it was stored in (`activity::in_timeline_order`, used by the rebuild and
+by the crawl). The order used to be `(slot, seq)` and then whichever row came
+first, and of the three assets with such a slot two were stored as sold before
+they were bought.
 
 **Operational notes.** The binary supervises itself (Railway's default
 `ON_FAILURE` gives up after ten retries, and `deploy.restartPolicyType` is
@@ -2108,14 +2236,14 @@ The rules it keeps, and why:
   is the wrong thing to do to an asset whose only fault is an unrecorded burn.
   The day this was written the list stood at some 1 850, with 685 burns to add.
 - **For an asset with no recorded history, only the burning transaction is
-  written.** It has no floor, and a third of the catalogue has never been
-  crawled. Walking such an asset's whole life here would store every sale it
-  passed as a plain transfer — this path prices nothing — under the very
-  `(signature, seq)` the archival crawl wants for the priced row. So each
-  transaction is *decoded* first and replayed only if it burns this asset; the
-  rest is `backfill-activity`'s. Stopping once a burn had been recorded would
-  not be the same: a burn the node no longer has is never recorded, and that
-  walk would carry on down the history writing exactly those rows.
+  written.** It has no floor, and a third of the catalogue had not been crawled
+  when this was written. Walking such an asset's whole life here would store
+  every sale it passed as a plain transfer — this path prices nothing — under
+  the very `(signature, seq)` the archival crawl wants for the priced row. So
+  each transaction is *decoded* first and replayed only if it burns this asset;
+  the rest is `backfill-activity`'s. Stopping once a burn had been recorded
+  would not be the same: a burn the node no longer has is never recorded, and
+  that walk would carry on down the history writing exactly those rows.
 - **An owner DAS names for a burned asset is not news.** DAS still attributes a
   plain-burned NFT to its last holder, and neither writer will ever give a
   burned asset an owner. The diff — the sweep's and the probe's — used to call
@@ -2160,9 +2288,10 @@ the node's refusal for it. A walk is newest first and stops on an error, so
 nothing older than a version-1 transaction was recoverable for its asset
 either. Under `jsonParsed` such a transaction reads like any other where the
 decoder looks, and both burns decode as burns, so `getTransaction` now asks for
-version 1. `getTransactionsForAddress` (the archival crawl) and the WebSocket
-subscription still ask for 0: neither could be tried against Helius from where
-this was written.
+version 1. `getTransactionsForAddress` (the archival crawl) followed in PIG-187,
+after a pig had left a marketplace's escrow in a version-1 transaction on
+2026-12-16: Helius documents the option for that call, though it has not been
+tried against Helius from here. The WebSocket subscription still asks for 0.
 
 ### Everything that reconciles is a spawned task
 
@@ -2306,10 +2435,11 @@ Two consequences worth keeping:
   so a run says what it resumed from, and that is all. `reconcile::run` says so
   in its doc comment; do not re-couple them.
 - **An asset with no recorded activity falls back to the cursor**, not to 0.
-  35% of tracked assets are in that state because the archival backfill has
-  never covered the whole catalogue, so walking each one's full history inline
-  would turn an hourly sweep into an archival crawl. That is
-  `backfill-activity`'s job, not the sweep's.
+  35% of tracked assets were in that state when this was written, and every
+  asset of a newly added collection is, so walking each one's full history
+  inline would turn an hourly sweep into an archival crawl. That is
+  `backfill-activity`'s job, not the sweep's. Today the backfill has covered the
+  catalogue ([Coverage](#coverage-pig-187)).
 
 ### The drift backlog
 
@@ -2330,23 +2460,32 @@ read by both — the discipline `owner_agrees` already states: the metric and th
 repair must not be able to drift apart. It deliberately excludes "has an owner
 and no history at all", which means *not crawled yet*, not *drift*.
 
-**The sweep cannot drain all of it, and the phase timings say so.** Measured
-locally against the real catalogue: 53 drifted assets, 236 signatures walked,
-222 transactions replayed, `recorded=0`, `recover_ms=28819`. Those assets are
-drifted precisely because the move that changed them is invisible from the mint
-address — a plain `spl-token` transfer between two existing token accounts names
-neither the mint nor a wallet — and `recover_asset` walks the mint. Expanding to
-the asset's token accounts is `crates/activity`'s job and always has been, so
-the repair is `backfill-activity`, not the sweep:
+**For months the sweep drained none of it.** Measured locally against the real
+catalogue in September: 53 drifted assets, 236 signatures walked, 222
+transactions replayed, `recorded=0`, `recover_ms=28819`. The explanation given
+here was a move that cannot be seen from the mint address, which is what
+`recover_asset` walks: a plain `spl-token` transfer between two existing token
+accounts names neither the mint nor a wallet. For a few assets that is so. For
+most, the walk fetched the very transaction and the decoder read nothing in it,
+because the pig had changed hands together with its token account
+([Live pipeline](#live-pipeline-alg-623)). On 2026-12-21 the backlog stood at
+1 247, and of 60 of them looked at, 56 end on their owner once hand-overs are
+read (PIG-187). So the sweep now drains most of it by itself.
+
+The other four are left to the crawl. Two had moved where only a token account
+shows it, which is where the crawl looks next, and two in a transaction that was
+already stored under an older reading. That takes `--reclassify`, as the 2021
+history of these pigs does anyway ([Coverage](#coverage-pig-187)):
 
 ```sh
-indexer-admin backfill-activity --drifted --limit 500
+indexer-admin backfill-activity --drifted --reclassify --limit 500
 ```
 
-Folding drift into the sweep is still right for the subset the mint *can* see;
-it just means a standing backlog of escrow-era moves shows up as a sweep that
-spends its whole rate budget and reports `recorded=0`. `recover_ms` next to
-`corrections` is how you tell that apart from a sweep that is genuinely busy.
+A backlog of such moves shows up as a sweep that spends its whole rate budget and
+reports `recorded=0`. `recover_ms` next to `corrections` is how you tell that
+apart from a sweep that is genuinely busy — and a `recorded=0` that does not go
+away is worth a look at one of the transactions it walked, which is how this one
+was found.
 
 ## Webhooks (the second transport)
 
@@ -3354,3 +3493,4 @@ a read, and it is recorded in the issue.
 - PIG-116 — the `devnet` Railway environment: its own Postgres, `api`, `ingester`, `admin`, `api.devnet.indexer.piggygang.net`, deploying `main` — done
 - PIG-139 — seed + backfill the devnet registry, register its webhook, verify live tracking
 - PIG-343 — burns read from the mint's supply in the hourly sweep, a move and a burn in one transaction decoded, version-1 transactions fetched — done
+- PIG-187 — history coverage measured (`indexer-admin coverage`), an NFT that changes hands with its token account decoded, Alpha Art and Magic Eden's collection offers named — done; the `--reclassify` crawls that apply it to stored history run after the deploy ([Coverage](#coverage-pig-187))

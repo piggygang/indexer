@@ -64,7 +64,8 @@ impl Verdict {
     }
 }
 
-/// Walks classified events, which the caller has ordered by `(slot, seq)`.
+/// Walks classified events, which the caller has put in the order they happened
+/// in (`activity::in_timeline_order`).
 pub fn derive(events: &[TimelineEvent]) -> Chain {
     let mut chain = Chain::default();
     let mut current: Option<String> = None;

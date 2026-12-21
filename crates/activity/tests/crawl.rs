@@ -13,9 +13,12 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use indexer_activity::{Options, Venues};
+use indexer_activity::classify::TimelineEvent;
+use indexer_activity::{chain, Options, Venues};
 use indexer_das::DasClient;
-use indexer_data_model::PgPool;
+use indexer_data_model::activity::{self, in_timeline_order, Hop, LiveEvent};
+use indexer_data_model::types::EventKind;
+use indexer_data_model::{coverage, PgPool};
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -516,4 +519,423 @@ async fn a_recrawl_does_not_write_a_new_reading_over_an_older_one(pool: PgPool) 
             ("burn".into(), 2)
         ]
     );
+}
+
+/// `setAuthority` as the node parses it: `from` signs the token account, and
+/// the token in it, over to `to`.
+fn hand_over(account: &str, from: &str, to: &str) -> Value {
+    spl(
+        "setAuthority",
+        json!({"account": account, "authority": from,
+               "authorityType": "accountOwner", "newAuthority": to}),
+    )
+}
+
+/// `(kind, from_owner, to_owner)` of everything stored, oldest first.
+async fn timeline(pool: &PgPool) -> Vec<(String, Option<String>, Option<String>)> {
+    sqlx::query_as("SELECT kind, from_owner, to_owner FROM activity ORDER BY slot, seq")
+        .fetch_all(pool)
+        .await
+        .unwrap()
+}
+
+/// PIG-187 end to end. A pig is listed on a marketplace that takes the whole
+/// token account into its escrow and moves nothing. Its timeline was crawled
+/// while the decoder read only moves, so it ends on the seller while DAS names
+/// the escrow. A plain re-crawl completes it: the reading of the stored
+/// transactions has not changed, so nothing contradicts them and nothing has
+/// to be reclassified.
+#[sqlx::test(migrations = "../data-model/migrations")]
+#[ignore = "needs DATABASE_URL"]
+async fn a_recrawl_adds_the_listing_an_older_decoder_could_not_read(pool: PgPool) {
+    let (mint, ata_a, ata_b) = (pk(1), pk(2), pk(3));
+    let (a, b, escrow, venue) = (pk(10), pk(11), pk(12), pk(92));
+    seed(&pool, &mint, &escrow).await;
+    // DAS named the escrow long after the last of these transactions.
+    sqlx::query("UPDATE assets SET owner_slot = 999")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let venues: Venues = [(venue.clone(), "Synthetic Market".to_string())]
+        .into_iter()
+        .collect();
+    let (mint_tx, sale_tx) = history(&mint, &ata_a, &ata_b, &a, &b, &venue);
+    let listing = |instruction: Value| {
+        Tx {
+            signature: sig(3),
+            slot: 300,
+            keys: vec![b.clone(), ata_b.clone(), pk(13), venue.clone()],
+            instructions: vec![
+                json!({"programId": venue, "accounts": [b, ata_b, mint]}),
+                instruction,
+            ],
+            pre: vec![balance(1, &mint, Some(&b), "1")],
+            post: vec![balance(1, &mint, Some(&escrow), "1")],
+            // The seller funds the marketplace's record of the listing. That
+            // rent is all the money there is, so this is not a sale.
+            lamports: vec![
+                (1_000_000_000, 997_760_840),
+                (2_039_280, 2_039_280),
+                (0, 2_234_160),
+                (1, 1),
+            ],
+        }
+        .value()
+    };
+    let crawl = |listing: Value| {
+        let script = BTreeMap::from([(
+            mint.clone(),
+            vec![mint_tx.clone(), sale_tx.clone(), listing],
+        )]);
+        let (pool, venues) = (&pool, &venues);
+        async move {
+            let mut fake = FakeHelius::bind().await;
+            fake.serve(script);
+            let das = DasClient::with_endpoint(&fake.base, "").unwrap();
+            run(pool, &das, venues).await.totals()
+        }
+    };
+
+    // What the decoder used to see in the listing: an instruction it did not
+    // know, and no event.
+    let before = crawl(listing(spl("unknown", json!({"account": ata_b})))).await;
+    assert_eq!((before.events, before.mismatched), (2, 1), "{before:?}");
+    let lacking = coverage::incomplete(&pool, None).await.unwrap();
+    assert_eq!(
+        lacking
+            .iter()
+            .map(|asset| (
+                asset.address.as_str(),
+                asset.derived_owner.as_deref(),
+                asset.observed_owner.as_deref()
+            ))
+            .collect::<Vec<_>>(),
+        [(mint.as_str(), Some(b.as_str()), Some(escrow.as_str()))]
+    );
+
+    let after = crawl(listing(hand_over(&ata_b, &b, &escrow))).await;
+    assert_eq!((after.events, after.sales), (1, 0), "{after:?}");
+    assert_eq!((after.contradicted, after.mismatched), (0, 0), "{after:?}");
+    let covered = &coverage::by_collection(&pool).await.unwrap()[0];
+    assert_eq!((covered.assets, covered.complete), (1, 1), "{covered:?}");
+    assert_eq!(
+        timeline(&pool).await.last().unwrap(),
+        &("transfer".into(), Some(b.clone()), Some(escrow.clone()))
+    );
+    let intervals: Vec<(String, i64, Option<i64>)> = sqlx::query_as(
+        "SELECT owner, from_slot, to_slot FROM ownership_history ORDER BY from_slot",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        intervals[1..],
+        [(b.clone(), 200, Some(300)), (escrow.clone(), 300, None)]
+    );
+
+    let again = crawl(listing(hand_over(&ata_b, &b, &escrow))).await;
+    assert!(again.is_noop(), "{again:?}");
+}
+
+/// The same marketplace mechanics in 2021, when no balance named an owner. The
+/// owner of each token account comes from the transactions around it, and has
+/// to change where a hand-over changes it: the escrow holds the account after
+/// the listing, so the token that goes back to the seller's other account is a
+/// delisting. With one owner per account for all time it was the seller moving
+/// their own token, which is no event, and the timeline ended on the escrow.
+#[sqlx::test(migrations = "../data-model/migrations")]
+#[ignore = "needs DATABASE_URL"]
+async fn an_account_handed_over_in_2021_belongs_to_the_escrow_from_then_on(pool: PgPool) {
+    let (mint, listed, returned, sold) = (pk(1), pk(2), pk(3), pk(4));
+    let (seller, escrow, buyer) = (pk(10), pk(12), pk(11));
+    seed(&pool, &mint, &buyer).await;
+    let opened = |account: &str, wallet: &str| {
+        json!({
+            "program": "spl-associated-token-account",
+            "programId": pk(91),
+            "parsed": {"type": "create",
+                       "info": {"account": account, "mint": mint, "wallet": wallet}},
+        })
+    };
+    let moved = |from: &str, to: &str| {
+        spl(
+            "transfer",
+            json!({"source": from, "destination": to, "amount": "1"}),
+        )
+    };
+    // Which account holds the token before and after, by its place in `keys`.
+    let step = |seed: u8, instructions: Vec<Value>, before: Option<u64>, after: u64| {
+        let held = |index: u64| balance(index, &mint, None, "1");
+        Tx {
+            signature: sig(seed),
+            slot: i64::from(seed) * 100,
+            keys: vec![
+                pk(50),
+                listed.clone(),
+                returned.clone(),
+                sold.clone(),
+                mint.clone(),
+            ],
+            instructions,
+            pre: before.map(held).into_iter().collect(),
+            post: vec![held(after)],
+            lamports: vec![(0, 0); 5],
+        }
+        .value()
+    };
+    let transactions = vec![
+        // Nothing in this one says whose account that is. The first that does
+        // is the listing, and it says whose it was until then.
+        step(
+            1,
+            vec![spl("mintTo", json!({"account": listed, "mint": mint}))],
+            None,
+            1,
+        ),
+        step(2, vec![hand_over(&listed, &seller, &escrow)], Some(1), 1),
+        step(
+            3,
+            vec![opened(&returned, &seller), moved(&listed, &returned)],
+            Some(1),
+            2,
+        ),
+        // Listed again from the other account, and sold out of it.
+        step(4, vec![hand_over(&returned, &seller, &escrow)], Some(2), 2),
+        step(
+            5,
+            vec![opened(&sold, &buyer), moved(&returned, &sold)],
+            Some(2),
+            3,
+        ),
+    ];
+
+    let mut fake = FakeHelius::bind().await;
+    fake.serve(BTreeMap::from([(mint.clone(), transactions)]));
+    let das = DasClient::with_endpoint(&fake.base, "").unwrap();
+    let totals = run(&pool, &das, &Venues::default()).await.totals();
+    let hop = |kind: &str, from: Option<&String>, to: &String| {
+        (kind.to_string(), from.cloned(), Some(to.clone()))
+    };
+    assert_eq!(
+        timeline(&pool).await,
+        vec![
+            hop("mint", None, &seller),
+            hop("transfer", Some(&seller), &escrow),
+            hop("transfer", Some(&escrow), &seller),
+            hop("transfer", Some(&seller), &escrow),
+            hop("transfer", Some(&escrow), &buyer),
+        ]
+    );
+    assert_eq!(
+        (totals.expanded, totals.mismatched),
+        (0, 0),
+        "contiguous from the mint to the owner DAS names: {totals:?}"
+    );
+}
+
+/// Listed, and bought in the slot it was listed in. The two transactions share
+/// a slot and the sale's signature sorts first, so by `(slot, seq)` the pig
+/// left the escrow before it got there, and its timeline ended in it. Only the
+/// escrow could sell it, so it was listed first.
+#[sqlx::test(migrations = "../data-model/migrations")]
+#[ignore = "needs DATABASE_URL"]
+async fn a_listing_bought_in_its_own_slot_ends_on_the_buyer(pool: PgPool) {
+    let (mint, listed, bought) = (pk(1), pk(2), pk(3));
+    let (seller, buyer, escrow, venue) = (pk(10), pk(11), pk(12), pk(92));
+    seed(&pool, &mint, &buyer).await;
+    let keys = vec![buyer.clone(), listed.clone(), bought.clone(), venue.clone()];
+    let step = |seed: u8, slot, instructions, pre, post| {
+        Tx {
+            signature: sig(seed),
+            slot,
+            keys: keys.clone(),
+            instructions,
+            pre,
+            post,
+            lamports: vec![(0, 0); 4],
+        }
+        .value()
+    };
+    let transactions = vec![
+        step(
+            9,
+            100,
+            vec![spl("mintTo", json!({"account": listed, "mint": mint}))],
+            vec![],
+            vec![balance(1, &mint, Some(&seller), "1")],
+        ),
+        step(
+            8,
+            200,
+            vec![hand_over(&listed, &seller, &escrow)],
+            vec![balance(1, &mint, Some(&seller), "1")],
+            vec![balance(1, &mint, Some(&escrow), "1")],
+        ),
+        step(
+            7,
+            200,
+            vec![spl(
+                "transferChecked",
+                json!({"source": listed, "destination": bought, "mint": mint,
+                       "authority": escrow, "tokenAmount": {"amount": "1"}}),
+            )],
+            vec![balance(1, &mint, Some(&escrow), "1")],
+            vec![balance(2, &mint, Some(&buyer), "1")],
+        ),
+    ];
+    assert!(sig(7) < sig(8), "the sale sorts before the listing");
+
+    let mut fake = FakeHelius::bind().await;
+    fake.serve(BTreeMap::from([(mint.clone(), transactions)]));
+    let das = DasClient::with_endpoint(&fake.base, "").unwrap();
+    let totals = run(&pool, &das, &Venues::default()).await.totals();
+    assert_eq!((totals.events, totals.expanded), (3, 0), "{totals:?}");
+    assert_eq!((totals.mismatched, totals.rebuilt), (0, 0), "{totals:?}");
+    let covered = &coverage::by_collection(&pool).await.unwrap()[0];
+    assert_eq!((covered.gaps, covered.complete), (0, 1), "{covered:?}");
+}
+
+/// A gap is counted twice in this repository: by `chain::derive` over a crawl's
+/// events, which decides whether the crawl goes on, and by `coverage` over the
+/// stored intervals, which decides what gets reported. Every shape the two
+/// could read differently is written here and counted both ways, starting from
+/// events in no useful order.
+#[sqlx::test(migrations = "../data-model/migrations")]
+#[ignore = "needs DATABASE_URL"]
+async fn coverage_counts_the_gaps_the_crawl_counts(pool: PgPool) {
+    use EventKind::{Burn, Mint, Transfer};
+    const A: u8 = 50;
+    const B: u8 = 51;
+    const C: u8 = 52;
+    const ESCROW: u8 = 60;
+    /// `(slot, signature, kind, from, to)`
+    type Step = (i64, u8, EventKind, Option<u8>, Option<u8>);
+    let mint: Step = (10, 1, Mint, None, Some(A));
+    let cases: [(&str, usize, Vec<Step>); 8] = [
+        ("only minted", 0, vec![mint]),
+        (
+            "contiguous",
+            0,
+            vec![(20, 2, Transfer, Some(A), Some(B)), mint],
+        ),
+        (
+            "a listing is missing",
+            1,
+            vec![mint, (30, 3, Transfer, Some(ESCROW), Some(B))],
+        ),
+        (
+            "two are missing",
+            2,
+            vec![
+                (50, 5, Transfer, Some(ESCROW), Some(C)),
+                (30, 3, Transfer, Some(ESCROW), Some(B)),
+                mint,
+            ],
+        ),
+        (
+            "an unknown sender contradicts nobody",
+            0,
+            vec![mint, (30, 3, Transfer, None, Some(B))],
+        ),
+        (
+            "burned by the holder",
+            0,
+            vec![(40, 4, Burn, Some(A), None), mint],
+        ),
+        (
+            "burned out of an escrow it was never seen to enter",
+            1,
+            vec![mint, (40, 4, Burn, Some(ESCROW), None)],
+        ),
+        (
+            "bought and sold on in one slot, the listing before it missing",
+            1,
+            vec![
+                (30, 2, Transfer, Some(B), Some(C)),
+                (30, 3, Transfer, Some(ESCROW), Some(B)),
+                mint,
+            ],
+        ),
+    ];
+    seed(&pool, &pk(100), &pk(A)).await;
+    let collection_id: i32 = sqlx::query_scalar("SELECT id FROM collections")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+    for (n, (name, expected, steps)) in cases.into_iter().enumerate() {
+        let address = pk(101 + n as u8);
+        let asset_id: i64 = sqlx::query_scalar(
+            "INSERT INTO assets (address, collection_id) VALUES ($1, $2) RETURNING id",
+        )
+        .bind(&address)
+        .bind(collection_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let events: Vec<TimelineEvent> = steps
+            .into_iter()
+            .map(|(slot, signature, kind, from, to)| TimelineEvent {
+                signature: sig(signature),
+                slot,
+                block_time: chrono::DateTime::from_timestamp(1_700_000_000 + slot, 0).unwrap(),
+                seq: 0,
+                kind,
+                from_owner: from.map(pk),
+                to_owner: to.map(pk),
+                price_lamports: None,
+                marketplace: None,
+                details: json!({}),
+            })
+            .collect();
+
+        for event in &events {
+            let mut tx = pool.begin().await.unwrap();
+            activity::record(
+                &mut tx,
+                &LiveEvent {
+                    asset_id,
+                    collection_id,
+                    signature: &event.signature,
+                    seq: event.seq,
+                    slot: event.slot,
+                    block_time: event.block_time,
+                    kind: event.kind,
+                    from_owner: event.from_owner.as_deref(),
+                    to_owner: event.to_owner.as_deref(),
+                    price_lamports: None,
+                    marketplace: None,
+                    details: None,
+                    source: "backfill",
+                },
+            )
+            .await
+            .unwrap();
+            tx.commit().await.unwrap();
+        }
+        let mut tx = pool.begin().await.unwrap();
+        activity::rebuild_ownership(&mut tx, asset_id)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+
+        let derived = chain::derive(&in_timeline_order(events, |event| Hop {
+            slot: event.slot,
+            signature: &event.signature,
+            seq: event.seq,
+            from_owner: event.from_owner.as_deref(),
+            to_owner: event.to_owner.as_deref(),
+        }));
+        let stored = coverage::incomplete(&pool, None)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|asset| asset.address == address)
+            .map_or(0, |asset| asset.gaps);
+        assert_eq!(
+            (derived.gaps, stored),
+            (expected, expected as i64),
+            "{name}"
+        );
+    }
 }

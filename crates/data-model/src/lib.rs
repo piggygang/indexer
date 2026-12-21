@@ -21,6 +21,7 @@ pub mod activity;
 pub mod assets;
 pub mod attributes;
 pub mod browse;
+pub mod coverage;
 pub mod facets;
 pub mod ingest_state;
 pub mod integrity;
