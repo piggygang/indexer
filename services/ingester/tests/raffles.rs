@@ -20,7 +20,7 @@ use indexer_data_model::webhook_inbox::{self, Delivery};
 use indexer_data_model::PgPool;
 use indexer_ingest::decode::DecodeContext;
 use indexer_ingest::{IngestEvent, IngestSource, MockSource, RawPayload, TransactionUpdate};
-use indexer_ingester::consumer::{supervise, Consumer, Lane};
+use indexer_ingester::consumer::{Consumer, Lane};
 use indexer_ingester::inbox::WebhookInbox;
 use indexer_ingester::pipeline::{Pipeline, RafflesOutcome};
 use indexer_ingester::raffles::{self, Drained, Raffles};
@@ -663,26 +663,24 @@ async fn webhook_lane(pool: &PgPool, transactions: &[&Tx], attempts: i16) -> Con
     consumer(pool, Lane::webhook(Cluster::Devnet), Arc::new(inbox))
 }
 
-/// Every delivery's signature, attempts and error, in slot order, once none is
-/// pending.
-async fn settled(pool: &PgPool) -> Vec<(String, i16, Option<String>)> {
+/// A delivery's attempts, and why it was given up on, once it is settled.
+async fn settled(pool: &PgPool, tx: &Tx) -> (i16, Option<String>) {
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
-        let pending: i64 =
-            sqlx::query_scalar("SELECT count(*) FROM webhook_inbox WHERE processed_at IS NULL")
-                .fetch_one(pool)
-                .await
-                .unwrap();
-        if pending == 0 {
-            break;
+        let settled = sqlx::query_as(
+            "SELECT attempts, last_error FROM webhook_inbox \
+              WHERE signature = $1 AND processed_at IS NOT NULL",
+        )
+        .bind(&tx.signature)
+        .fetch_optional(pool)
+        .await
+        .unwrap();
+        if let Some(settled) = settled {
+            return settled;
         }
-        assert!(Instant::now() < deadline, "{pending} still pending");
+        assert!(Instant::now() < deadline, "{} still pending", tx.signature);
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    sqlx::query_as("SELECT signature, attempts, last_error FROM webhook_inbox ORDER BY slot")
-        .fetch_all(pool)
-        .await
-        .unwrap()
 }
 
 // ---------------------------------------------------------------------------
@@ -927,7 +925,8 @@ async fn the_webhook_lane_delivers_again_what_was_not_written(pool: PgPool) {
     let lane = webhook_lane(&pool, &[&raffle, &transfer], 5).await;
     let (stop, shutdown) = watch::channel(false);
     let run = tokio::spawn(async move { lane.run(shutdown).await });
-    let rows = settled(&pool).await;
+    assert_eq!(settled(&pool, &transfer).await, (1, None));
+    assert_eq!(settled(&pool, &raffle).await, (2, None));
     stop.send(true).unwrap();
     // One run took all of it: nothing here restarts a consumer that ended.
     let stats = run.await.unwrap().unwrap();
@@ -944,37 +943,50 @@ async fn the_webhook_lane_delivers_again_what_was_not_written(pool: PgPool) {
 
     assert_eq!(owner(&pool, asset).await, Some(pk(VAULT)));
     assert_eq!(total_entries(&pool).await, Some(0));
-    assert_eq!(
-        rows,
-        [(raffle.signature, 2, None), (transfer.signature, 1, None)]
-    );
 }
 
 /// An NFT write that fails still ends the lane's run, in the middle of its
-/// batch. That charges the raffle behind it for nothing: with one attempt each,
-/// the transfer is given up on, and the restarted lane makes the raffle's.
+/// batch. That charges the raffle behind it for nothing: it is written at its
+/// first attempt, whichever run that is.
 #[sqlx::test(migrations = "../../crates/data-model/migrations")]
 #[ignore = "needs DATABASE_URL"]
 async fn a_raffle_behind_a_failing_transfer_keeps_its_attempts(pool: PgPool) {
-    track_the_prize(&pool).await;
-    fail_inserts(&pool, "activity", i64::MAX).await;
-    let (transfer, raffle) = (another_programs_transfer(SLOT), create(SLOT + 1));
-    let lane = webhook_lane(&pool, &[&transfer, &raffle], 1).await;
-    let (stop, shutdown) = watch::channel(false);
-    let supervisor = tokio::spawn(supervise(lane, shutdown));
-    let rows = settled(&pool).await;
-    stop.send(true).unwrap();
-    supervisor.await.unwrap();
+    write_behind_a_failing_transfer(&pool, 0).await;
+}
 
-    assert_eq!(total_entries(&pool).await, Some(0), "it is written");
-    let given_up = "no attempt left, and no worker on it".to_string();
-    assert_eq!(
-        rows,
-        [
-            (transfer.signature, 1, Some(given_up)),
-            (raffle.signature, 1, None)
-        ]
-    );
+/// The same two, left at the cap by an ingester that charged a claim's whole
+/// batch: nobody had tried the raffle, so it is tried before it is given up on.
+#[sqlx::test(migrations = "../../crates/data-model/migrations")]
+#[ignore = "needs DATABASE_URL"]
+async fn a_raffle_charged_for_attempts_nobody_made_is_still_tried(pool: PgPool) {
+    write_behind_a_failing_transfer(&pool, 1).await;
+}
+
+/// Has the lane write a raffle behind a transfer that fails every time, one
+/// attempt being the cap and both charged with `charged` already.
+async fn write_behind_a_failing_transfer(pool: &PgPool, charged: i16) {
+    track_the_prize(pool).await;
+    fail_inserts(pool, "activity", i64::MAX).await;
+    let (transfer, raffle) = (another_programs_transfer(SLOT), create(SLOT + 1));
+    let lane = webhook_lane(pool, &[&transfer, &raffle], 1).await;
+    sqlx::query("UPDATE webhook_inbox SET attempts = $1")
+        .bind(charged)
+        .execute(pool)
+        .await
+        .unwrap();
+    let (stop, shutdown) = watch::channel(false);
+    // As its supervisor does, without the pauses.
+    let runs = tokio::spawn(async move {
+        let mut failed = 0;
+        while lane.run(shutdown.clone()).await.is_err() {
+            failed += 1;
+        }
+        failed
+    });
+    assert_eq!(settled(pool, &raffle).await, (charged + 1, None));
+    stop.send(true).unwrap();
+    assert!(runs.await.unwrap() > 0, "no run ended at the transfer");
+    assert_eq!(total_entries(pool).await, Some(0));
 }
 
 /// A lane whose transport keeps no copy, as the WebSocket keeps none, goes on

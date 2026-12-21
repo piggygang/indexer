@@ -17,8 +17,9 @@ use indexer_data_model::webhook_inbox::{self, Delivery};
 use indexer_data_model::PgPool;
 use indexer_ingest::{
     EventStream, IngestEvent, IngestSource, ResumeFrom, StreamStatus, SubscriptionSpec,
+    TransactionFilter,
 };
-use indexer_ingester::inbox::WebhookInbox;
+use indexer_ingester::inbox::{WebhookInbox, MAX_ADDRESSES};
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -340,9 +341,11 @@ async fn a_poison_delivery_retires_at_the_cap(pool: PgPool) {
     );
 }
 
-/// A delivery whose last attempt nobody settled, its process killed at it, is
-/// never claimed again. The drain gives up on it before it checkpoints: left
-/// pending, it would hold the cursor below it with nothing working on it.
+/// A delivery at the cap whose last attempt nobody settled, its process killed
+/// at it, is tried once more: nothing says it cannot be read, nor that it ever
+/// was tried, where a claim used to charge its whole batch. One past that is
+/// given up on before the checkpoint: left pending, it would hold the cursor
+/// below it with nothing working on it.
 #[sqlx::test(migrations = "../../crates/data-model/migrations")]
 #[ignore = "needs DATABASE_URL"]
 async fn a_delivery_nobody_settled_stops_holding_the_cursor(pool: PgPool) {
@@ -351,14 +354,17 @@ async fn a_delivery_nobody_settled_stops_holding_the_cursor(pool: PgPool) {
         .await
         .unwrap();
     // Two attempts are the cap here, and the lease is a minute.
-    sqlx::query(
-        "UPDATE webhook_inbox SET attempts = 2, claimed_at = now() - interval '2 minutes' \
-          WHERE signature = $1",
-    )
-    .bind(sig(1))
-    .execute(&pool)
-    .await
-    .unwrap();
+    for (seed, attempts) in [(1, 3_i16), (2, 2)] {
+        sqlx::query(
+            "UPDATE webhook_inbox SET attempts = $2, claimed_at = now() - interval '2 minutes' \
+              WHERE signature = $1",
+        )
+        .bind(sig(seed))
+        .bind(attempts)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
 
     let source = WebhookInbox::new(pool.clone(), rpc.client(), config());
     let mut stream = source.subscribe(spec(), ResumeFrom::Latest);
@@ -368,13 +374,31 @@ async fn a_delivery_nobody_settled_stops_holding_the_cursor(pool: PgPool) {
         matches!(&after[..], [IngestEvent::SlotCheckpoint(c)] if c.slot == 200),
         "{after:?}"
     );
-    assert_eq!(rpc.calls(), 1, "it is not tried again");
-    let (attempts, _, retired, error) = row(&pool, 1).await;
-    assert_eq!((attempts, retired), (2, true));
-    assert_eq!(
-        error.as_deref(),
-        Some("no attempt left, and no worker on it")
-    );
+    assert_eq!(rpc.calls(), 1, "the first is not tried again");
+    let given_up = "no attempt left, and no worker on it".to_string();
+    assert_eq!(row(&pool, 1).await, (3, true, true, Some(given_up)));
+    assert_eq!(row(&pool, 2).await, (3, true, true, None));
+}
+
+/// More addresses to watch than one webhook holds stop nothing here: the list
+/// is the registration's, and what the registered one delivers is still to be
+/// drained.
+#[sqlx::test(migrations = "../../crates/data-model/migrations")]
+#[ignore = "needs DATABASE_URL"]
+async fn a_list_no_webhook_holds_is_no_reason_to_stop_draining(pool: PgPool) {
+    let rpc = FakeRpc::start(BTreeMap::from([(sig(1), transaction(100))])).await;
+    webhook_inbox::enqueue(&pool, &[delivery(1, 100, false)])
+        .await
+        .unwrap();
+    let filter = TransactionFilter {
+        account_include: (0..=MAX_ADDRESSES).map(|i| i.to_string()).collect(),
+        ..TransactionFilter::default()
+    };
+    let mut too_long = SubscriptionSpec::default();
+    too_long.transactions.insert("tracked".into(), filter);
+    let source = WebhookInbox::new(pool.clone(), rpc.client(), config());
+    let mut stream = source.subscribe(watch::channel(too_long).1, ResumeFrom::Latest);
+    assert_eq!(next_transaction(&mut stream).await, sig(1));
 }
 
 /// A drain that outlived its lease leaves alone what another has claimed since:

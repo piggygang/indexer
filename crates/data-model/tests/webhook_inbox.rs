@@ -93,8 +93,9 @@ async fn a_claim_is_exclusive_until_its_lease_expires(pool: PgPool) {
 
 /// An attempt is counted when it is made, not when its row is claimed: a run
 /// that ends in the middle of its batch charges the rows behind for nothing,
-/// however often it does. A row that is another worker's by then, or done, is
-/// not begun at all.
+/// however often it does. The row it ends at has the attempts of the cap and
+/// one more, since nobody says how the last one went. A row that is another
+/// worker's by then, or done, is not begun at all.
 #[sqlx::test(migrations = "../../crates/data-model/migrations")]
 #[ignore = "needs DATABASE_URL"]
 async fn an_attempt_counts_when_it_is_made(pool: PgPool) {
@@ -108,8 +109,8 @@ async fn an_attempt_counts_when_it_is_made(pool: PgPool) {
         claimed.sort_by_key(|row| row.slot);
         claimed
     };
-    // Every run ends at the first row, up to the cap.
-    for attempt in 1..=MAX_ATTEMPTS {
+    // Every run ends at the first row, until it is no longer claimed.
+    for attempt in 1..=MAX_ATTEMPTS + 1 {
         let mut claimed = claim().await;
         assert_eq!(claimed.len(), 2);
         assert!(webhook_inbox::begin(&pool, &mut claimed[0]).await.unwrap());
@@ -134,6 +135,44 @@ async fn an_attempt_counts_when_it_is_made(pool: PgPool) {
         .await
         .unwrap();
     assert_eq!(counted, 1);
+}
+
+/// An attempt has the whole lease to itself, however long the rows ahead of it
+/// in the batch took: begun after the claim's own ran out, it is still no other
+/// worker's to claim, nor to give up on.
+#[sqlx::test(migrations = "../../crates/data-model/migrations")]
+#[ignore = "needs DATABASE_URL"]
+async fn an_attempt_renews_the_lease(pool: PgPool) {
+    webhook_inbox::enqueue(&pool, &[delivery(1, 100)])
+        .await
+        .unwrap();
+    // The attempt past the cap: nothing may take the row from here on.
+    sqlx::query("UPDATE webhook_inbox SET attempts = $1")
+        .bind(MAX_ATTEMPTS)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let mut row = webhook_inbox::claim(&pool, 1, LEASE, MAX_ATTEMPTS)
+        .await
+        .unwrap()
+        .remove(0);
+    let late = "UPDATE webhook_inbox SET claimed_at = claimed_at - interval '1 hour' \
+                RETURNING claimed_at";
+    row.claimed_at = sqlx::query_scalar(late).fetch_one(&pool).await.unwrap();
+
+    assert!(webhook_inbox::begin(&pool, &mut row).await.unwrap());
+    let retired = webhook_inbox::retire_spent(&pool, LEASE, MAX_ATTEMPTS)
+        .await
+        .unwrap();
+    assert!(retired.is_empty(), "{retired:?}");
+    // And it is still this claim's: a rate limit gives the attempt back.
+    webhook_inbox::defer(&pool, &row, "rate limited")
+        .await
+        .unwrap();
+    let again = webhook_inbox::claim(&pool, 1, LEASE, MAX_ATTEMPTS)
+        .await
+        .unwrap();
+    assert_eq!(again[0].attempts, MAX_ATTEMPTS);
 }
 
 /// Claiming is oldest-first, so a backlog drains in arrival order rather than
@@ -162,7 +201,8 @@ async fn a_poison_row_stops_being_claimed_at_the_cap(pool: PgPool) {
         .await
         .unwrap();
 
-    for attempt in 1..=MAX_ATTEMPTS {
+    // One past the cap, for a last attempt nobody settled.
+    for attempt in 1..=MAX_ATTEMPTS + 1 {
         let mut claimed = webhook_inbox::claim(&pool, 10, Duration::from_secs(0), MAX_ATTEMPTS)
             .await
             .unwrap();
@@ -239,10 +279,11 @@ async fn a_held_row_waits_out_its_lease(pool: PgPool) {
     assert_eq!(error().await, None);
 }
 
-/// At the cap no claim takes a row again, so one whose last attempt nobody
+/// Past the cap no claim takes a row again, so one whose last attempt nobody
 /// settled — its process killed, or the update that should have retired it
-/// failed — is given up on once that claim's lease has run out. Not before, and
-/// not while the row has an attempt left; until then it holds the watermark.
+/// failed — is given up on once that claim's lease has run out. Not before; and
+/// not at the cap, which leaves such a row one more attempt. Until then it holds
+/// the watermark.
 #[sqlx::test(migrations = "../../crates/data-model/migrations")]
 #[ignore = "needs DATABASE_URL"]
 async fn a_row_whose_last_attempt_nobody_settled_is_given_up_on(pool: PgPool) {
@@ -250,12 +291,12 @@ async fn a_row_whose_last_attempt_nobody_settled_is_given_up_on(pool: PgPool) {
     // Each row's slot and attempts, how long ago it was claimed, and what it
     // last said.
     for (seed, slot, attempts, claimed, error) in [
-        (1, 100, MAX_ATTEMPTS, Some(past), Some("not written")),
+        (1, 100, MAX_ATTEMPTS + 1, Some(past), Some("not written")),
         // Released under a higher cap than this one.
-        (2, 101, MAX_ATTEMPTS + 1, None, None),
+        (2, 101, MAX_ATTEMPTS + 2, None, None),
         // A worker is still on it.
-        (3, 200, MAX_ATTEMPTS, Some(past - 30.0), None),
-        (4, 300, MAX_ATTEMPTS - 1, Some(past), None),
+        (3, 200, MAX_ATTEMPTS + 1, Some(past - 30.0), None),
+        (4, 300, MAX_ATTEMPTS, Some(past), None),
     ] {
         webhook_inbox::enqueue(&pool, &[delivery(seed, slot)])
             .await
@@ -290,10 +331,10 @@ async fn a_row_whose_last_attempt_nobody_settled_is_given_up_on(pool: PgPool) {
         [
             spent(
                 1,
-                MAX_ATTEMPTS,
+                MAX_ATTEMPTS + 1,
                 "no attempt left, and no worker on it; the last error: not written"
             ),
-            spent(2, MAX_ATTEMPTS + 1, "no attempt left, and no worker on it"),
+            spent(2, MAX_ATTEMPTS + 2, "no attempt left, and no worker on it"),
         ]
     );
     assert_eq!(watermark().await, Some(101), "it moves past both");

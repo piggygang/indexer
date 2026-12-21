@@ -93,25 +93,32 @@ fn lock(in_hand: &Mutex<Option<InHand>>) -> MutexGuard<'_, Option<InHand>> {
 /// Mirrors `ws::unsupported`, and for the same reason: an uncompilable spec is
 /// a configuration error, and the trait says that is one of the few terminal
 /// failures rather than something to retry forever.
+///
+/// Too many addresses is not one: see [`too_many`].
 pub fn unsupported(spec: &SubscriptionSpec) -> Option<String> {
     if !spec.accounts.is_empty() {
         return Some("webhooks have no accountSubscribe equivalent".into());
     }
-    // Each address once, as `indexer-admin webhook` registers them: a webhook
-    // has one list, so an address two filters name — the raffles program, were
-    // it tracked as well — takes one place in it.
+    None
+}
+
+/// How many addresses the spec names, if one webhook cannot hold them.
+///
+/// Nothing for this lane to stop over. The list is Helius's to hold and
+/// `indexer-admin webhook`'s to write, which refuses one this long: what is
+/// registered stays registered, and what it delivers is still to be drained.
+/// Refusing here would trade the addresses past the limit for all of them.
+///
+/// Each address counts once, as that command registers them: a webhook has one
+/// list, so an address two filters name — the raffles program, were it tracked
+/// as well — takes one place in it.
+fn too_many(spec: &SubscriptionSpec) -> Option<usize> {
     let addresses: BTreeSet<&str> = spec
         .transactions
         .values()
         .flat_map(|f| f.account_include.iter().map(String::as_str))
         .collect();
-    if addresses.len() > MAX_ADDRESSES {
-        return Some(format!(
-            "{} addresses exceeds the webhook limit of {MAX_ADDRESSES}",
-            addresses.len()
-        ));
-    }
-    None
+    (addresses.len() > MAX_ADDRESSES).then_some(addresses.len())
 }
 
 impl IngestSource for WebhookInbox {
@@ -147,13 +154,22 @@ impl IngestSource for WebhookInbox {
             let poll = Duration::from_millis(config.webhook_poll_ms);
             let retain = Duration::from_secs(u64::from(config.webhook_retain_days) * 86_400);
 
-            // Bound before the `if let`: an `if let` scrutinee's temporaries
-            // live to the end of its block, and a `watch::Ref` held across the
-            // `yield` below would make the whole stream `!Send`.
-            let unsupported_reason = unsupported(&spec.borrow_and_update().clone());
+            // Read in a block of its own: a `watch::Ref` held across a `yield`
+            // below would make the whole stream `!Send`.
+            let (unsupported_reason, too_many) = {
+                let spec = spec.borrow_and_update();
+                (unsupported(&spec), too_many(&spec))
+            };
             if let Some(reason) = unsupported_reason {
                 yield Err(indexer_ingest::IngestError::UnsupportedSpec(reason));
                 return;
+            }
+            if let Some(count) = too_many {
+                log::error!(
+                    "{count} addresses to watch, and one webhook holds {MAX_ADDRESSES}: \
+                     `indexer-admin webhook` refuses the list, so this lane drains only what \
+                     the registered one delivers"
+                );
             }
 
             // Probe the table before claiming to be connected. Retried, because
@@ -532,8 +548,7 @@ mod tests {
     }
 
     /// The limit is on the one list a webhook has, so an address that two
-    /// filters name counts once, as `indexer-admin webhook` counts it. Summed
-    /// per filter, a list that registers would be one this lane refuses.
+    /// filters name counts once, as `indexer-admin webhook` counts it.
     #[test]
     fn an_address_in_two_filters_counts_once_towards_the_limit() {
         let spec = |tracked: usize, raffles: &str| {
@@ -550,13 +565,10 @@ mod tests {
                 .insert("raffles".into(), filter(vec![raffles.into()]));
             spec
         };
-        assert_eq!(unsupported(&spec(MAX_ADDRESSES, "0")), None);
-        assert_eq!(unsupported(&spec(MAX_ADDRESSES - 1, "another")), None);
-        let reason = unsupported(&spec(MAX_ADDRESSES, "another")).unwrap();
-        assert!(
-            reason.contains(&(MAX_ADDRESSES + 1).to_string()),
-            "{reason}"
-        );
+        assert_eq!(too_many(&spec(MAX_ADDRESSES, "0")), None);
+        assert_eq!(too_many(&spec(MAX_ADDRESSES - 1, "another")), None);
+        let more = Some(MAX_ADDRESSES + 1);
+        assert_eq!(too_many(&spec(MAX_ADDRESSES, "another")), more);
     }
 
     /// The regression, stated as a table.

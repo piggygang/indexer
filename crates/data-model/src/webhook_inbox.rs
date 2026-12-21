@@ -47,8 +47,8 @@ pub struct Claimed {
     /// The attempts made at it, this claim's own included once [`begin`] has
     /// counted it.
     pub attempts: i16,
-    /// When this claim was made, and so which claim it is: a row claimed again
-    /// carries another.
+    /// Since when this claim stands, and so which claim it is: a row claimed
+    /// again carries another. [`begin`] renews it.
     pub claimed_at: DateTime<Utc>,
 }
 
@@ -102,11 +102,17 @@ pub async fn enqueue<'e>(exec: impl PgExecutor<'e>, deliveries: &[Delivery]) -> 
 ///   `getTransaction` per row producing nothing but redeliveries.
 /// * **The `claimed_at` lease** — a process killed mid-batch leaves rows
 ///   claimed but unprocessed. They become claimable again after `lease`.
-/// * **`attempts < max_attempts`** — a signature `getTransaction` never
+/// * **`attempts <= max_attempts`** — a signature `getTransaction` never
 ///   returns would otherwise be re-claimed every lease forever *and* pin
-///   [`watermark`] forever, freezing the cursor behind one bad row. One that
-///   nobody retired at the cap is [`retire_spent`]'s. The claim is not an
-///   attempt yet: [`begin`] counts those.
+///   [`watermark`] forever, freezing the cursor behind one bad row. The claim
+///   is not an attempt yet: [`begin`] counts those.
+///
+/// A worker gives up on a row that fails at the cap, so one still pending there
+/// had nobody to settle its last attempt: the run ended at it, or the process
+/// was killed. That proves nothing about the row, and neither does a count from
+/// before [`begin`], when a claim charged its whole batch. So such a row gets
+/// one more attempt, and is [`retire_spent`]'s if nobody settles that one
+/// either.
 ///
 /// Claimed in arrival order (`id`), because slot order is not knowable until
 /// the backlog is drained; the caller sorts the batch by slot before
@@ -122,7 +128,7 @@ pub async fn claim<'e>(
           WHERE id IN ( \
             SELECT id FROM webhook_inbox \
              WHERE processed_at IS NULL \
-               AND attempts < $3 \
+               AND attempts <= $3 \
                AND (claimed_at IS NULL OR claimed_at < now() - $2::interval) \
              ORDER BY id LIMIT $1 FOR UPDATE SKIP LOCKED) \
         RETURNING id, signature, slot, block_time, failed, attempts, claimed_at",
@@ -136,7 +142,8 @@ pub async fn claim<'e>(
 
 /// Counts an attempt at `row`, which is about to be made, and says whether the
 /// claim still stands: `false` when the row is another worker's by now, or
-/// done, and there is nothing to attempt.
+/// done, and there is nothing to attempt. The lease starts anew with it: the
+/// rows ahead in the batch may have used up the claim's.
 ///
 /// [`claim`] does not count it, because it takes a batch and a run can end in
 /// the middle of one: a write that fails ends it, and so does a kill. Counted
@@ -144,19 +151,21 @@ pub async fn claim<'e>(
 /// row behind it in the batch, and [`retire_spent`] would give up on rows
 /// nobody had tried.
 pub async fn begin<'e>(exec: impl PgExecutor<'e>, row: &mut Claimed) -> sqlx::Result<bool> {
-    let attempts: Option<i16> = sqlx::query_scalar(
-        "UPDATE webhook_inbox SET attempts = attempts + 1 \
+    let begun: Option<(i16, DateTime<Utc>)> = sqlx::query_as(
+        "UPDATE webhook_inbox SET attempts = attempts + 1, claimed_at = now() \
           WHERE id = $1 AND claimed_at = $2 AND processed_at IS NULL \
-        RETURNING attempts",
+        RETURNING attempts, claimed_at",
     )
     .bind(row.id)
     .bind(row.claimed_at)
     .fetch_optional(exec)
     .await?;
-    if let Some(attempts) = attempts {
-        row.attempts = attempts;
-    }
-    Ok(attempts.is_some())
+    let Some((attempts, claimed_at)) = begun else {
+        return Ok(false);
+    };
+    row.attempts = attempts;
+    row.claimed_at = claimed_at;
+    Ok(true)
 }
 
 /// Retires a row that was processed, whichever claim got it there.
@@ -188,15 +197,14 @@ pub async fn give_up<'e>(
 }
 
 /// Gives up on the rows no claim will take again and no worker will settle:
-/// their attempts are spent, and the claim that took the last one has outlived
-/// its lease.
+/// their attempts are spent, the one past the cap included, and the claim that
+/// took the last one has outlived its lease.
 ///
-/// [`claim`] passes a row over at the cap, so only the worker on its last
-/// attempt was going to retire it. If its run ended there, if it was killed, or
-/// if its own update failed, the row would stay pending for good: tried by
-/// nobody, not counted as given up on, and pinning [`watermark`]. `last_error`
-/// keeps what the attempts before it said. (A cap lowered below what a row has
-/// used leaves the same thing behind.)
+/// Only the worker on that attempt was going to retire the row. If its run ended
+/// there, if it was killed, or if its own update failed, the row would stay
+/// pending for good: tried by nobody, not counted as given up on, and pinning
+/// [`watermark`]. `last_error` keeps what the attempts before it said. (A cap
+/// lowered below what a row has used leaves the same thing behind.)
 pub async fn retire_spent<'e>(
     exec: impl PgExecutor<'e>,
     lease: std::time::Duration,
@@ -208,7 +216,7 @@ pub async fn retire_spent<'e>(
                 last_error = concat_ws('; the last error: ', \
                                        'no attempt left, and no worker on it', last_error) \
           WHERE processed_at IS NULL \
-            AND attempts >= $2 \
+            AND attempts > $2 \
             AND (claimed_at IS NULL OR claimed_at < now() - $1::interval) \
         RETURNING signature, attempts, last_error",
     )
