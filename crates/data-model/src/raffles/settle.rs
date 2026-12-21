@@ -32,6 +32,18 @@ pub struct Finalized {
     pub emitted: u32,
 }
 
+/// What [`settle`] did, and what the log holds of the signature for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Settlement {
+    pub settled: Settled,
+    /// The events the log holds of the signature now, counted under its
+    /// lock: the finalized reading's, and with them the stored ones it says
+    /// nothing against. A delivery can only add to them, so the log holding
+    /// another number later is the log holding something this reading was
+    /// not held against (`sweep::advance`).
+    pub held: usize,
+}
+
 /// What [`settle`] did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Settled {
@@ -68,7 +80,7 @@ pub enum Removal {
     /// The log holds the signature somewhere the caller did not see it: in
     /// another slot, or where it saw none. That is another execution than the
     /// one found absent, so nothing was deleted, and the signature stays on
-    /// the sweep's `pending` list if it was there.
+    /// the sweep's list if it was there.
     Moved,
 }
 
@@ -84,8 +96,9 @@ pub enum Removal {
 /// the rebuild that takes the deleted events out of the projections.
 ///
 /// Either way the signature is the chain's word now, and in the same
-/// transaction it leaves the sweep's `pending` list ([`sweep::State::pending`]).
-pub async fn settle(pool: &PgPool, finalized: &Finalized) -> Result<Settled, RecordError> {
+/// transaction it leaves the list of what the sweep still has to ask after
+/// ([`sweep::pending`]).
+pub async fn settle(pool: &PgPool, finalized: &Finalized) -> Result<Settlement, RecordError> {
     let transaction = &finalized.transaction;
     let events = checked(transaction)?;
     if let Some(beyond) = events.iter().find(|e| e.index >= finalized.emitted) {
@@ -107,7 +120,10 @@ pub async fn settle(pool: &PgPool, finalized: &Finalized) -> Result<Settled, Rec
         // Nothing read, nothing stored, and nobody waiting to hear of it:
         // almost every transaction that names the program and emits nothing,
         // and not worth a lock.
-        return Ok(Settled::Recorded(Recorded::default()));
+        return Ok(Settlement {
+            settled: Settled::Recorded(Recorded::default()),
+            held: 0,
+        });
     }
     let (mut tx, mut states, stored) =
         lock_both(pool, &transaction.signature, &addresses_of(&events), named).await?;
@@ -124,7 +140,10 @@ pub async fn settle(pool: &PgPool, finalized: &Finalized) -> Result<Settled, Rec
         }
         sweep::settled(&mut tx, &transaction.signature).await?;
         tx.commit().await?;
-        return Ok(Settled::Recorded(recorded));
+        return Ok(Settlement {
+            held: stored.len() + recorded.inserted,
+            settled: Settled::Recorded(recorded),
+        });
     }
 
     let replaced = replace(
@@ -136,12 +155,15 @@ pub async fn settle(pool: &PgPool, finalized: &Finalized) -> Result<Settled, Rec
     .await?;
     sweep::settled(&mut tx, &transaction.signature).await?;
     tx.commit().await?;
-    Ok(Settled::Replaced(replaced))
+    Ok(Settlement {
+        held: replaced.inserted,
+        settled: Settled::Replaced(replaced),
+    })
 }
 
 /// Deletes the events the log holds of `signature`, which the finalized chain
 /// has nothing for: it is not there. Under the same locks as [`settle`], with
-/// the same flags, and off the sweep's `pending` list in the same transaction.
+/// the same flags, and off the sweep's list in the same transaction.
 ///
 /// `seen_at` is the slot the caller saw the signature stored at when it asked
 /// the chain, `None` if it saw nothing stored. The chain's "not there" is

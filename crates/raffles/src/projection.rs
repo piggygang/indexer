@@ -53,6 +53,9 @@ pub struct Projected {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settlement {
     pub settled: store::Settled,
+    /// The events the log holds of the signature now
+    /// (`store::Settlement::held`).
+    pub held: usize,
     /// Invocations of the program the decoder couldn't read.
     pub skipped: usize,
     /// Events it read that the projection can't take.
@@ -171,9 +174,10 @@ pub async fn settle(
         transaction,
         emitted: decoded.emitted,
     };
-    let settled = store::settle(pool, &finalized).await?;
+    let store::Settlement { settled, held } = store::settle(pool, &finalized).await?;
     Ok(Settlement {
         settled,
+        held,
         skipped: decoded.skipped.len(),
         unprojectable,
     })

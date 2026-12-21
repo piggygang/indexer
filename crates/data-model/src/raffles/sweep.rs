@@ -14,21 +14,24 @@ use sqlx::{PgConnection, PgPool};
 /// `raffle_job_state.kind` for the signature sweep.
 pub const KIND: &str = "signature_sweep";
 
-/// The advisory lock between the checkpoint's move and a delivery's look at
-/// it (PIG-120), transaction-scoped like the writer's own.
+/// The advisory lock between the checkpoint's move and the look an insert
+/// into the log takes at it (PIG-120), transaction-scoped like the writer's
+/// own.
 ///
 /// The checkpoint may pass a slot only once every signature the log holds
-/// there is either verified against the finalized chain or on the `pending`
-/// list ([`advance`]), and a delivery that stores an event in a slot the
-/// checkpoint has passed puts its signature on that list itself
-/// ([`flag_behind`]). Each reads what the other writes, so they take turns:
-/// [`advance`] holds this exclusively from before it reads the log until it
-/// commits, and a delivery holds it shared from before it reads the checkpoint
-/// until it commits. Without it a delivery could read the old checkpoint,
-/// and commit after the log was read without its event.
+/// there is either verified against the finalized chain or on the list of
+/// what is still to be asked after ([`advance`]), and an event stored in a
+/// slot the checkpoint has passed puts its signature on that list — by the
+/// trigger on `raffle_events`, whoever the writer is. Each reads what the
+/// other writes, so they take turns: [`advance`] holds this exclusively from
+/// before it reads the log until it commits, and an insert holds it shared
+/// from before it reads the checkpoint until its transaction ends. Without it
+/// an insert could read the old checkpoint, and commit after the log was read
+/// without its event.
 ///
-/// One key for every program: a delivery does not know which program's sweep
-/// it is behind, and a database holds one program's log.
+/// The trigger names the class by its number, and a test holds the two
+/// together. One key for every program: an event does not say which
+/// program's sweep it is behind, and a database holds one program's log.
 pub const LOCK_CLASS: i32 = 120;
 
 /// How far the sweep has read: every signature the finalized chain lists for
@@ -85,8 +88,6 @@ pub async fn last_run(pool: &PgPool, program_id: &str) -> sqlx::Result<LastRun> 
 struct Cursor {
     signature: Option<String>,
     slot: Option<i64>,
-    #[serde(default)]
-    pending: Vec<String>,
 }
 
 /// The sweep's row.
@@ -94,13 +95,6 @@ struct Cursor {
 pub struct State {
     /// `None` until a run has read a slot.
     pub checkpoint: Option<Checkpoint>,
-    /// Signatures the log holds, or held, in slots the checkpoint has passed,
-    /// which nothing has held against the finalized chain yet: the ones the
-    /// checkpoint passed unverified ([`advance`]) and the ones a delivery
-    /// wrote behind it. No run reads those slots again, so each run asks
-    /// after these by name, and one leaves the list only in the transaction
-    /// that settles or removes it (`raffles::settle`, `raffles::remove`).
-    pub pending: Vec<String>,
     /// `running`, `done` or `failed`.
     pub status: String,
     /// The last run's counters.
@@ -160,7 +154,6 @@ pub async fn state(pool: &PgPool, program_id: &str) -> anyhow::Result<Option<Sta
     };
     Ok(Some(State {
         checkpoint,
-        pending: read.pending,
         status,
         progress,
         last_error,
@@ -187,18 +180,30 @@ pub async fn begin(pool: &PgPool, program_id: &str, started_at: DateTime<Utc>) -
     Ok(())
 }
 
+/// A signature a run has just held against the finalized chain.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Verified {
+    pub signature: String,
+    /// The events the log held of it when that was done, under its lock
+    /// (`raffles::Settlement::held`).
+    pub events: usize,
+}
+
 /// Moves the checkpoint to `checkpoint`, past the slots `from` to its own,
-/// and returns the signatures the log holds in those slots that are not among
-/// `verified`: they are on the `pending` list by the time the checkpoint has
-/// passed them, in one transaction with its move.
+/// and returns the signatures the log holds in those slots that it does not
+/// hold as `verified` has them: they are on the list of what is still to be
+/// asked after ([`pending`]) by the time the checkpoint has passed them, in
+/// one transaction with its move.
 ///
 /// `verified` are the signatures of those slots the caller has just held
-/// against the finalized chain and left with events in the log: a delivery can
-/// add nothing to one of them that the chain does not have. Anything else the
-/// log holds there — a signature the listing did not carry, or one the chain
-/// has without events and a delivery stored some for since — is not the
-/// chain's word yet, and no run reads the slot again, so the list is what
-/// brings one back to it.
+/// against the finalized chain and left with events in the log, each with how
+/// many. Anything else the log holds there is not the chain's word: a
+/// signature the listing did not carry, one the chain has without events and
+/// a delivery stored some for since — and one a delivery has added an event
+/// to since it was verified, which is why the number is held against the log
+/// and the name alone is not enough. A delivery may only add, so a signature
+/// with as many events as were verified has the ones that were. No run reads
+/// the slot again, so the list is what brings one back to it.
 ///
 /// The checkpoint does not move back: two ingesters sweep side by side during
 /// a deploy, and the one that is behind must not take the other's back. Its
@@ -208,46 +213,36 @@ pub async fn advance(
     program_id: &str,
     checkpoint: &Checkpoint,
     from: i64,
-    verified: &[String],
+    verified: &[Verified],
 ) -> sqlx::Result<Vec<String>> {
+    let signatures: Vec<&str> = verified.iter().map(|v| v.signature.as_str()).collect();
+    let events: Vec<i64> = verified.iter().map(|v| v.events as i64).collect();
     let mut tx = pool.begin().await?;
-    // Before the log is read: every delivery that looked at the old
-    // checkpoint has committed, and the next one sees the new.
+    // Before the log is read: every insert that looked at the old checkpoint
+    // has committed, and the next one sees the new.
     sqlx::query("SELECT pg_advisory_xact_lock($1, 0)")
         .bind(LOCK_CLASS)
         .execute(&mut *tx)
         .await?;
     let unverified: Vec<String> = sqlx::query_scalar(
-        "SELECT DISTINCT signature FROM raffle_events \
-          WHERE slot >= $1 AND slot <= $2 AND signature <> ALL($3::text[]) \
-          ORDER BY signature",
+        "SELECT stored.signature            FROM (SELECT signature, count(*) AS events FROM raffle_events                   WHERE slot >= $1 AND slot <= $2 GROUP BY signature) stored           WHERE NOT EXISTS (                     SELECT 1 FROM unnest($3::text[], $4::bigint[]) AS verified(signature, events)                      WHERE verified.signature = stored.signature                        AND verified.events = stored.events)           ORDER BY stored.signature",
     )
     .bind(from)
     .bind(checkpoint.slot)
-    .bind(verified)
+    .bind(&signatures)
+    .bind(&events)
     .fetch_all(&mut *tx)
     .await?;
     if !unverified.is_empty() {
         sqlx::query(
-            "UPDATE raffle_job_state SET cursor = jsonb_set(cursor, '{pending}', ( \
-                    SELECT jsonb_agg(DISTINCT s) FROM ( \
-                        SELECT jsonb_array_elements_text( \
-                                   coalesce(cursor->'pending', '[]'::jsonb)) AS s \
-                        UNION SELECT unnest($3::text[])) both_lists)), \
-                    updated_at = now() \
-              WHERE program_id = $1 AND kind = $2",
+            "INSERT INTO raffle_sweep_pending (signature) SELECT unnest($1::text[])              ON CONFLICT (signature) DO NOTHING",
         )
-        .bind(program_id)
-        .bind(KIND)
         .bind(&unverified)
         .execute(&mut *tx)
         .await?;
     }
     sqlx::query(
-        // Merged in: the pending signatures stay as they are.
-        "UPDATE raffle_job_state SET cursor = cursor || $3, updated_at = now() \
-          WHERE program_id = $1 AND kind = $2 \
-            AND (NOT cursor ? 'slot' OR (cursor->>'slot')::bigint <= $4)",
+        "UPDATE raffle_job_state SET cursor = $3, updated_at = now()           WHERE program_id = $1 AND kind = $2             AND (NOT cursor ? 'slot' OR (cursor->>'slot')::bigint <= $4)",
     )
     .bind(program_id)
     .bind(KIND)
@@ -259,72 +254,41 @@ pub async fn advance(
     Ok(unverified)
 }
 
-/// For a delivery that has just stored an event of `signature`, in its
-/// transaction: where the sweep's checkpoint has passed `slot`, the signature
-/// goes on the `pending` list.
+/// What is still to be asked after by name: the signatures the log holds, or
+/// held, in slots the checkpoint has passed, which nothing has held against
+/// the finalized chain since. The ones the checkpoint passed unverified
+/// ([`advance`]) and the ones stored behind it afterwards, which the trigger
+/// on `raffle_events` puts here in the transaction that stores them —
+/// whichever release the writer is, so one from before the sweep, beside this
+/// one during a deploy or in its place after a rollback, leaves nothing
+/// behind the checkpoint unasked either.
 ///
-/// The sweep reads a slot once, so what a lane writes there afterwards —
-/// minutes late, or delivered again by hand — is held against the finalized
-/// chain only if the sweep is told of it by name. That matters for one
-/// delivery in particular: a reading of a transaction on a fork that was
-/// dropped, which the sweep would otherwise never see, or see, remove and
-/// have written back.
-pub(super) async fn flag_behind(
-    conn: &mut PgConnection,
-    signature: &str,
-    slot: i64,
-) -> sqlx::Result<()> {
-    // See [`LOCK_CLASS`]: held to the end of the delivery's transaction.
-    sqlx::query("SELECT pg_advisory_xact_lock_shared($1, 0)")
-        .bind(LOCK_CLASS)
-        .execute(&mut *conn)
-        .await?;
-    sqlx::query(
-        "UPDATE raffle_job_state \
-            SET cursor = jsonb_set(cursor, '{pending}', \
-                    coalesce(cursor->'pending', '[]'::jsonb) || to_jsonb($2::text)), \
-                updated_at = now() \
-          WHERE kind = $1 AND (cursor->>'slot')::bigint >= $3 \
-            AND NOT coalesce(cursor->'pending', '[]'::jsonb) ? $2::text",
-    )
-    .bind(KIND)
-    .bind(signature)
-    .bind(slot)
-    .execute(conn)
-    .await?;
-    Ok(())
+/// No run reads those slots again, so each run asks after these, and one
+/// leaves the list only in the transaction that settles or removes it
+/// (`raffles::settle`, `raffles::remove`).
+pub async fn pending(pool: &PgPool) -> sqlx::Result<Vec<String>> {
+    sqlx::query_scalar("SELECT signature FROM raffle_sweep_pending ORDER BY signature")
+        .fetch_all(pool)
+        .await
 }
 
-/// Takes `signature` off the `pending` list, for the writer that has just
-/// settled or removed it, in its transaction and under the signature's lock.
-/// A delivery of it that comes after waits for that lock, and puts it back.
+/// Takes `signature` off the list, for the writer that has just settled or
+/// removed it, in its transaction and under the signature's lock. A delivery
+/// of it that comes after waits for that lock, and puts it back.
 pub(super) async fn settled(conn: &mut PgConnection, signature: &str) -> sqlx::Result<()> {
-    sqlx::query(
-        "UPDATE raffle_job_state \
-            SET cursor = CASE WHEN (cursor->'pending') - $2::text = '[]'::jsonb \
-                              THEN cursor - 'pending' \
-                              ELSE jsonb_set(cursor, '{pending}', \
-                                             (cursor->'pending') - $2::text) END, \
-                updated_at = now() \
-          WHERE kind = $1 AND cursor->'pending' ? $2::text",
-    )
-    .bind(KIND)
-    .bind(signature)
-    .execute(conn)
-    .await?;
+    sqlx::query("DELETE FROM raffle_sweep_pending WHERE signature = $1")
+        .bind(signature)
+        .execute(conn)
+        .await?;
     Ok(())
 }
 
-/// Is `signature` on the `pending` list?
+/// Is `signature` on the list?
 pub(super) async fn is_pending(pool: &PgPool, signature: &str) -> sqlx::Result<bool> {
-    sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM raffle_job_state \
-                         WHERE kind = $1 AND cursor->'pending' ? $2::text)",
-    )
-    .bind(KIND)
-    .bind(signature)
-    .fetch_one(pool)
-    .await
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM raffle_sweep_pending WHERE signature = $1)")
+        .bind(signature)
+        .fetch_one(pool)
+        .await
 }
 
 /// Records how a run ended, and its counters.

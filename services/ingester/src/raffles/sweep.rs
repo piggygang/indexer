@@ -28,12 +28,16 @@
 //!   each signature is read once.
 //! - **The checkpoint passes nothing unasked.** No run reads a slot behind
 //!   it again. So in the transaction that moves it past a slot, every
-//!   signature the log holds there that this run did not just verify goes on
-//!   the `pending` list (`sweep::advance`), and a delivery that stores an
-//!   event behind it afterwards puts its own signature there
-//!   (`raffles::record`). The run asks after that list by name at its end,
-//!   and so does every later one: a run that fails, or is stopped, between
-//!   the move and the asking loses nothing.
+//!   signature the log holds there that this run did not just verify — or
+//!   holds more events of than it verified, a delivery having added one
+//!   since — goes on the list of what is still to be asked after
+//!   (`sweep::advance`, `raffle_sweep_pending`), and an event stored behind
+//!   it afterwards puts its signature there. That is a trigger on the log,
+//!   so it holds for a writer of a release from before the sweep too, beside
+//!   this one during a deploy or in its place after a rollback. The run asks
+//!   after that list by name at its end, and so does every later one: a run
+//!   that fails, or is stopped, between the move and the asking loses
+//!   nothing.
 //! - **Only what was already final is taken up.** The run reads the
 //!   cluster's finalized slot first and leaves anything the listing has above
 //!   it for the next run: a slot is never read while a node may still be
@@ -48,9 +52,10 @@
 //!   a transaction are deleted when its finalized reading has none, so a
 //!   reading is taken only from a payload that is all there
 //!   (`indexer_ingest::decode::execution`), and a signature is given up as
-//!   absent only when a node that has seen the run's finalized slot says it
-//!   does not know it, twice over: by `getSignatureStatuses` with its history
-//!   searched, and by `getTransaction` at `finalized`.
+//!   absent only when a node that has seen the run's finalized slot, and
+//!   the slot the log holds the signature in, says it does not know it, twice
+//!   over: by `getSignatureStatuses` with its history searched, and by
+//!   `getTransaction` at `finalized`.
 //! - **What gets no last word is asked after again.** A signature the node
 //!   knows and has not finalized, or one asked of a node that was behind,
 //!   keeps its events and its place on the list. It leaves the list only in
@@ -61,10 +66,11 @@
 //!   has stored the signature in another slot since, that is the execution
 //!   the transaction got once its fork was dropped, and it stays
 //!   (`Removal::Moved`).
-//! - **A run is bounded.** At most [`BUDGET`] transactions, the oldest first,
-//!   never cut inside a slot. A run that leaves some behind says so
-//!   (`behind`) and is due again at once, so a backlog is read in turns with
-//!   the schedule's other jobs.
+//! - **A run is bounded.** At most [`BUDGET`] transactions fetched, the
+//!   listing's oldest first and never cut inside a slot, and then, with what
+//!   is left of the budget, the ones asked after by name. A run that leaves
+//!   some of either behind says so (`behind`) and is due again at once, so a
+//!   backlog is read in turns with the schedule's other jobs.
 //! - **It does not read NFTs.** The transactions go to the raffles decoder
 //!   alone: an NFT's own gaps are the reconcile's, by other means.
 //!
@@ -79,7 +85,7 @@ use std::time::{Duration, Instant};
 use anyhow::{bail, ensure, Context};
 use chrono::{DateTime, Utc};
 use indexer_das::{DasClient, SignatureInfo, SignatureStatus, MAX_SIGNATURE_STATUSES};
-use indexer_data_model::raffles::sweep::{self as state, Checkpoint, Finished, LastRun};
+use indexer_data_model::raffles::sweep::{self as state, Checkpoint, Finished, LastRun, Verified};
 use indexer_data_model::raffles::{self as store, Removal, Settled};
 use indexer_data_model::PgPool;
 use indexer_ingest::decode::{self, Execution};
@@ -89,8 +95,11 @@ use serde_json::{json, Value};
 
 use super::Raffles;
 
-/// Transactions one run settles at most, before it yields to the schedule's
-/// other jobs. They share one rate budget, so this is about 25 s of it.
+/// Transactions one run fetches at most, the listed ones and the ones it asks
+/// after by name together, before it yields to the schedule's other jobs.
+/// They share one rate budget, so this is about 25 s of it. A slot's listed
+/// transactions are never split between two runs, so the last slot of a run
+/// may take it past this.
 pub const BUDGET: usize = 250;
 
 /// Signatures asked for at a time: the most `getSignaturesForAddress` gives.
@@ -131,16 +140,18 @@ pub struct Report {
     pub events_deleted: u64,
     /// Events stored by `replaced`, in place of the deleted ones.
     pub events_restored: u64,
-    /// Signatures the run asked after by name and got no last word on: the
-    /// node has not finalized them, or it was behind, or the log holds
-    /// another execution than the one asked after. Left as they are, and
-    /// asked after again by the next run.
+    /// Signatures the run had to ask after by name and got no last word on:
+    /// the node has not finalized them, or it was behind, or the log holds
+    /// another execution than the one asked after, or the run's budget was
+    /// spent before their turn. Left as they are, and asked after again by
+    /// the next run.
     pub pending: u64,
     /// Invocations of the program the decoder could not read.
     pub skipped: u64,
     /// Events it read that the projection cannot take.
     pub unprojectable: u64,
-    /// The run left listed signatures unread: it is due again at once.
+    /// The run stopped at its budget, with listed signatures unread or with
+    /// signatures it did not get to ask after: it is due again at once.
     pub behind: bool,
 }
 
@@ -196,7 +207,7 @@ impl Report {
             self.pending,
             self.corrections(),
             if self.behind {
-                "; more to read, due again at once"
+                "; more to read or to ask after, due again at once"
             } else {
                 ""
             }
@@ -233,9 +244,9 @@ pub async fn due(pool: &PgPool, program_id: &str, interval: Duration) -> bool {
 /// the next one to start where this one was, with nothing behind it unasked.
 /// Safe beside another run, too — two ingesters overlap during a deploy: a
 /// reading settled twice changes nothing the second time, the checkpoint
-/// never moves back, a signature leaves the `pending` list only in the
-/// transaction that settles it, and a removal deletes only the execution its
-/// run asked the chain about.
+/// never moves back, a signature leaves the list of what is still to be
+/// asked after only in the transaction that settles it, and a removal deletes
+/// only the execution its run asked the chain about.
 pub async fn run(pool: &PgPool, das: &DasClient, raffles: &Raffles) -> anyhow::Result<Report> {
     run_with(pool, das, raffles, BUDGET).await
 }
@@ -327,8 +338,8 @@ async fn sweep(
     // The newest slot the checkpoint has passed, as far as this run took it.
     let mut passed = floor - 1;
     // The signatures of the slot being read that the log now holds as the
-    // finalized chain has them.
-    let mut verified: Vec<String> = Vec::new();
+    // finalized chain has them, each with how many events that is.
+    let mut verified: Vec<Verified> = Vec::new();
     let mut oldest_first = listing.newest_first.iter().rev().peekable();
     while let Some(entry) = oldest_first.next() {
         report.signatures += 1;
@@ -344,8 +355,14 @@ async fn sweep(
                     entry.signature,
                     entry.slot
                 ),
-                Reading::Settled { held: true } => verified.push(entry.signature.clone()),
-                Reading::Settled { held: false } => {}
+                // With nothing of it in the log there is nothing to vouch
+                // for: if a delivery stores some after this, the checkpoint
+                // finds a signature nobody verified.
+                Reading::Settled { held: 0 } => {}
+                Reading::Settled { held } => verified.push(Verified {
+                    signature: entry.signature.clone(),
+                    events: held,
+                }),
             }
         }
         // The slot is read once its last transaction is, and not before: a
@@ -359,9 +376,10 @@ async fn sweep(
                 slot: entry.slot,
             };
             // What the log holds in the slots being passed that was not just
-            // verified is on the list before the checkpoint is past it, in
-            // one transaction: asked after below, or by the next run if this
-            // one does not get that far.
+            // verified, or is not what was verified any more, is on the list
+            // before the checkpoint is past it, in one transaction: asked
+            // after below, or by the next run if this one does not get that
+            // far.
             state::advance(pool, program_id, &reached, passed + 1, &verified)
                 .await
                 .context("moving the raffles sweep's checkpoint")?;
@@ -377,8 +395,12 @@ async fn sweep(
     let asked = Unlisted {
         slots: (passed + 1, through),
         tip,
+        // What the listing left of the run's allowance.
+        budget: budget.saturating_sub(report.fetched as usize),
     };
-    report.pending = unlisted(pool, das, raffles, &asked, report).await?;
+    let after = unlisted(pool, das, raffles, &asked, report).await?;
+    report.pending = after.left;
+    report.behind |= after.more;
     report.through_slot = Some(through);
     Ok(())
 }
@@ -482,10 +504,11 @@ enum Reading {
     Missing,
     /// It was served, and its reading written over what the log held of it.
     Settled {
-        /// The log holds events of it now, as the finalized chain has them.
-        /// A delivery can add nothing to those that the chain does not have:
-        /// a reading of another execution is refused.
-        held: bool,
+        /// The events the log holds of it now, as the finalized chain has
+        /// them. A delivery can still add one at an index the reading had
+        /// none at, which nothing has held against the chain: the number is
+        /// what tells (`sweep::advance`).
+        held: usize,
     },
 }
 
@@ -573,10 +596,7 @@ async fn settle(
         .with_context(|| format!("settling {signature}"))?;
     report.skipped += settlement.skipped as u64;
     report.unprojectable += settlement.unprojectable.len() as u64;
-    let held = match &settlement.settled {
-        Settled::Recorded(recorded) => recorded.inserted + recorded.redelivered > 0,
-        Settled::Replaced(replaced) => replaced.inserted > 0,
-    };
+    let held = settlement.held;
     match settlement.settled {
         Settled::Recorded(recorded) => {
             if recorded.inserted > 0 {
@@ -619,11 +639,22 @@ struct Unlisted {
     slots: (i64, i64),
     /// The cluster's finalized slot when the run began.
     tip: i64,
+    /// Transactions it may still fetch.
+    budget: usize,
 }
 
-/// Asks after every signature on the `pending` list, and after every one the
-/// log holds in the slots above the checkpoint that the run has the whole
-/// listing of. Returns how many it leaves without a last word.
+/// What became of the asking.
+struct AskedAfter {
+    /// Signatures left without a last word.
+    left: u64,
+    /// The budget was spent before every one had its turn, and another run
+    /// would get further.
+    more: bool,
+}
+
+/// Asks after every signature on the list of what is still to be asked after
+/// (`sweep::pending`), and after every one the log holds in the slots above
+/// the checkpoint that the run has the whole listing of, the oldest first.
 ///
 /// The log has such a signature from a lane, which read it at `confirmed`.
 /// Either the chain finalized it — it ran again in a later slot, the listing
@@ -634,26 +665,29 @@ struct Unlisted {
 /// like any other.
 ///
 /// Deleted only on a node's word that it is not there, given twice by one
-/// that has seen the slot the run began at, and only where the log still
-/// holds what it held when the node was asked. Anything short of that — the
-/// node has it and it is not final, the node is behind, the two answers
-/// disagree — leaves the events where they are. A signature on the list
-/// stays there, and one above the checkpoint is in the next run's slots, or
-/// goes on the list when the checkpoint passes it.
+/// that has seen the slot the run began at and the slot the log holds the
+/// signature in, and only where the log still holds what it held when the
+/// node was asked. Anything short of that — the node has it and it is not
+/// final, the node is behind, the two answers disagree — leaves the events
+/// where they are. A signature on the list stays there, and one above the
+/// checkpoint is in the next run's slots, or goes on the list when the
+/// checkpoint passes it.
+///
+/// Each transaction it fetches is one of the run's budget. Once that is spent
+/// the rest keep their place, untouched, and the run is due again at once —
+/// if this one got a last word on any, or had no budget left to try: a node
+/// that gives no last word on a whole run's worth is asked again an interval
+/// later, not in a loop.
 async fn unlisted(
     pool: &PgPool,
     das: &DasClient,
     raffles: &Raffles,
     asked: &Unlisted,
     report: &mut Report,
-) -> anyhow::Result<u64> {
-    let program_id = &raffles.program().program_id;
+) -> anyhow::Result<AskedAfter> {
     // Read now, and not when the run began: what the checkpoint passed in
     // this run is on it, and so is what a lane wrote behind it meanwhile.
-    let listed = match state::state(pool, program_id).await? {
-        Some(row) => row.pending,
-        None => Vec::new(),
-    };
+    let listed = state::pending(pool).await?;
     // Each with the slot the log holds it at, as of now: the execution the
     // node is about to be asked about.
     let held: HashMap<String, i64> = store::slots_of(pool, &listed).await?.into_iter().collect();
@@ -683,8 +717,16 @@ async fn unlisted(
             }
         }
     }
+    candidates.sort_by(|a, b| (a.1, &a.0).cmp(&(b.1, &b.0)));
 
-    for chunk in candidates.chunks(MAX_SIGNATURE_STATUSES) {
+    let mut budget = asked.budget;
+    // Fetched for nothing: the node gave no last word after all.
+    let mut resolved = false;
+    let mut waiting = candidates.len() as u64;
+    'asking: for chunk in candidates.chunks(MAX_SIGNATURE_STATUSES) {
+        if budget == 0 {
+            break;
+        }
         let signatures: Vec<String> = chunk.iter().map(|(s, _)| s.clone()).collect();
         let answer = das
             .get_signature_statuses(&signatures)
@@ -693,20 +735,31 @@ async fn unlisted(
         for ((signature, slot), status) in chunk.iter().zip(answer.statuses) {
             match status {
                 SignatureStatus::Pending => {
+                    waiting -= 1;
                     left += 1;
                     continue;
                 }
                 // A node that has not seen the slot the run began at has not
-                // seen what it says it does not know.
-                SignatureStatus::Unknown if answer.context_slot < asked.tip => {
+                // seen what it says it does not know — and neither has one
+                // that has not seen the slot the log holds the signature in,
+                // which is above that slot when the run's first answer came
+                // from a node further behind than the one that settled it.
+                SignatureStatus::Unknown if answer.context_slot < asked.tip.max(*slot) => {
+                    waiting -= 1;
                     left += 1;
                     continue;
                 }
                 SignatureStatus::Unknown | SignatureStatus::Finalized { .. } => {}
             }
+            if budget == 0 {
+                break 'asking;
+            }
+            budget -= 1;
+            waiting -= 1;
             // Either way the transaction itself is the last word, and where
             // there is one it is settled.
             if settle(pool, das, raffles, signature, None, report).await? != Reading::Missing {
+                resolved = true;
                 continue;
             }
             if status != SignatureStatus::Unknown {
@@ -720,6 +773,7 @@ async fn unlisted(
                 .with_context(|| format!("removing {signature}"))?;
             match removal {
                 Removal::Removed(gone) => {
+                    resolved = true;
                     report.removed += 1;
                     report.events_deleted += gone.removed as u64;
                     log::warn!(
@@ -731,7 +785,7 @@ async fn unlisted(
                     );
                     raffles.flagged();
                 }
-                Removal::NotHeld => {}
+                Removal::NotHeld => resolved = true,
                 Removal::Moved => {
                     // Another writer stored another execution of it while
                     // the node was asked about this one.
@@ -744,7 +798,11 @@ async fn unlisted(
             }
         }
     }
-    Ok(left)
+    // Whoever is still waiting for a turn was not asked, or was not fetched.
+    Ok(AskedAfter {
+        left: left + waiting,
+        more: waiting > 0 && (resolved || asked.budget == 0),
+    })
 }
 
 #[cfg(test)]
