@@ -24,6 +24,7 @@ pub struct Config {
     pub ingest: IngestConfig,
     pub reconcile: ReconcileConfig,
     pub rarity: RarityConfig,
+    pub raffles: RafflesConfig,
 }
 
 /// The Solana cluster one deployment indexes.
@@ -297,6 +298,28 @@ impl RarityConfig {
     }
 }
 
+/// Cadence of the raffles signature sweep (PIG-120).
+///
+/// Read by the ingester alone, and only where the cluster's `raffles.toml`
+/// names a program: without one there is nothing to sweep, whatever this
+/// says.
+#[derive(Debug, Clone)]
+pub struct RafflesConfig {
+    /// `RAFFLES_SWEEP_INTERVAL_SECS`, default 600. Every finalized signature
+    /// of the program since the last checkpoint is read once and held against
+    /// the event log: one `getSignaturesForAddress` when nothing happened,
+    /// and one `getTransaction` per signature when something did. Zero
+    /// disables the sweep, and with it the only thing that mends what the
+    /// lanes dropped or misread for the program.
+    pub sweep_interval_secs: u64,
+}
+
+impl RafflesConfig {
+    pub fn sweep_enabled(&self) -> bool {
+        self.sweep_interval_secs > 0
+    }
+}
+
 /// Cadence of the ingester's periodic reconciliation (ALG-624).
 ///
 /// Env rather than CLI flags because the ingester has no CLI. Both intervals
@@ -490,6 +513,9 @@ impl Config {
             },
             rarity: RarityConfig {
                 interval_secs: parsed_or("RARITY_INTERVAL_SECS", 86_400)?,
+            },
+            raffles: RafflesConfig {
+                sweep_interval_secs: parsed_or("RAFFLES_SWEEP_INTERVAL_SECS", 600)?,
             },
         })
     }
@@ -697,7 +723,7 @@ fn transports(key: &str, default: &str) -> Result<Vec<Transport>> {
 mod tests {
     use super::*;
 
-    const KEYS: [&str; 24] = [
+    const KEYS: [&str; 25] = [
         "HOST",
         "PORT",
         "SOLANA_CLUSTER",
@@ -715,6 +741,7 @@ mod tests {
         "RECONCILE_RPS",
         "RARITY_INTERVAL_SECS",
         "RECONCILE_TIP_INTERVAL_SECS",
+        "RAFFLES_SWEEP_INTERVAL_SECS",
         "INGEST_TRANSPORTS",
         "WEBHOOK_POLL_MS",
         "WEBHOOK_BATCH",
@@ -774,6 +801,8 @@ mod tests {
         assert!(config.rarity.enabled());
         assert_eq!(config.reconcile.tip_interval_secs, 30);
         assert!(config.reconcile.tip_enabled());
+        assert_eq!(config.raffles.sweep_interval_secs, 600);
+        assert!(config.raffles.sweep_enabled());
         assert_eq!(config.helius.webhook_secret, None);
         assert_eq!(config.helius.webhook_url, None);
         // The WebSocket alone by default: adding the webhook lane is a
@@ -815,6 +844,16 @@ mod tests {
             "unexpected error: {err:#}"
         );
         env::remove_var("RARITY_INTERVAL_SECS");
+
+        env::set_var("RAFFLES_SWEEP_INTERVAL_SECS", "0");
+        assert!(!Config::try_from_env().unwrap().raffles.sweep_enabled());
+        env::set_var("RAFFLES_SWEEP_INTERVAL_SECS", "10m");
+        let err = Config::try_from_env().unwrap_err();
+        assert!(
+            err.to_string().contains("RAFFLES_SWEEP_INTERVAL_SECS"),
+            "unexpected error: {err:#}"
+        );
+        env::remove_var("RAFFLES_SWEEP_INTERVAL_SECS");
 
         env::set_var("PORT", "80800");
         let err = Config::try_from_env().unwrap_err();

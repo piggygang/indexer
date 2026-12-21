@@ -23,11 +23,18 @@
 //! reimplementation: it already diffs supply, lands new burns, re-fetches only
 //! the documents whose URI changed, and reports through the same
 //! `BatchCounts` this crate uses for corrections.
+//!
+//! **The raffles signature sweep (PIG-120) is one of the jobs here**, on a
+//! cluster that has the program: [`crate::raffles::sweep`]. It is the
+//! program's job and no collection's, so its due-ness is durable in a row of
+//! its own, `raffle_job_state`, and not in `backfill_state`, whose schedule
+//! waits for every enabled collection and would never run it on a cluster
+//! that tracks none.
 
 use std::sync::Arc;
 use std::time::Duration;
 
-use indexer_config::{RarityConfig, ReconcileConfig};
+use indexer_config::{RafflesConfig, RarityConfig, ReconcileConfig};
 use indexer_das::backfill::{self, BackfillOptions};
 use indexer_das::DasClient;
 use indexer_data_model::{ingest_state, rarity, registry, PgPool};
@@ -36,6 +43,7 @@ use tokio::sync::{watch, Notify};
 
 use crate::consumer::Lane;
 use crate::pipeline::Pipeline;
+use crate::raffles::{self, Raffles};
 use crate::{probe, reconcile};
 
 /// How often due-ness is checked. Well under the shortest useful interval, so
@@ -63,13 +71,24 @@ const TICK: Duration = Duration::from_secs(10);
 /// exactly "what moved recently", which is what a short gap produces.
 const RECONNECT_FLOOR: Duration = Duration::from_secs(600);
 
-/// The four cadences one pass over the schedule honours.
+/// The five cadences one pass over the schedule honours.
 #[derive(Clone, Copy)]
 struct Intervals {
     tip: Duration,
     rarity: Duration,
+    raffles: Duration,
     sweep: Duration,
     deep: Duration,
+}
+
+/// The schedule's knobs, one set per subsystem: each turns its own jobs off
+/// and none of the others'.
+#[derive(Debug, Clone)]
+pub struct Cadence {
+    pub reconcile: ReconcileConfig,
+    pub rarity: RarityConfig,
+    /// Read only where there is a program to sweep.
+    pub raffles: RafflesConfig,
 }
 
 /// Runs the schedule until the shutdown signal fires.
@@ -83,13 +102,16 @@ pub async fn run(
     // Whose cursor the sweep records as its `from_slot`: the reconciling lane,
     // so the number in `backfill_state` names the transport it belongs to.
     lane: Lane,
-    config: ReconcileConfig,
-    rarity_config: RarityConfig,
+    cadence: Cadence,
+    // The raffles program, where this cluster has one: `None` and the
+    // signature sweep is no job of this schedule's, whatever its knob says.
+    raffles: Option<Raffles>,
     // Signalled by every consumer on `Connected`. The schedule owns the sweep
     // now, so a connect asks rather than acts — see [`RECONNECT_FLOOR`].
     nudge: Arc<Notify>,
     mut shutdown: watch::Receiver<bool>,
 ) {
+    let (config, rarity_config) = (&cadence.reconcile, &cadence.rarity);
     // Two independent schedules share one task. The early return is per
     // schedule, not for the whole loop: RECONCILE_INTERVAL_SECS=0 must not
     // silently freeze ranks, which is a different subsystem with a different
@@ -108,15 +130,34 @@ pub async fn run(
     if !config.tip_enabled() {
         log::info!("reconciliation tip probe disabled (RECONCILE_TIP_INTERVAL_SECS=0)");
     }
-    if !config.enabled() && !rarity_config.enabled() && !config.tip_enabled() {
+    // The program's sweep is a job only where there is a program, and it has
+    // a knob of its own: the NFT reconcile turned off must not leave the
+    // program's log unmended, nor the other way round.
+    let raffles = raffles.filter(|_| {
+        let enabled = cadence.raffles.sweep_enabled();
+        if !enabled {
+            log::info!("raffles signature sweep disabled (RAFFLES_SWEEP_INTERVAL_SECS=0)");
+        }
+        enabled
+    });
+    if !config.enabled() && !rarity_config.enabled() && !config.tip_enabled() && raffles.is_none() {
         return;
     }
     let every = Intervals {
         tip: Duration::from_secs(config.tip_interval_secs),
         rarity: Duration::from_secs(rarity_config.interval_secs),
+        raffles: Duration::from_secs(cadence.raffles.sweep_interval_secs),
         sweep: Duration::from_secs(config.interval_secs),
         deep: Duration::from_secs(config.deep_interval_secs),
     };
+    if let Some(raffles) = &raffles {
+        log::info!(
+            "raffles signature sweep of {} every {}s, at most {} transaction(s) a run",
+            raffles.program().program_id,
+            every.raffles.as_secs(),
+            raffles::sweep::BUDGET
+        );
+    }
     log::info!(
         "tip probe every {}s, reconciling every {}s (floor {}s on a connect), \
          deep pass every {}s, at {} rpc/s",
@@ -157,14 +198,19 @@ pub async fn run(
             _ = nudge.notified() => {
                 let mut every = every;
                 every.sweep = every.sweep.min(RECONNECT_FLOOR);
-                if !run_due(&pool, &das, lane, &config, &rarity_config, every, &mut shutdown).await
+                // The same evidence, of the same lanes: what they dropped
+                // while away is the program's to recover too.
+                every.raffles = every.raffles.min(RECONNECT_FLOOR);
+                if !run_due(&pool, &das, lane, &cadence, raffles.as_ref(), every, &mut shutdown)
+                    .await
                 {
                     return;
                 }
             }
 
             _ = tick.tick() => {
-                if !run_due(&pool, &das, lane, &config, &rarity_config, every, &mut shutdown).await
+                if !run_due(&pool, &das, lane, &cadence, raffles.as_ref(), every, &mut shutdown)
+                    .await
                 {
                     return;
                 }
@@ -187,11 +233,13 @@ async fn run_due(
     pool: &PgPool,
     das: &DasClient,
     lane: Lane,
-    config: &ReconcileConfig,
-    rarity_config: &RarityConfig,
+    cadence: &Cadence,
+    // `Some` only where the sweep is on: see [`run`].
+    raffles: Option<&Raffles>,
     every: Intervals,
     shutdown: &mut watch::Receiver<bool>,
 ) -> bool {
+    let (config, rarity_config) = (&cadence.reconcile, &cadence.rarity);
     // The rarity drain first, and every pass: the flag is the trigger, so a
     // collection a writer touched is re-ranked promptly rather than at the
     // interval. The interval is only the backstop for a flag that was somehow
@@ -211,6 +259,18 @@ async fn run_due(
         && !run_job("tip probe", tip(pool, das), shutdown).await
     {
         return false;
+    }
+    // The program's signature sweep, ahead of the NFT sweeps: one listing
+    // call when nothing happened, and what it mends is events nothing else in
+    // this service will read again. A run is bounded, and one that leaves
+    // signatures behind is due again on the next pass, after everything else
+    // here has had its turn.
+    if let Some(raffles) = raffles {
+        if raffles::sweep::due(pool, &raffles.program().program_id, every.raffles).await
+            && !run_job("raffles sweep", raffles_sweep(pool, das, raffles), shutdown).await
+        {
+            return false;
+        }
     }
     if config.enabled()
         && due(pool, reconcile::KIND, every.sweep).await
@@ -310,6 +370,14 @@ async fn tip(pool: &PgPool, das: &DasClient) -> anyhow::Result<()> {
         report.log("tip probe");
     }
     probe::write_state(pool, &report, started_at).await?;
+    Ok(())
+}
+
+/// The raffles signature sweep: every finalized signature of the program
+/// since its checkpoint, held against the event log.
+async fn raffles_sweep(pool: &PgPool, das: &DasClient, raffles: &Raffles) -> anyhow::Result<()> {
+    let report = raffles::sweep::run(pool, das, raffles).await?;
+    report.log("raffles sweep");
     Ok(())
 }
 

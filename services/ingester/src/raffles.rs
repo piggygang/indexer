@@ -31,12 +31,14 @@
 //!   (`indexer_data_model::raffles::rebuild`).
 //!
 //! The reconcile's pipelines do not follow the program: closing a lane's gaps
-//! for it is the signature sweep's job (PIG-120), and an NFT's recovery walk
-//! passes only the raffles transactions that touched that NFT.
+//! for it is the signature sweep's job ([`sweep`], PIG-120), and an NFT's
+//! recovery walk passes only the raffles transactions that touched that NFT.
 //!
 //! What the writer leaves to a read of the chain — the config and the two
 //! registries, which their events only flag (`raffle_mirror`) — is not read
 //! here yet.
+
+pub mod sweep;
 
 use std::sync::Arc;
 use std::time::Duration;

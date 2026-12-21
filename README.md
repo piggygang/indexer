@@ -195,6 +195,7 @@ cargo run -p indexer-admin -- seed --expect-unchanged   # the seed is a no-op th
 | `RECONCILE_DEEP_INTERVAL_SECS` | no | `604800` | ingester only: the weekly deep pass — supply, burned assets, attribute changes |
 | `RECONCILE_RPS` | no | `10` | ingester only: RPC ceiling for everything the schedule runs — the probe, the sweep and the deep pass share one limiter, because Helius meters DAS at 10 req/s on the Developer plan and two limiters set to 10 would ask for 20. The live writer is deliberately outside it |
 | `RARITY_INTERVAL_SECS` | no | `86400` | ingester only: backstop for the rarity drain (ALG-627). The dirty flag is the real trigger, so this only bounds how long a missed flag can sit; `0` disables the drain |
+| `RAFFLES_SWEEP_INTERVAL_SECS` | no | `600` | ingester only, and only where the cluster's `raffles.toml` names a program: the raffles signature sweep (PIG-120), which reads every finalized signature of the program since its checkpoint and holds it against the event log. One `getSignaturesForAddress` when nothing happened and one `getTransaction` per signature when something did, on the `RECONCILE_RPS` budget. A connect lowers it to `RECONNECT_FLOOR` (600 s) for one run. `0` disables it, and with it the only thing that mends what the lanes dropped or misread for the program |
 
 ## Clusters (PIG-113)
 
@@ -621,7 +622,9 @@ deploy_slot = 412345678
 `deploy_slot` is the slot of the program's **first** deployment — the oldest
 transaction in the program address's history — and not the "Last Deployed In
 Slot" that `solana program show` prints, which moves with every upgrade. It is
-the floor a cold-start replay walks back to (PIG-159).
+where the signature sweep's first run starts reading
+([The raffles signature sweep](#the-raffles-signature-sweep-pig-120)), and the
+floor a cold-start replay walks back to (PIG-159).
 
 Both files say `deployed = false` today. Mainnet gets its program id at launch
 (PIG-67); devnet's address is already decided, but no account existed there on
@@ -659,11 +662,15 @@ refused on every other.
    deployment.
 
 **Do all of it before the first raffle is created.** The program's other
-transactions from before step 4 were never delivered, so nothing here brings
-them in: reading the program's history, from `deploy_slot` on, is
-`backfill-raffles`' job (PIG-159), which is still to come. Until then a raffle
-created too early is missing from the log, and every later event of it waits for
-its create.
+transactions from before step 4 were never delivered. The signature sweep
+(PIG-120) is what brings them in: it starts with the ingester of step 3, its
+first run reads from `deploy_slot`, and it takes the program's finalized
+history 250 transactions a run, oldest first. So a raffle created too early is
+in the log once the sweep has reached it, minutes later than a lane would have
+had it, and until then every later event of it waits for its create. What the
+sweep cannot bring is a history the node's `getSignaturesForAddress` no longer
+lists: reading the program from an archive is `backfill-raffles`' job
+(PIG-159), which is still to come.
 
 ## Data model
 
@@ -731,6 +738,25 @@ short:
   already folded leaves the address flagged, for the next rebuild. The writers
   of an address that is *not* flagged do apply, so a rebuild of one has them
   wait throughout; the ingester never asks for that.
+- **What the finalized chain has of a signature is what stands** (PIG-120;
+  `migrations/20261221001200_raffle_sweep.sql` states this part of the
+  contract). A delivery is one reading at `confirmed` and may only add to the
+  log. `raffles::settle` is the signature sweep's writer, for a reading at
+  `finalized`: where it agrees with the log it is written as a delivery's is,
+  and where it does not — the signature stored at another slot, another event
+  at a stored index, or a stored event at an index the transaction never
+  emitted — the signature's events are deleted and the reading's stored in
+  their place, in one Postgres transaction under a delivery's locks. None of
+  them is applied: every address either reading names is flagged, and the
+  rebuild is what takes the deleted events out of the rows (the mirror is
+  flagged for a config or registry event). `raffles::remove` does the same
+  with nothing in their place, for a signature the finalized chain does not
+  have. A reading says how many events the program emitted, so an event a
+  later release stored, which this one cannot read, is left alone. A rebuild
+  that leaves an address clean sets its `applied_slot` to the newest slot left
+  in its log, which is an older one after a deletion. The sweep's checkpoint
+  and counters are a row of `raffle_job_state`, keyed by program:
+  `backfill_state` is keyed by collection.
 - **A raffle is the event that created it, not its address**: a closed
   raffle's address can hold a new raffle of the same creator and nonce, and
   one transaction can create several raffles. The closed one keeps its rows.
@@ -749,9 +775,10 @@ short:
   Active raffle. Nothing here writes `ingest_state`.
 
 `crates/raffles/tests/projection.rs` writes the recorded transactions in the
-order they ran, again in both encodings, and in other orders followed by a
-rebuild, and requires the same rows every time;
-`crates/data-model/tests/raffles.rs` holds the contract to synthetic events.
+order they ran, again in both encodings, in other orders followed by a
+rebuild, and as the node's finalized answers through `settle`, and requires
+the same rows every time; `crates/data-model/tests/raffles.rs` holds the
+contract to synthetic events.
 
 ### Facet performance (acceptance: < 100 ms)
 
@@ -2063,12 +2090,16 @@ runs: no filter, no decoder, no task, and the spec is the one it was.
   reading missed an event with others after it, the log has the next one at its
   index. The full reading contradicts that, so the writer refuses all of it and
   logs a warning, and the event stays missing however recent the row is.
-  Replacing a signature's events is the signature sweep's too (PIG-120).
+  Replacing a signature's events is the signature sweep's (PIG-120), which
+  does it as its checkpoint passes the transaction's slot. For a transaction
+  behind the checkpoint, [move the checkpoint
+  back](#the-raffles-signature-sweep-pig-120).
 - **What it does not do.** The reconcile's pipelines do not follow the program:
   an NFT's recovery walk passes only the raffles transactions that touched
   that NFT. Closing the program's own gaps is the signature sweep's job
-  (PIG-120), which is still to come. So is the chain read that fills the config
-  and the two registries, which are only flagged (`raffle_mirror`). The counters
+  ([below](#the-raffles-signature-sweep-pig-120)). The chain read that fills
+  the config and the two registries is still to come: they are only flagged
+  (`raffle_mirror`). The counters
   are in the lane's stop line (`raffle_events`, `raffle_redelivered`,
   `raffle_deferred`, `raffle_unfinished`) and kept out of the NFT drift metric.
 
@@ -2082,6 +2113,134 @@ an NFT write failing beside a raffle's, the webhook lane whole (inbox and
 consumer) delivering one again while the transfer behind it goes through, the
 same lane writing a raffle behind a transfer that never does, and more stuck
 addresses than one listing holds.
+
+### The raffles signature sweep (PIG-120)
+
+A lane reads a transaction once, at `confirmed`, and neither lane delivers
+every one: the WebSocket has no replay, a webhook delivery runs out of
+attempts, and a raffles write that failed every try is handed back to a
+transport that may keep no copy. What a lane did deliver may not be what
+stands, either. A transaction on a fork that was dropped can run again in
+another slot, or never, and a reading that missed an event leaves the later
+ones at indexes a delivery, which may only add to the log, can never move. So
+where the cluster has the program, the schedule runs a sweep of the program's
+signatures every `RAFFLES_SWEEP_INTERVAL_SECS` (600):
+
+- **It reads every signature the finalized chain lists for the program since
+  its checkpoint, the ones the log already has included.** One
+  `getSignaturesForAddress(program id)` at `finalized`, paged until a page is
+  empty, and one `getTransaction` at `finalized` per signature. Ten minutes in
+  which nothing happened cost the one listing call. A failed transaction is
+  fetched only where the log holds something of its signature.
+- **Each reading is held against the log** (`raffles::settle`,
+  [Raffles](#raffles-pig-78)). The log has all of it: nothing changes. The log
+  lacks it, or an event of it: the events are added and the transaction is
+  counted `recovered`, whether or not a lane delivered it, since the log is all
+  the sweep asks. The log contradicts it: the signature's events are deleted
+  and the finalized ones stored in their place, every address either reading
+  names is flagged and refolded by the rebuild task, and the transaction is
+  counted `replaced`, apart from the recovered ones.
+- **A signature the log holds and the finalized chain does not is removed.**
+  Once the listing is settled, the run asks by name after every signature the
+  log holds in the slots it covered that the listing did not carry:
+  `getSignatureStatuses` with the history searched, then `getTransaction` at
+  `finalized`. A transaction that is served is settled like a listed one. One
+  that a node which has seen the run's finalized slot does not know, and does
+  not serve, emitted nothing: its events are deleted, its addresses flagged,
+  and it is counted `removed`. If it runs later after all, that execution is
+  listed and read like any other. Anything short of both answers — the node
+  knows it and has not finalized it, the node is behind, the two answers
+  disagree — changes nothing: the signature goes into the cursor's `pending`
+  list, and the next run asks after it again, wherever the checkpoint is by
+  then.
+- **The checkpoint is a completed slot.** `cursor` is `{"signature", "slot"}`:
+  every signature the finalized chain lists for the program in that slot or an
+  earlier one is settled, and the next run reads the slots after it. It moves
+  once a slot's last transaction is settled, never inside a slot and never
+  back, so nothing depends on the order of a slot's transactions in the
+  listing. A run reads the cluster's finalized slot first and takes up nothing
+  the listing has above it. The first run starts at `deploy_slot`.
+- **Nothing is skipped.** A transaction the node does not serve, an answer
+  without its meta or its inner instructions, another slot or another outcome
+  than the listing gave it, an event with no block time (the payload's, the
+  listing's, then `getBlockTime`; never an invented one): the run ends there
+  with the checkpoint before it, its row says `failed` with the reason in
+  `last_error`, and the next run, an interval later, starts from the same
+  place. A sweep that passed over what it could not read would have an event
+  missing behind its checkpoint, where nothing looks again. This way a sweep
+  that is stuck says so.
+- **A run is bounded**: 250 transactions, the oldest first, never cut inside a
+  slot. One that leaves signatures behind says `behind` and is due again on
+  the schedule's next pass, after the other jobs had their turn, so a backlog —
+  the first run on a program with a history — is read in turns. Every turn
+  lists all that is still unread to find its oldest 250. That is fine for the
+  weeks a program has run before its cluster is turned on, and no way to read
+  years: those are `backfill-raffles`' (PIG-159).
+- **It is one of the schedule's jobs**: a spawned task like the others, on
+  the shared `RECONCILE_RPS` budget, lowered to the 600 s floor by a connect,
+  with its own knob, so the NFT reconcile turned off does not turn it off. Its
+  state is a row of `raffle_job_state` per program, because `backfill_state`
+  is keyed by collection and its schedule waits for every enabled one: devnet
+  tracks none. What it writes carries `source = 'reconcile'`. It does not read
+  NFTs: its transactions go to the raffles decoder alone.
+
+```sql
+-- What the last run did, and where the sweep stands.
+SELECT status, cursor, progress, last_error, started_at, finished_at
+  FROM raffle_job_state WHERE kind = 'signature_sweep';
+```
+
+`progress.corrections` is the drift metric, `recovered + replaced + removed`,
+and on a healthy deployment it is 0 run after run. `recovered` is what the
+lanes lost; a `replaced` or a `removed` is rare enough to look at each, and the
+log line (`warn`) names its signature. `status = 'running'` with no
+`finished_at` is a run under way or one that left a backlog, and `failed` with
+the same `last_error` every time is a sweep stuck on one transaction: nothing
+past that slot is mended until it is read, so the fix is whatever makes it
+readable (another node, a decoder that reads its version), never a quiet step
+over it.
+
+**Moving the checkpoint by hand.** The sweep reads a slot once. To have it read
+again — a pin that caught up with an upgrade of the program, for the
+transactions an older decoder read short — put the checkpoint back, with the
+ingester stopped (a run under way writes its own checkpoint over yours):
+
+```sql
+-- From the program's first slot: everything is read again, 250 a run, and
+-- what the log already has in full changes nothing.
+UPDATE raffle_job_state SET cursor = '{}', finished_at = NULL
+ WHERE kind = 'signature_sweep';
+
+-- Or from one slot on: the checkpoint goes onto the newest transaction the log
+-- has from before it.
+UPDATE raffle_job_state j
+   SET cursor = jsonb_build_object('signature', e.signature, 'slot', e.slot),
+       finished_at = NULL
+  FROM (SELECT signature, slot FROM raffle_events
+         WHERE slot < <the first slot to read again>
+         ORDER BY slot DESC LIMIT 1) e
+ WHERE j.kind = 'signature_sweep';
+```
+
+A cursor is both keys or neither; half of one is an error the next run reports.
+
+**What it leaves.** A delivery written after the sweep passed its slot, of a
+transaction the finalized chain does not have or has without events, is not
+looked at again: the lanes write within seconds and the sweep reads only
+finalized slots, so that takes a dropped fork and a lane minutes late at once.
+What it would leave behind is a row the chain's accounts contradict, which is
+the snapshot diff's to find (PIG-156). And the sweep reads what the node lists:
+a transaction its `getSignaturesForAddress` omits and no lane delivered is not
+in the log.
+
+`services/ingester/tests/raffles.rs` runs the sweep against Postgres and a
+loopback node serving a fake finalized chain: an event no lane delivered, a log
+that has everything (not a row or a timestamp changes), a transaction stored
+without its first event (all of its events after the sweep,
+and the raffle's rows equal to those of the complete log), failed
+transactions, a signature the chain lacks, one the listing lacks and the node
+serves, each answer a run stops at, a backlog read in turns, and the schedule
+running it where there is a program.
 
 ### First live run (2026-09-03/04, mainnet)
 
@@ -2812,9 +2971,14 @@ And it is evidence of what was delivered, not of what the lane read in it. The
 two lanes write one raffles log, and an event is there once either has read it:
 a delivery the webhook lane reads fewer events from than the socket did is
 retired without an error, and neither query shows it. For an NFT the reconcile
-makes up for such a reading; for the program nothing does until the signature
-sweep (PIG-120) is there. So a cluster that has the program and runs both lanes
-keeps both until then, whatever these numbers say.
+makes up for such a reading; for the program the signature sweep does
+([The raffles signature sweep](#the-raffles-signature-sweep-pig-120)): it reads
+every finalized transaction of the program again, adds what the log lacks and
+replaces a reading that contradicts it. So a cluster that has the program no
+longer keeps the socket for the program's sake, as long as its sweep is
+running: the row says `done` with a recent `finished_at`, and its `corrections`
+are 0 or accounted for. After the cutover, `recovered` in that row is the
+webhook lane's loss for the program, measured run by run.
 
 Cutover is then `INGEST_TRANSPORTS=webhook`, with no code change. Expect
 `ownership_dirty` to rise *after* the cutover rather than during the dual run
@@ -2856,6 +3020,13 @@ SELECT collection_id, progress, finished_at
 SELECT progress->>'scanned', progress->>'stale', progress->>'duration_ms',
        finished_at
   FROM backfill_state WHERE kind = 'reconcile_tip' ORDER BY finished_at DESC;
+
+-- The raffles signature sweep, where the cluster has the program (no row
+-- where it has none). `corrections` should stay 0; `failed` with the same
+-- `last_error` run after run is a sweep stuck on one transaction.
+SELECT status, cursor->>'slot' AS checkpoint, progress->>'corrections' AS corrections,
+       progress->>'pending' AS pending, last_error, finished_at
+  FROM raffle_job_state WHERE kind = 'signature_sweep';
 ```
 
 ```sql

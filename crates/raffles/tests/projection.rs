@@ -19,7 +19,7 @@ use indexer_data_model::raffles::{self as store, Rebuilt};
 use indexer_data_model::PgPool;
 use indexer_ingest::decode;
 use indexer_ingest::{RawPayload, TransactionUpdate};
-use indexer_raffles::projection::{self, Projected};
+use indexer_raffles::projection::{self, ProjectError, Projected, Settlement};
 use indexer_raffles::{Decoder, Event, Pubkey};
 use serde_json::Value;
 
@@ -130,6 +130,24 @@ impl Fixtures {
             projected.push(self.record(pool, recording).await);
         }
         projected
+    }
+
+    /// The recording as the signature sweep writes it: the node's finalized
+    /// answer, which every recording is.
+    async fn finalize(&self, pool: &PgPool, recording: &Recording) -> Settlement {
+        let update = &recording.update;
+        let secs = decode::block_time(update).expect("a recording has its block time");
+        let decoded = self.decoder.decode(update);
+        projection::settle(
+            pool,
+            &decoded,
+            &update.signature,
+            update.slot,
+            DateTime::from_timestamp(secs, 0),
+            "reconcile",
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{}: {e}", recording.name))
     }
 }
 
@@ -572,4 +590,190 @@ async fn any_order_of_arrival_folds_to_the_same_projection(pool: PgPool) {
         settle(&pool).await;
         assert_eq!(snapshot(&pool, false).await, expected, "{name}");
     }
+}
+
+/// The signature sweep reads what the lanes read, at finalized, and writes it
+/// through `settle`: alone it builds what the deliveries built, and over a log
+/// that already has every event it changes nothing, not even a timestamp.
+#[sqlx::test(migrations = "../data-model/migrations")]
+#[ignore = "needs DATABASE_URL"]
+async fn the_finalized_readings_project_what_the_deliveries_did(pool: PgPool) {
+    let fixtures = Fixtures::load();
+    fixtures.record_all(&pool, fixtures.parsed()).await;
+    settle(&pool).await;
+    let expected = snapshot(&pool, false).await;
+    let source_of = |pool: PgPool| async move {
+        let sources: Vec<String> =
+            sqlx::query_scalar("SELECT DISTINCT source FROM raffle_events ORDER BY source")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        sources
+    };
+    assert_eq!(source_of(pool.clone()).await, ["live"]);
+
+    // Over the complete log: every reading agrees and brings nothing.
+    let before = snapshot(&pool, true).await;
+    for recording in &fixtures.recordings {
+        let settlement = fixtures.finalize(&pool, recording).await;
+        let store::Settled::Recorded(recorded) = &settlement.settled else {
+            panic!("{}: {:?}", recording.name, settlement.settled);
+        };
+        assert_eq!(
+            (recorded.inserted, recorded.applied, recorded.deferred),
+            (0, 0, 0),
+            "{} ({})",
+            recording.name,
+            recording.encoding
+        );
+        assert!(recorded.flagged.is_empty(), "{}", recording.name);
+    }
+    assert_eq!(snapshot(&pool, true).await, before);
+    assert!(settle(&pool).await.is_empty(), "nothing was flagged");
+
+    // Alone, on an empty log: what the lanes never delivered is recovered.
+    clear(&pool).await;
+    for recording in fixtures.parsed() {
+        let settlement = fixtures.finalize(&pool, recording).await;
+        assert!(
+            matches!(settlement.settled, store::Settled::Recorded(_)),
+            "{}: {:?}",
+            recording.name,
+            settlement.settled
+        );
+        assert_eq!(settlement.skipped, 0, "{}", recording.name);
+        assert!(settlement.unprojectable.is_empty(), "{}", recording.name);
+    }
+    settle(&pool).await;
+    assert_eq!(snapshot(&pool, false).await, expected);
+    assert_eq!(source_of(pool.clone()).await, ["reconcile"]);
+}
+
+/// Two readings a delivery can leave that it can never mend itself: a
+/// transaction read on a fork that was dropped, stored at the slot it ran in
+/// there, and an event stored at an index the transaction never emitted.
+/// The finalized reading replaces both, and the rebuild that follows gives the
+/// rows the complete log gives.
+#[sqlx::test(migrations = "../data-model/migrations")]
+#[ignore = "needs DATABASE_URL"]
+async fn a_reading_the_finalized_chain_contradicts_is_replaced(pool: PgPool) {
+    let fixtures = Fixtures::load();
+    fixtures.record_all(&pool, fixtures.parsed()).await;
+    settle(&pool).await;
+    let expected = snapshot(&pool, false).await;
+    clear(&pool).await;
+
+    let on_a_fork = fixtures.get("claim_entries");
+    let misnumbered = fixtures.get("request_draw");
+    for recording in fixtures.parsed() {
+        let update = &recording.update;
+        let secs = decode::block_time(update).unwrap();
+        let block_time = DateTime::from_timestamp(secs, 0).unwrap();
+        let mut decoded = fixtures.decoder.decode(update);
+        let mut slot = update.slot;
+        if recording.name == on_a_fork.name {
+            slot += 1;
+        }
+        if recording.name == misnumbered.name {
+            // As a decoder that counted an event the program did not emit.
+            decoded.events[0].index = 1;
+        }
+        projection::record_decoded(&pool, &decoded, &update.signature, slot, block_time, "live")
+            .await
+            .unwrap();
+    }
+    settle(&pool).await;
+
+    // A delivery of the true reading is refused, as PIG-78 has it.
+    let refused = fixtures.record(&pool, on_a_fork).await;
+    assert_eq!(refused.recorded.contradicted, Some(0));
+
+    for (recording, raffle) in [
+        (on_a_fork, fixtures.raffle("claim_entries")),
+        (misnumbered, fixtures.raffle("request_draw")),
+    ] {
+        let settlement = fixtures.finalize(&pool, recording).await;
+        let store::Settled::Replaced(replaced) = &settlement.settled else {
+            panic!("{}: {:?}", recording.name, settlement.settled);
+        };
+        assert_eq!(
+            (replaced.removed, replaced.inserted),
+            (1, 1),
+            "{}",
+            recording.name
+        );
+        assert_eq!(replaced.flagged, [raffle], "{}", recording.name);
+        assert!(!replaced.mirror_flagged);
+        // Once more, and the log has it as the chain does.
+        let again = fixtures.finalize(&pool, recording).await;
+        assert!(
+            matches!(&again.settled, store::Settled::Recorded(r) if r.inserted == 0),
+            "{}: {:?}",
+            recording.name,
+            again.settled
+        );
+    }
+    settle(&pool).await;
+    assert_eq!(snapshot(&pool, false).await, expected);
+}
+
+/// The log's `block_time` is the chain's or nothing: a reading with an event
+/// to store and no time writes nothing, and one with no event needs none.
+#[sqlx::test(migrations = "../data-model/migrations")]
+#[ignore = "needs DATABASE_URL"]
+async fn a_finalized_reading_without_a_block_time_stores_no_event(pool: PgPool) {
+    let fixtures = Fixtures::load();
+    let create = fixtures.get("create_raffle");
+    let decoded = fixtures.decoder.decode(&create.update);
+    let untimed = projection::settle(
+        &pool,
+        &decoded,
+        &create.update.signature,
+        create.update.slot,
+        None,
+        "reconcile",
+    )
+    .await;
+    assert!(
+        matches!(untimed, Err(ProjectError::Untimed { .. })),
+        "{untimed:?}"
+    );
+    assert!(snapshot(&pool, false)
+        .await
+        .iter()
+        .all(|row| row.starts_with("mirror ")));
+
+    // A failed transaction emitted nothing, whatever the log holds of it:
+    // here, events a delivery stored under its signature.
+    let failed = fixtures.get("claim_entries-failed");
+    assert!(failed.update.failed);
+    let nothing = fixtures.decoder.decode(&failed.update);
+    assert_eq!((nothing.events.len(), nothing.emitted), (0, 0));
+    let block_time = DateTime::from_timestamp(decode::block_time(&create.update).unwrap(), 0);
+    projection::record_decoded(
+        &pool,
+        &decoded,
+        &failed.update.signature,
+        failed.update.slot,
+        block_time.unwrap(),
+        "live",
+    )
+    .await
+    .unwrap();
+    let settlement = projection::settle(
+        &pool,
+        &nothing,
+        &failed.update.signature,
+        failed.update.slot,
+        None,
+        "reconcile",
+    )
+    .await
+    .unwrap();
+    let store::Settled::Replaced(replaced) = settlement.settled else {
+        panic!("{:?}", settlement.settled);
+    };
+    assert_eq!((replaced.removed, replaced.inserted), (1, 0));
+    assert_eq!(replaced.flagged, [fixtures.raffle("create_raffle")]);
+    assert!(!store::holds(&pool, &failed.update.signature).await.unwrap());
 }

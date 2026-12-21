@@ -12,6 +12,11 @@
 //!   flagged address beside its writers, which wait only for the last step.
 //! - A config or registry event flags the mirror; [`mirror::replace`] writes
 //!   it from a read of the accounts.
+//! - [`settle`] writes a transaction as the finalized chain has it (PIG-120):
+//!   like [`record`] where that only adds to the log, and in place of the
+//!   stored events where it contradicts them. [`remove`] deletes the events
+//!   of a signature the finalized chain has nothing for. [`sweep`] keeps the
+//!   checkpoint of the job that calls them.
 //!
 //! Nothing here writes `ingest_state`: the lanes' cursors move only on a
 //! `SlotCheckpoint`, in the consumer.
@@ -19,6 +24,8 @@
 pub mod event;
 mod fold;
 pub mod mirror;
+mod settle;
+pub mod sweep;
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -27,6 +34,7 @@ use serde_json::Value;
 use sqlx::{PgConnection, PgPool};
 
 pub use event::{Event, InvalidEvent};
+pub use settle::{holds, remove, settle, signatures_between, Finalized, Replacement, Settled};
 
 use crate::types::RaffleState;
 use fold::{Applied, At, Known};
@@ -116,6 +124,10 @@ pub enum RecordError {
         index: i32,
         source: InvalidEvent,
     },
+    /// An event of the signature was stored while [`settle`] held its lock:
+    /// by a writer that does not take it. Nothing was written.
+    #[error("{signature}: event {index} was stored by a writer outside the signature's lock")]
+    Raced { signature: String, index: u32 },
     #[error(transparent)]
     Database(#[from] sqlx::Error),
 }
@@ -131,6 +143,44 @@ pub const REBUILD_LOCK_CLASS: i32 = 149;
 
 /// Writes `transaction`'s events and applies the new ones that are in order.
 pub async fn record(pool: &PgPool, transaction: &Transaction) -> Result<Recorded, RecordError> {
+    let events = checked(transaction)?;
+    if events.is_empty() {
+        return Ok(Recorded::default());
+    }
+
+    let mut tx = pool.begin().await?;
+
+    // Lock the addresses first, in one order for every writer, so two
+    // transactions that share raffles can't deadlock.
+    let mut states = lock(&mut tx, &addresses_of(&events)).await?;
+    // Then the signature, so that readings of one transaction take turns even
+    // when they share no raffle (a config or registry event has none): each
+    // reads what the one before it wrote, and one at another slot is refused
+    // rather than stored beside it. Taken after the addresses by every
+    // writer, it adds no cycle to their order.
+    lock_signature(&mut tx, &transaction.signature).await?;
+
+    // The new reading may only add to what the log holds, at the slot the
+    // log holds it: the same signature in another slot is another execution,
+    // and its events would sort into another place.
+    let stored = stored_events(&mut tx, &transaction.signature).await?;
+    if let Some(index) = contradiction(&stored, transaction, &events, None) {
+        return Ok(Recorded {
+            contradicted: Some(index),
+            ..Recorded::default()
+        });
+    }
+
+    let recorded = append(&mut tx, transaction, &events, &stored, &mut states).await?;
+    if recorded.contradicted.is_none() {
+        tx.commit().await?;
+    }
+    Ok(recorded)
+}
+
+/// `transaction`'s events in index order, each one checked: what a writer
+/// may store.
+fn checked(transaction: &Transaction) -> Result<Vec<&LoggedEvent>, RecordError> {
     let mut events: Vec<&LoggedEvent> = transaction.events.iter().collect();
     events.sort_by_key(|e| e.index);
     for pair in events.windows(2) {
@@ -158,57 +208,92 @@ pub async fn record(pool: &PgPool, transaction: &Transaction) -> Result<Recorded
             });
         }
     }
-    let mut recorded = Recorded::default();
-    if events.is_empty() {
-        return Ok(recorded);
-    }
+    Ok(events)
+}
 
-    let mut tx = pool.begin().await?;
-
-    // Lock the addresses first, in one order for every writer, so two
-    // transactions that share raffles can't deadlock.
+/// The raffle addresses `events` name, in the order every writer locks them.
+fn addresses_of<'a>(events: &[&'a LoggedEvent]) -> Vec<&'a str> {
     let mut addresses: Vec<&str> = events.iter().filter_map(|e| e.event.raffle()).collect();
     addresses.sort_unstable();
     addresses.dedup();
-    let mut states = lock(&mut tx, &addresses).await?;
-    // Then the signature, so that readings of one transaction take turns even
-    // when they share no raffle (a config or registry event has none): each
-    // reads what the one before it wrote, and one at another slot is refused
-    // rather than stored beside it. Taken after the addresses by every
-    // writer, it adds no cycle to their order.
+    addresses
+}
+
+/// Takes the signature's lock, for the rest of the transaction.
+async fn lock_signature(conn: &mut PgConnection, signature: &str) -> sqlx::Result<()> {
     sqlx::query("SELECT pg_advisory_xact_lock($1, hashtext($2))")
         .bind(SIGNATURE_LOCK_CLASS)
-        .bind(&transaction.signature)
-        .execute(&mut *tx)
+        .bind(signature)
+        .execute(conn)
         .await?;
+    Ok(())
+}
 
-    // The new reading may only add to what the log holds, at the slot the
-    // log holds it: the same signature in another slot is another execution,
-    // and its events would sort into another place.
-    let mut stored: Vec<(i32, String, Value, i64)> = sqlx::query_as(
-        "SELECT event_index, name, data, slot FROM raffle_events WHERE signature = $1",
+/// An event of the log, as a writer compares a reading with it.
+#[derive(Debug, sqlx::FromRow)]
+struct StoredEvent {
+    event_index: i32,
+    name: String,
+    data: Value,
+    slot: i64,
+    raffle: Option<String>,
+}
+
+/// The events the log holds of `signature`, in index order.
+async fn stored_events(conn: &mut PgConnection, signature: &str) -> sqlx::Result<Vec<StoredEvent>> {
+    sqlx::query_as(
+        "SELECT event_index, name, data, slot, raffle FROM raffle_events \
+          WHERE signature = $1 ORDER BY event_index",
     )
-    .bind(&transaction.signature)
-    .fetch_all(&mut *tx)
-    .await?;
-    stored.sort_by_key(|(index, ..)| *index);
-    if let Some((index, ..)) = stored.iter().find(|(.., slot)| *slot != transaction.slot) {
-        recorded.contradicted = Some(*index as u32);
-        return Ok(recorded);
-    }
-    let stored: HashMap<i32, (String, Value)> = stored
-        .into_iter()
-        .map(|(index, name, data, _)| (index, (name, data)))
-        .collect();
-    for logged in &events {
-        if let Some((name, data)) = stored.get(&(logged.index as i32)) {
-            if name != logged.event.name() || *data != logged.event.data() {
-                recorded.contradicted = Some(logged.index);
-                return Ok(recorded);
-            }
-        }
-    }
+    .bind(signature)
+    .fetch_all(conn)
+    .await
+}
 
+/// The first index at which a reading contradicts what the log holds of its
+/// signature: the log has the signature at another slot (the index is then
+/// the first stored one), or another event at an index the reading has.
+///
+/// `emitted` is for a reading that knows how many events the transaction
+/// emitted, the ones it could not read included ([`Finalized::emitted`]):
+/// a stored event at that index or a later one is then no event of this
+/// execution. A reading that does not know leaves every index it lacks alone.
+fn contradiction(
+    stored: &[StoredEvent],
+    transaction: &Transaction,
+    events: &[&LoggedEvent],
+    emitted: Option<u32>,
+) -> Option<u32> {
+    if let Some(elsewhere) = stored.iter().find(|s| s.slot != transaction.slot) {
+        return Some(elsewhere.event_index as u32);
+    }
+    let differs = events.iter().find(|logged| {
+        stored
+            .iter()
+            .find(|s| s.event_index == logged.index as i32)
+            .is_some_and(|s| s.name != logged.event.name() || s.data != logged.event.data())
+    });
+    if let Some(logged) = differs {
+        return Some(logged.index);
+    }
+    let emitted = emitted?;
+    stored
+        .iter()
+        .map(|s| s.event_index as u32)
+        .find(|index| *index >= emitted)
+}
+
+/// Inserts the events of `transaction` the log lacks and applies the ones in
+/// order, for a writer that holds the locks and has found no contradiction
+/// among `stored`. Nothing is to be committed if it reports one.
+async fn append(
+    tx: &mut PgConnection,
+    transaction: &Transaction,
+    events: &[&LoggedEvent],
+    stored: &[StoredEvent],
+    states: &mut BTreeMap<String, AddressState>,
+) -> Result<Recorded, RecordError> {
+    let mut recorded = Recorded::default();
     let at = |index: u32| At {
         signature: transaction.signature.clone(),
         event_index: index as i32,
@@ -217,7 +302,7 @@ pub async fn record(pool: &PgPool, transaction: &Transaction) -> Result<Recorded
     };
     // The raffles at each address, read once its first event is applied.
     let mut raffles: HashMap<&str, Known> = HashMap::new();
-    for logged in &events {
+    for logged in events {
         let inserted: Option<i32> = sqlx::query_scalar(
             "INSERT INTO raffle_events \
                 (signature, event_index, slot, block_time, name, raffle, instruction, \
@@ -243,7 +328,7 @@ pub async fn record(pool: &PgPool, transaction: &Transaction) -> Result<Recorded
             // since, and the insert waited for it to commit. The same event at
             // the same slot is a redelivery; anything else is a
             // contradiction, and nothing of this reading is written.
-            if !stored.contains_key(&(logged.index as i32)) {
+            if !stored.iter().any(|s| s.event_index == logged.index as i32) {
                 let (name, data, slot): (String, Value, i64) = sqlx::query_as(
                     "SELECT name, data, slot FROM raffle_events \
                       WHERE signature = $1 AND event_index = $2",
@@ -279,7 +364,7 @@ pub async fn record(pool: &PgPool, transaction: &Transaction) -> Result<Recorded
         let applied = if in_order {
             if !raffles.contains_key(address) {
                 let known = Known {
-                    instances: fold::instances(&mut tx, address).await?,
+                    instances: fold::instances(&mut *tx, address).await?,
                     unseen_since: state.unseen_since,
                 };
                 raffles.insert(address, known);
@@ -299,7 +384,7 @@ pub async fn record(pool: &PgPool, transaction: &Transaction) -> Result<Recorded
             if create_moves || fold::left_to_rebuild(known, transaction.slot, &logged.event) {
                 Applied::Orphan
             } else {
-                fold::apply(&mut tx, address, &at(logged.index), &logged.event, known).await?
+                fold::apply(&mut *tx, address, &at(logged.index), &logged.event, known).await?
             }
         } else {
             // Stored, and left for the rebuild like an orphan.
@@ -321,7 +406,7 @@ pub async fn record(pool: &PgPool, transaction: &Transaction) -> Result<Recorded
         }
     }
 
-    for (address, state) in &states {
+    for (address, state) in states.iter() {
         if state.advanced || recorded.flagged.iter().any(|a| a == address) {
             sqlx::query(
                 "UPDATE raffle_addresses SET \
@@ -351,7 +436,6 @@ pub async fn record(pool: &PgPool, transaction: &Transaction) -> Result<Recorded
         .execute(&mut *tx)
         .await?;
     }
-    tx.commit().await?;
     Ok(recorded)
 }
 
@@ -550,10 +634,15 @@ async fn refold(
     .await?;
 
     // Still flagged, it goes to the back of the queue: the clock, since
-    // `now()` is when this transaction began.
+    // `now()` is when this transaction began. Clean, it has folded the whole
+    // log with its writers waiting, so the newest slot applied is the log's
+    // newest, which is an older one than before where the sweep took events
+    // out of the log (PIG-120). Left where it was, it would send every event
+    // that arrives at a slot in between to another rebuild.
     sqlx::query(
         "UPDATE raffle_addresses SET \
-            applied_slot = GREATEST(applied_slot, $2), dirty = $5, \
+            applied_slot = CASE WHEN $5 THEN GREATEST(applied_slot, $2) ELSE $2 END, \
+            dirty = $5, \
             flagged_at = CASE WHEN $5 THEN clock_timestamp() ELSE flagged_at END, \
             orphan_events = $3, unseen_raffle_slot = $4, rebuilt_at = now() \
           WHERE address = $1",

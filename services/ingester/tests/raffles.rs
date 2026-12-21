@@ -7,14 +7,20 @@
 //! address is a synthetic base58 key and the program's bytes are written from
 //! the pinned IDL here (CLAUDE.md: `crates/raffles/tests/fixtures/` are an
 //! input to that crate's tests alone).
+//!
+//! And the signature sweep (PIG-120), at the end: what the lanes dropped or
+//! misread, mended from a finalized chain that a loopback node serves.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, TimeZone, Utc};
-use indexer_config::{Cluster, IngestConfig, Transport};
+use indexer_config::{
+    Cluster, IngestConfig, RafflesConfig, RarityConfig, ReconcileConfig, Transport,
+};
 use indexer_das::DasClient;
+use indexer_data_model::raffles::sweep as sweep_state;
 use indexer_data_model::raffles_program::RafflesProgram;
 use indexer_data_model::webhook_inbox::{self, Delivery};
 use indexer_data_model::PgPool;
@@ -23,7 +29,9 @@ use indexer_ingest::{IngestEvent, IngestSource, MockSource, RawPayload, Transact
 use indexer_ingester::consumer::{Consumer, Lane};
 use indexer_ingester::inbox::WebhookInbox;
 use indexer_ingester::pipeline::{Pipeline, RafflesOutcome};
+use indexer_ingester::raffles::sweep::{self, Report};
 use indexer_ingester::raffles::{self, Drained, Raffles};
+use indexer_ingester::schedule::{self, Cadence};
 use indexer_ingester::spec;
 use indexer_raffles::idl::{Idl, IdlField, IdlFields, IdlType, IdlTypeDef, EVENT_TAG};
 use indexer_raffles::{pda, Pubkey};
@@ -300,6 +308,20 @@ impl Tx {
             "innerInstructions": [{"index": 0, "instructions": inner}],
         });
         (message, meta)
+    }
+
+    /// One more event, emitted before the one the transaction was made with.
+    fn emitting_first(mut self, event: Vec<u8>) -> Self {
+        self.inner.insert(
+            0,
+            json!({
+                "programId": self.program,
+                "accounts": [event_authority()],
+                "data": bs58::encode(&event).into_string(),
+                "stackHeight": 2,
+            }),
+        );
+        self
     }
 
     /// As the WebSocket lane delivers it: the notification, which carries no
@@ -1203,5 +1225,1123 @@ async fn the_rebuild_task_is_woken_by_the_write_that_flags(pool: PgPool) {
     tokio::time::timeout(Duration::from_secs(5), task)
         .await
         .expect("the task stops on shutdown")
+        .unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// The signature sweep (PIG-120)
+// ---------------------------------------------------------------------------
+
+/// A transaction the finalized chain has.
+struct Listed {
+    signature: String,
+    slot: u64,
+    failed: bool,
+    answer: Value,
+}
+
+/// The finalized chain as a loopback node tells it, and all the node was
+/// asked.
+struct Chain {
+    /// The program's transactions, oldest first.
+    listed: Vec<Listed>,
+    /// The cluster's finalized slot.
+    tip: u64,
+    /// `getTransaction`'s answer for a signature, where it is not the listed
+    /// transaction itself: `null` for one the node does not serve.
+    answers: BTreeMap<String, Value>,
+    /// `getSignatureStatuses`' answer for a signature the listing lacks,
+    /// which is `null` without one here.
+    statuses: BTreeMap<String, Value>,
+    /// The slot that answer is given at, where it is not the finalized one.
+    status_slot: Option<u64>,
+    /// The most signatures one page of the listing carries.
+    page: usize,
+    /// Whether the listing dates its entries.
+    listing_times: bool,
+    /// `getBlockTime`'s answer, for every slot.
+    block_time: Option<i64>,
+    /// Every request: its method, and its params.
+    requests: Vec<(String, Value)>,
+}
+
+impl Chain {
+    fn of(transactions: &[&Tx]) -> Self {
+        let mut chain = Chain {
+            listed: Vec::new(),
+            tip: 0,
+            answers: BTreeMap::new(),
+            statuses: BTreeMap::new(),
+            status_slot: None,
+            page: 1_000,
+            listing_times: true,
+            block_time: None,
+            requests: Vec::new(),
+        };
+        for tx in transactions {
+            chain.finalize(tx);
+        }
+        chain
+    }
+
+    /// `tx` finalized, and the cluster 32 slots past it. Transactions of one
+    /// slot keep the order they were finalized in.
+    fn finalize(&mut self, tx: &Tx) {
+        self.listed.push(Listed {
+            signature: tx.signature.clone(),
+            slot: tx.slot,
+            failed: false,
+            answer: tx.answer(),
+        });
+        self.listed.sort_by_key(|listed| listed.slot);
+        self.tip = self.tip.max(tx.slot + 32);
+    }
+
+    /// `tx` finalized as a transaction that failed.
+    fn finalize_failed(&mut self, tx: &Tx) {
+        self.finalize(tx);
+        let listed = self
+            .listed
+            .iter_mut()
+            .find(|listed| listed.signature == tx.signature)
+            .unwrap();
+        listed.failed = true;
+        listed.answer["meta"]["err"] = failure();
+    }
+
+    fn result(&self, method: &str, params: &Value) -> Result<Value, &'static str> {
+        let known = |signature: &str| self.listed.iter().find(|l| l.signature == signature);
+        match method {
+            "getSlot" => Ok(json!(self.tip)),
+            "getBlockTime" => Ok(json!(self.block_time)),
+            "getSignaturesForAddress" => {
+                if params[0] != json!(pk(PROGRAM)) {
+                    return Err("not the program's address");
+                }
+                let options = &params[1];
+                let limit = options["limit"].as_u64().unwrap_or(1_000) as usize;
+                let mut newest_first: Vec<&Listed> = self.listed.iter().rev().collect();
+                if let Some(before) = options["before"].as_str() {
+                    let at = newest_first
+                        .iter()
+                        .position(|l| l.signature == before)
+                        .ok_or("before: no such signature")?;
+                    newest_first.drain(..=at);
+                }
+                // A node lists on past an `until` it does not know.
+                let until = options["until"].as_str();
+                if let Some(at) = newest_first
+                    .iter()
+                    .position(|l| Some(l.signature.as_str()) == until)
+                {
+                    newest_first.truncate(at);
+                }
+                let entries: Vec<Value> = newest_first
+                    .into_iter()
+                    .take(limit.min(self.page))
+                    .map(|l| {
+                        json!({
+                            "signature": l.signature,
+                            "slot": l.slot,
+                            "blockTime": self.listing_times.then(|| at(l.slot).timestamp()),
+                            "err": if l.failed { failure() } else { Value::Null },
+                            "confirmationStatus": "finalized",
+                        })
+                    })
+                    .collect();
+                Ok(json!(entries))
+            }
+            "getTransaction" => {
+                let signature = params[0].as_str().ok_or("no signature")?;
+                Ok(match self.answers.get(signature) {
+                    Some(answer) => answer.clone(),
+                    None => known(signature).map_or(Value::Null, |l| l.answer.clone()),
+                })
+            }
+            "getSignatureStatuses" => {
+                let statuses: Vec<Value> = params[0]
+                    .as_array()
+                    .ok_or("no signatures")?
+                    .iter()
+                    .map(|signature| {
+                        let signature = signature.as_str().unwrap_or_default();
+                        match self.statuses.get(signature) {
+                            Some(status) => status.clone(),
+                            None => known(signature).map_or(
+                                Value::Null,
+                                |l| json!({"slot": l.slot, "confirmationStatus": "finalized"}),
+                            ),
+                        }
+                    })
+                    .collect();
+                Ok(json!({
+                    "context": {"slot": self.status_slot.unwrap_or(self.tip)},
+                    "value": statuses,
+                }))
+            }
+            _ => Err("a method this node does not have"),
+        }
+    }
+}
+
+/// `meta.err` of a transaction that failed.
+fn failure() -> Value {
+    json!({"InstructionError": [0, {"Custom": 6000}]})
+}
+
+type Node = Arc<Mutex<Chain>>;
+
+/// A loopback node that serves `chain`, and the client that asks it: once,
+/// without retries, so a refusal is the test's at once.
+async fn node(chain: Chain) -> (DasClient, Node) {
+    let node = Arc::new(Mutex::new(chain));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn({
+        let node = Arc::clone(&node);
+        async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                // Until the body is whole: a read ends wherever a segment did.
+                let mut received = Vec::new();
+                let request: Value = loop {
+                    let body = String::from_utf8_lossy(&received)
+                        .split_once("\r\n\r\n")
+                        .and_then(|(_, body)| serde_json::from_str(body).ok());
+                    if let Some(body) = body {
+                        break body;
+                    }
+                    if stream.read_buf(&mut received).await.unwrap_or(0) == 0 {
+                        break Value::Null;
+                    }
+                };
+                let method = request["method"].as_str().unwrap_or_default().to_owned();
+                let body = {
+                    let mut chain = node.lock().unwrap();
+                    chain
+                        .requests
+                        .push((method.clone(), request["params"].clone()));
+                    match chain.result(&method, &request["params"]) {
+                        Ok(result) => json!({"jsonrpc": "2.0", "id": "indexer", "result": result}),
+                        Err(message) => json!({
+                            "jsonrpc": "2.0", "id": "indexer",
+                            "error": {"code": -32602, "message": message},
+                        }),
+                    }
+                    .to_string()
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+            }
+        }
+    });
+    let das = DasClient::with_endpoint(&endpoint, "")
+        .unwrap()
+        .with_max_attempts(1);
+    (das, node)
+}
+
+/// The params of every `method` request the node got, in order.
+fn asked(node: &Node, method: &str) -> Vec<Value> {
+    let chain = node.lock().unwrap();
+    chain
+        .requests
+        .iter()
+        .filter(|(asked, _)| asked == method)
+        .map(|(_, params)| params.clone())
+        .collect()
+}
+
+/// The signatures the node was asked to fetch, in order.
+fn fetched(node: &Node) -> Vec<String> {
+    asked(node, "getTransaction")
+        .iter()
+        .map(|params| params[0].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// A claim of one entry at `start`, by `wallet`, in a transaction of its own.
+fn claim_by(seed: u8, slot: u64, wallet: u8, start: u32) -> Tx {
+    Tx::new(
+        seed,
+        slot,
+        instruction("claim_entries", json!({"rule_indexes": [0]})),
+        event(
+            "EntriesClaimed",
+            json!({
+                "raffle": pk(RAFFLE), "wallet": pk(wallet),
+                "range": {"start": start, "count": 1}, "bonus_entries": 0,
+                "entries_claimed": 1, "collections_seen": 1, "bonus_awarded": false,
+                "total_entries": start + 1, "nfts": [pk(100 + seed)],
+            }),
+        ),
+    )
+}
+
+/// The log and every projection row, as two ways of arriving at them must
+/// agree on. `exact` keeps what only a no-op leaves alone: the timestamps,
+/// and which lane or job stored each event.
+async fn rows(pool: &PgPool, exact: bool) -> Vec<String> {
+    let (raffle, logged, address) = if exact {
+        ("'id'", "to_jsonb(e)", "to_jsonb(a)")
+    } else {
+        (
+            "'id', 'updated_at'",
+            "to_jsonb(e) - ARRAY['source', 'created_at']",
+            "jsonb_build_object('address', address, 'applied_slot', applied_slot, \
+                                'dirty', dirty, 'orphans', orphan_events)",
+        )
+    };
+    let queries = [
+        format!(
+            "SELECT 'raffle ' || (to_jsonb(r) - ARRAY[{raffle}])::text \
+               FROM raffles r ORDER BY created_signature, created_event_index"
+        ),
+        "SELECT 'position ' || (to_jsonb(p) - 'raffle_id')::text \
+           FROM entry_positions p ORDER BY p.wallet"
+            .into(),
+        "SELECT 'range ' || (to_jsonb(g) - 'raffle_id')::text \
+           FROM entry_ranges g ORDER BY g.range_start, g.wallet"
+            .into(),
+        "SELECT 'receipt ' || (to_jsonb(t) - 'raffle_id')::text \
+           FROM entry_receipts t ORDER BY t.nft"
+            .into(),
+        "SELECT 'winner ' || (to_jsonb(w) - 'raffle_id')::text FROM winners w ORDER BY w.winner"
+            .into(),
+        format!(
+            "SELECT 'event ' || ({logged})::text FROM raffle_events e \
+              ORDER BY signature, event_index"
+        ),
+        format!("SELECT 'address ' || ({address})::text FROM raffle_addresses a ORDER BY address"),
+    ];
+    let mut rows = Vec::new();
+    for query in queries {
+        let lines: Vec<String> = sqlx::query_scalar(&query).fetch_all(pool).await.unwrap();
+        rows.extend(lines);
+    }
+    rows
+}
+
+async fn clear(pool: &PgPool) {
+    for statement in [
+        "TRUNCATE raffle_events, raffle_addresses, raffles, entry_positions, entry_ranges, \
+                  entry_receipts, winners RESTART IDENTITY CASCADE",
+        "DELETE FROM raffle_job_state",
+    ] {
+        sqlx::query(statement).execute(pool).await.unwrap();
+    }
+}
+
+/// These transactions as a lane delivers them, in this order.
+async fn deliver(pool: &PgPool, transactions: &[&Tx]) {
+    let pipeline = pipeline(pool, "webhook", Some(follower(PROGRAM)));
+    for tx in transactions {
+        let outcome = pipeline.handle(&tx.fetched()).await.unwrap();
+        assert_eq!(
+            (outcome.raffles.failed, outcome.raffles.contradicted),
+            (0, 0),
+            "{}",
+            tx.signature
+        );
+    }
+}
+
+/// What the complete log gives: every transaction delivered in order, and
+/// the database left as it was found.
+async fn complete_log(pool: &PgPool, transactions: &[&Tx]) -> Vec<String> {
+    deliver(pool, transactions).await;
+    assert_eq!(raffles::drain(pool).await, Drained::default());
+    let complete = rows(pool, false).await;
+    clear(pool).await;
+    complete
+}
+
+/// The sweep's row.
+async fn swept(pool: &PgPool) -> sweep_state::State {
+    sweep_state::state(pool, &pk(PROGRAM))
+        .await
+        .unwrap()
+        .expect("the sweep has run")
+}
+
+/// `(event_index, name, slot)` of what the log holds of a signature.
+async fn logged(pool: &PgPool, signature: &str) -> Vec<(i32, String, i64)> {
+    sqlx::query_as(
+        "SELECT event_index, name, slot FROM raffle_events WHERE signature = $1 \
+          ORDER BY event_index",
+    )
+    .bind(signature)
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+/// An event neither lane delivered is recovered by the next sweep, which
+/// reads every signature the finalized chain lists once, the ones the log has
+/// included, and wakes the rebuild for what it stored out of order. The run
+/// after it has nothing to read.
+#[sqlx::test(migrations = "../../crates/data-model/migrations")]
+#[ignore = "needs DATABASE_URL"]
+async fn the_sweep_recovers_an_event_no_lane_delivered(pool: PgPool) {
+    let [create, claim, request, fulfill] = lifecycle();
+    let all = [&create, &claim, &request, &fulfill];
+    let complete = complete_log(&pool, &all).await;
+
+    // The claim was dropped.
+    deliver(&pool, &[&create, &request, &fulfill]).await;
+    raffles::drain(&pool).await;
+    assert_ne!(rows(&pool, false).await, complete);
+
+    let raffles = follower(PROGRAM);
+    let (das, node) = node(Chain::of(&all)).await;
+    let tip = node.lock().unwrap().tip as i64;
+    let report = sweep::run(&pool, &das, &raffles).await.unwrap();
+    assert_eq!(
+        report,
+        Report {
+            // The program's first slot: there was no checkpoint.
+            from_slot: 1,
+            through_slot: Some(tip),
+            tip,
+            signatures: 4,
+            fetched: 4,
+            unchanged: 3,
+            recovered: 1,
+            events_recovered: 1,
+            ..Report::default()
+        }
+    );
+    assert_eq!(report.corrections(), 1);
+    assert_eq!(
+        logged(&pool, &claim.signature).await,
+        [(0, "EntriesClaimed".to_string(), (SLOT + 1) as i64)]
+    );
+    // Older than what is applied at its address, so it was left to the
+    // rebuild, and the rebuild was told.
+    assert_eq!(dirty(&pool).await, Some(true));
+    tokio::time::timeout(Duration::from_secs(1), raffles.rebuild_signal().notified())
+        .await
+        .expect("the sweep wakes the rebuild task");
+    assert_eq!(raffles::drain(&pool).await.rebuilt, 1);
+    assert_eq!(rows(&pool, false).await, complete);
+
+    // One `getTransaction` a signature, oldest first, and every read of the
+    // chain at `finalized`.
+    let signatures: Vec<String> = all.iter().map(|tx| tx.signature.clone()).collect();
+    assert_eq!(fetched(&node), signatures);
+    for (method, option) in [
+        ("getSlot", 0),
+        ("getSignaturesForAddress", 1),
+        ("getTransaction", 1),
+    ] {
+        let requests = asked(&node, method);
+        assert!(!requests.is_empty(), "{method}");
+        for params in requests {
+            assert_eq!(params[option]["commitment"], "finalized", "{method}");
+        }
+    }
+    // Nothing in the log that the listing lacked, and every event dated by
+    // its own transaction.
+    assert!(asked(&node, "getSignatureStatuses").is_empty());
+    assert!(asked(&node, "getBlockTime").is_empty());
+
+    let state = swept(&pool).await;
+    assert_eq!(state.status, "done");
+    assert_eq!(
+        state.checkpoint,
+        Some(sweep_state::Checkpoint {
+            signature: fulfill.signature.clone(),
+            slot: (SLOT + 3) as i64,
+        })
+    );
+    assert_eq!(state.progress["corrections"], 1);
+    assert_eq!(state.progress["recovered"], 1);
+    assert_eq!((state.last_error, state.pending), (None, vec![]));
+    // Due one interval after it ended, and no sooner.
+    let program = pk(PROGRAM);
+    assert!(!sweep::due(&pool, &program, Duration::from_secs(600)).await);
+    assert!(sweep::due(&pool, &program, Duration::ZERO).await);
+
+    // The next run asks for what is newer than the checkpoint: nothing.
+    let before = rows(&pool, true).await;
+    let again = sweep::run(&pool, &das, &raffles).await.unwrap();
+    assert_eq!(
+        again,
+        Report {
+            from_slot: (SLOT + 4) as i64,
+            through_slot: Some(tip),
+            tip,
+            ..Report::default()
+        }
+    );
+    assert!(again.is_noop());
+    assert_eq!(rows(&pool, true).await, before);
+    assert_eq!(fetched(&node).len(), 4);
+    let listings = asked(&node, "getSignaturesForAddress");
+    assert_eq!(listings.last().unwrap()[1]["until"], fulfill.signature);
+    assert_eq!(swept(&pool).await.progress["corrections"], 0);
+}
+
+/// A sweep over transactions the log already has in full changes nothing:
+/// not a row, not a timestamp, not which lane an event came from, and no
+/// address is flagged.
+#[sqlx::test(migrations = "../../crates/data-model/migrations")]
+#[ignore = "needs DATABASE_URL"]
+async fn a_sweep_over_a_log_that_has_everything_changes_nothing(pool: PgPool) {
+    let [create, claim, request, fulfill] = lifecycle();
+    let all = [&create, &claim, &request, &fulfill];
+    deliver(&pool, &all).await;
+    assert_drawn(&pool, "webhook").await;
+    let before = rows(&pool, true).await;
+
+    let raffles = follower(PROGRAM);
+    let (das, node) = node(Chain::of(&all)).await;
+    let tip = node.lock().unwrap().tip as i64;
+    let report = sweep::run(&pool, &das, &raffles).await.unwrap();
+    assert_eq!(
+        report,
+        Report {
+            from_slot: 1,
+            through_slot: Some(tip),
+            tip,
+            signatures: 4,
+            fetched: 4,
+            unchanged: 4,
+            ..Report::default()
+        }
+    );
+    assert!(report.is_noop());
+    assert_eq!(rows(&pool, true).await, before);
+    assert_drawn(&pool, "webhook").await;
+    assert_eq!(raffles::drain(&pool).await, Drained::default());
+    assert_eq!(swept(&pool).await.progress["corrections"], 0);
+}
+
+/// A transaction stored without its first event has all of its events after
+/// the next sweep, and once the rebuild has run its raffle's rows are those
+/// the complete log gives. No delivery could have done it: the log refuses
+/// the whole transaction, because the event it holds sits at another index.
+#[sqlx::test(migrations = "../../crates/data-model/migrations")]
+#[ignore = "needs DATABASE_URL"]
+async fn a_transaction_stored_without_its_first_event_gets_all_of_them(pool: PgPool) {
+    // One transaction creates the raffle and enters it.
+    let mut whole = create(SLOT);
+    let created = std::mem::replace(&mut whole.event, claim(SLOT).event);
+    let whole = whole.emitting_first(created);
+    let (request, fulfill) = (request_draw(SLOT + 2), fulfill_draw(SLOT + 3));
+    let all = [&whole, &request, &fulfill];
+    let complete = complete_log(&pool, &all).await;
+
+    // As a reader that missed the create stored it: the claim alone, at 0.
+    let mut partial = create(SLOT);
+    partial.event = claim(SLOT).event;
+    deliver(&pool, &[&partial, &request, &fulfill]).await;
+    raffles::drain(&pool).await;
+    assert_eq!(total_entries(&pool).await, None);
+    assert_eq!(
+        logged(&pool, &whole.signature).await,
+        [(0, "EntriesClaimed".to_string(), SLOT as i64)]
+    );
+    let lane = pipeline(&pool, "webhook", Some(follower(PROGRAM)));
+    let refused = lane.handle(&whole.fetched()).await.unwrap();
+    assert_eq!(refused.raffles.contradicted, 1);
+    assert_eq!(logged(&pool, &whole.signature).await.len(), 1);
+
+    let raffles = follower(PROGRAM);
+    let (das, node) = node(Chain::of(&all)).await;
+    let tip = node.lock().unwrap().tip as i64;
+    let report = sweep::run(&pool, &das, &raffles).await.unwrap();
+    assert_eq!(
+        report,
+        Report {
+            from_slot: 1,
+            through_slot: Some(tip),
+            tip,
+            signatures: 3,
+            fetched: 3,
+            unchanged: 2,
+            replaced: 1,
+            events_deleted: 1,
+            events_restored: 2,
+            ..Report::default()
+        }
+    );
+    // Replaced transactions are counted apart from recovered ones.
+    assert_eq!((report.recovered, report.corrections()), (0, 1));
+    assert_eq!(
+        logged(&pool, &whole.signature).await,
+        [
+            (0, "RaffleCreated".to_string(), SLOT as i64),
+            (1, "EntriesClaimed".to_string(), SLOT as i64),
+        ]
+    );
+    let state = swept(&pool).await;
+    assert_eq!(
+        (&state.progress["replaced"], &state.progress["recovered"]),
+        (&json!(1), &json!(0))
+    );
+
+    tokio::time::timeout(Duration::from_secs(1), raffles.rebuild_signal().notified())
+        .await
+        .expect("the sweep wakes the rebuild task");
+    assert_eq!(raffles::drain(&pool).await.rebuilt, 1);
+    assert_eq!(rows(&pool, false).await, complete);
+    assert_eq!(total_entries(&pool).await, Some(1));
+}
+
+/// A failed transaction ran nothing. One the log holds nothing of is counted
+/// and never fetched; one the log holds events of — a lane read it on a fork
+/// where it succeeded — is fetched, and those events go.
+#[sqlx::test(migrations = "../../crates/data-model/migrations")]
+#[ignore = "needs DATABASE_URL"]
+async fn a_failed_transaction_is_fetched_only_where_the_log_holds_it(pool: PgPool) {
+    let create = create(SLOT);
+    let unknown = claim_by(5, SLOT + 1, 21, 0);
+    let forked = claim_by(6, SLOT + 2, 22, 0);
+    let complete = complete_log(&pool, &[&create]).await;
+
+    deliver(&pool, &[&create, &forked]).await;
+    assert_eq!(total_entries(&pool).await, Some(1));
+
+    let mut chain = Chain::of(&[&create]);
+    chain.finalize_failed(&unknown);
+    chain.finalize_failed(&forked);
+    let tip = chain.tip as i64;
+    let raffles = follower(PROGRAM);
+    let (das, node) = node(chain).await;
+    let report = sweep::run(&pool, &das, &raffles).await.unwrap();
+    assert_eq!(
+        report,
+        Report {
+            from_slot: 1,
+            through_slot: Some(tip),
+            tip,
+            signatures: 3,
+            failed: 1,
+            fetched: 2,
+            unchanged: 1,
+            replaced: 1,
+            events_deleted: 1,
+            ..Report::default()
+        }
+    );
+    assert_eq!(
+        fetched(&node),
+        [create.signature.clone(), forked.signature.clone()]
+    );
+    assert!(logged(&pool, &forked.signature).await.is_empty());
+    raffles::drain(&pool).await;
+    assert_eq!(rows(&pool, false).await, complete);
+    assert_eq!(total_entries(&pool).await, Some(0));
+    // Failed or not, the slot is read: the checkpoint is past it.
+    assert_eq!(
+        swept(&pool).await.checkpoint.unwrap().slot,
+        (SLOT + 2) as i64
+    );
+}
+
+/// Events of a transaction the finalized chain does not have at all are
+/// deleted, and counted apart — but only on the word of a node that has seen
+/// the slot the run began at, given twice. Short of that the events stay and
+/// the signature is asked after again, although the checkpoint has passed it.
+#[sqlx::test(migrations = "../../crates/data-model/migrations")]
+#[ignore = "needs DATABASE_URL"]
+async fn events_of_a_transaction_the_finalized_chain_lacks_are_removed(pool: PgPool) {
+    let [create, claim, request, fulfill] = lifecycle();
+    let all = [&create, &claim, &request, &fulfill];
+    let complete = complete_log(&pool, &all).await;
+    // Read by a lane on a fork that was dropped.
+    let stray = claim_by(7, SLOT + 1, 21, 1);
+    deliver(&pool, &[&create, &claim, &stray, &request, &fulfill]).await;
+    raffles::drain(&pool).await;
+    assert_ne!(rows(&pool, false).await, complete);
+
+    let raffles = follower(PROGRAM);
+    let (das, node) = node(Chain::of(&all)).await;
+    let left = |report: &Report| (report.pending, report.removed, report.corrections());
+    let held = || async { !logged(&pool, &stray.signature).await.is_empty() };
+
+    // The node has it, and it is not final: it may yet be.
+    node.lock().unwrap().statuses.insert(
+        stray.signature.clone(),
+        json!({"slot": SLOT + 40, "confirmationStatus": "confirmed"}),
+    );
+    let report = sweep::run(&pool, &das, &raffles).await.unwrap();
+    assert_eq!((report.signatures, report.unchanged), (4, 4));
+    assert_eq!(left(&report), (1, 0, 0));
+    assert!(held().await);
+    let state = swept(&pool).await;
+    assert_eq!(state.pending, std::slice::from_ref(&stray.signature));
+    assert_eq!(state.progress["pending"], 1);
+    assert_eq!(state.checkpoint.unwrap().slot, (SLOT + 3) as i64);
+
+    // The node does not know it, and has not seen the slot the run began at.
+    // The signature lies behind the checkpoint by now, and is asked after all
+    // the same.
+    {
+        let mut chain = node.lock().unwrap();
+        chain.statuses.clear();
+        chain.status_slot = Some(chain.tip - 1);
+    }
+    let report = sweep::run(&pool, &das, &raffles).await.unwrap();
+    assert_eq!(report.from_slot, (SLOT + 4) as i64);
+    assert_eq!((report.signatures, left(&report)), (0, (1, 0, 0)));
+    assert!(held().await);
+    let statuses = asked(&node, "getSignatureStatuses");
+    assert_eq!(statuses.len(), 2);
+    for params in statuses {
+        assert_eq!(params[0], json!([stray.signature]));
+        assert_eq!(params[1]["searchTransactionHistory"], true);
+    }
+
+    // Finalized by one answer, and not there by the next: no last word.
+    {
+        let mut chain = node.lock().unwrap();
+        chain.status_slot = None;
+        chain.statuses.insert(
+            stray.signature.clone(),
+            json!({"slot": SLOT + 1, "confirmationStatus": "finalized"}),
+        );
+    }
+    let report = sweep::run(&pool, &das, &raffles).await.unwrap();
+    assert_eq!((left(&report), report.fetched), ((1, 0, 0), 0));
+    assert!(held().await);
+    assert_eq!(
+        swept(&pool).await.pending,
+        std::slice::from_ref(&stray.signature)
+    );
+
+    // A node that is caught up knows nothing of it, by either answer.
+    node.lock().unwrap().statuses.clear();
+    let report = sweep::run(&pool, &das, &raffles).await.unwrap();
+    assert_eq!(left(&report), (0, 1, 1));
+    assert_eq!(
+        (report.events_deleted, report.replaced, report.recovered),
+        (1, 0, 0)
+    );
+    assert!(!held().await);
+    assert_eq!(fetched(&node).last(), Some(&stray.signature));
+    let state = swept(&pool).await;
+    assert!(state.pending.is_empty());
+    assert_eq!(state.progress["removed"], 1);
+
+    tokio::time::timeout(Duration::from_secs(1), raffles.rebuild_signal().notified())
+        .await
+        .expect("the sweep wakes the rebuild task");
+    raffles::drain(&pool).await;
+    assert_eq!(rows(&pool, false).await, complete);
+
+    // And nothing is asked after once nothing is left over.
+    let report = sweep::run(&pool, &das, &raffles).await.unwrap();
+    assert!(report.is_noop());
+    assert_eq!(asked(&node, "getSignatureStatuses").len(), 4);
+}
+
+/// What the listing lacks is not thereby gone. A transaction the chain
+/// finalized in another slot than the lane read it in is settled where the
+/// chain has it, and one the node serves after saying it does not know it is
+/// left as it is.
+#[sqlx::test(migrations = "../../crates/data-model/migrations")]
+#[ignore = "needs DATABASE_URL"]
+async fn a_signature_the_listing_lacks_is_settled_by_its_transaction(pool: PgPool) {
+    let create = create(SLOT);
+    // Read on a fork in one slot, finalized four slots on.
+    let (read, landed) = (claim(SLOT + 1), claim(SLOT + 5));
+    // In the log and on the chain, and in neither the listing nor the
+    // statuses of the node that is asked.
+    let unlisted = claim_by(8, SLOT + 2, 22, 1);
+    let complete = complete_log(&pool, &[&create, &unlisted, &landed]).await;
+    deliver(&pool, &[&create, &read, &unlisted]).await;
+
+    let mut chain = Chain::of(&[&create]);
+    chain.tip = SLOT + 40;
+    chain
+        .answers
+        .insert(landed.signature.clone(), landed.answer());
+    chain.statuses.insert(
+        landed.signature.clone(),
+        json!({"slot": SLOT + 5, "confirmationStatus": "finalized"}),
+    );
+    chain
+        .answers
+        .insert(unlisted.signature.clone(), unlisted.answer());
+    let raffles = follower(PROGRAM);
+    let (das, _node) = node(chain).await;
+    let report = sweep::run(&pool, &das, &raffles).await.unwrap();
+    assert_eq!(
+        report,
+        Report {
+            from_slot: 1,
+            through_slot: Some((SLOT + 40) as i64),
+            tip: (SLOT + 40) as i64,
+            signatures: 1,
+            fetched: 3,
+            unchanged: 2,
+            replaced: 1,
+            events_deleted: 1,
+            events_restored: 1,
+            ..Report::default()
+        }
+    );
+    assert_eq!(
+        logged(&pool, &landed.signature).await,
+        [(0, "EntriesClaimed".to_string(), (SLOT + 5) as i64)]
+    );
+    assert_eq!(logged(&pool, &unlisted.signature).await.len(), 1);
+    raffles::drain(&pool).await;
+    assert_eq!(rows(&pool, false).await, complete);
+}
+
+/// Nothing is skipped. A transaction the node does not serve whole — no
+/// meta, no inner instructions, another slot than it was listed in, another
+/// outcome than it was listed with, or not at all — ends the run with the
+/// checkpoint before it, and the run says so in its row. The next one starts
+/// from the same place.
+#[sqlx::test(migrations = "../../crates/data-model/migrations")]
+#[ignore = "needs DATABASE_URL"]
+async fn a_run_stops_at_what_it_cannot_read_and_begins_there_again(pool: PgPool) {
+    let [create, claim, request, fulfill] = lifecycle();
+    let all = [&create, &claim, &request, &fulfill];
+    let complete = complete_log(&pool, &all).await;
+
+    let raffles = follower(PROGRAM);
+    let (das, node) = node(Chain::of(&all)).await;
+    let program = pk(PROGRAM);
+    let unreadable = |change: &dyn Fn(&mut Value)| {
+        let mut answer = request.answer();
+        change(&mut answer);
+        answer
+    };
+    let cases: [(&str, Value); 6] = [
+        (
+            "does not say what became of it",
+            unreadable(&|answer| answer["meta"] = Value::Null),
+        ),
+        (
+            "does not say what became of it",
+            unreadable(&|answer| answer["meta"]["innerInstructions"] = Value::Null),
+        ),
+        (
+            "listed in slot",
+            unreadable(&|answer| answer["slot"] = json!(SLOT + 9)),
+        ),
+        (
+            "listed as failed and fetched as succeeded",
+            // The transaction as it is: the listing is what says otherwise.
+            unreadable(&|answer| answer["meta"]["err"] = Value::Null),
+        ),
+        (
+            "listed as succeeded and fetched as failed",
+            // And the other way round.
+            unreadable(&|answer| answer["meta"]["err"] = failure()),
+        ),
+        ("the node has no such transaction", Value::Null),
+    ];
+    for (index, (why, answer)) in cases.into_iter().enumerate() {
+        {
+            let mut chain = node.lock().unwrap();
+            chain.answers.insert(request.signature.clone(), answer);
+            // The fourth case needs a listing that calls it failed.
+            let listed = chain
+                .listed
+                .iter_mut()
+                .find(|l| l.signature == request.signature)
+                .unwrap();
+            listed.failed = why.starts_with("listed as failed");
+        }
+        if index == 3 {
+            // A failed transaction is fetched only where the log holds it.
+            deliver(&pool, &[&request]).await;
+        }
+        let error = sweep::run(&pool, &das, &raffles).await.unwrap_err();
+        let error = format!("{error:#}");
+        assert!(error.contains(why), "{why}: {error}");
+        assert!(error.contains(&request.signature), "{why}: {error}");
+
+        let state = swept(&pool).await;
+        assert_eq!(state.status, "failed", "{why}");
+        assert_eq!(state.last_error.as_deref(), Some(error.as_str()), "{why}");
+        // The slot before it, and no further: not past the one it could not
+        // read, though the listing went on to a transaction it could.
+        assert_eq!(state.checkpoint.unwrap().slot, (SLOT + 1) as i64, "{why}");
+        assert!(logged(&pool, &fulfill.signature).await.is_empty(), "{why}");
+        // Tried again at the cadence, not on every tick.
+        assert!(!sweep::due(&pool, &program, Duration::from_secs(600)).await);
+        assert!(sweep::due(&pool, &program, Duration::ZERO).await);
+        if index == 3 {
+            sqlx::query("DELETE FROM raffle_events WHERE signature = $1")
+                .bind(&request.signature)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+    }
+    // What the first run read before it stopped is in the log, and counted.
+    assert_eq!(count(&pool, "raffle_events").await, 2);
+
+    {
+        let mut chain = node.lock().unwrap();
+        chain.answers.clear();
+        chain.listed.iter_mut().for_each(|l| l.failed = false);
+    }
+    let report = sweep::run(&pool, &das, &raffles).await.unwrap();
+    assert_eq!(report.from_slot, (SLOT + 2) as i64);
+    assert_eq!((report.signatures, report.recovered), (2, 2));
+    let state = swept(&pool).await;
+    assert_eq!((state.status.as_str(), state.last_error), ("done", None));
+    raffles::drain(&pool).await;
+    assert_eq!(rows(&pool, false).await, complete);
+}
+
+/// A backlog is read in turns of the budget, the oldest first, and a turn is
+/// never cut inside a slot: the checkpoint can only stand between two. A run
+/// that leaves signatures behind is due again at once.
+#[sqlx::test(migrations = "../../crates/data-model/migrations")]
+#[ignore = "needs DATABASE_URL"]
+async fn a_backlog_is_read_in_turns_and_never_cut_inside_a_slot(pool: PgPool) {
+    let create = create(SLOT);
+    let crowded = [
+        claim_by(2, SLOT + 1, 20, 0),
+        claim_by(5, SLOT + 1, 21, 1),
+        claim_by(6, SLOT + 1, 22, 2),
+    ];
+    let (next, last) = (claim_by(7, SLOT + 2, 23, 3), claim_by(8, SLOT + 3, 24, 4));
+    let all = [&create, &crowded[0], &crowded[1], &crowded[2], &next, &last];
+    let complete = complete_log(&pool, &all).await;
+
+    let mut chain = Chain::of(&all);
+    // Two a page, so the listing is paged through as well.
+    chain.page = 2;
+    let tip = chain.tip as i64;
+    let raffles = follower(PROGRAM);
+    let (das, node) = node(chain).await;
+    let program = pk(PROGRAM);
+
+    // Two transactions a turn: the create and the first of its slot's three
+    // claims, and so the other two with it.
+    let first = sweep::run_with(&pool, &das, &raffles, 2).await.unwrap();
+    assert_eq!(
+        first,
+        Report {
+            from_slot: 1,
+            through_slot: Some((SLOT + 1) as i64),
+            tip,
+            signatures: 4,
+            fetched: 4,
+            recovered: 4,
+            events_recovered: 4,
+            behind: true,
+            ..Report::default()
+        }
+    );
+    let read: Vec<String> = all[..4].iter().map(|tx| tx.signature.clone()).collect();
+    assert_eq!(fetched(&node), read);
+    let state = swept(&pool).await;
+    assert_eq!(
+        (state.status.as_str(), state.finished_at, state.last_error),
+        ("running", None, None)
+    );
+    assert_eq!(state.progress["behind"], true);
+    assert_eq!(
+        state.checkpoint,
+        Some(sweep_state::Checkpoint {
+            signature: crowded[2].signature.clone(),
+            slot: (SLOT + 1) as i64,
+        })
+    );
+    assert!(sweep::due(&pool, &program, Duration::from_secs(3_600)).await);
+
+    let second = sweep::run_with(&pool, &das, &raffles, 2).await.unwrap();
+    assert_eq!(
+        second,
+        Report {
+            from_slot: (SLOT + 2) as i64,
+            through_slot: Some(tip),
+            tip,
+            signatures: 2,
+            fetched: 2,
+            recovered: 2,
+            events_recovered: 2,
+            ..Report::default()
+        }
+    );
+    assert_eq!(swept(&pool).await.status, "done");
+    assert!(!sweep::due(&pool, &program, Duration::from_secs(3_600)).await);
+    // Each signature once, across both runs.
+    let signatures: Vec<String> = all.iter().map(|tx| tx.signature.clone()).collect();
+    assert_eq!(fetched(&node), signatures);
+    assert_eq!(raffles::drain(&pool).await, Drained::default());
+    assert_eq!(rows(&pool, false).await, complete);
+}
+
+/// A run reads from the program's first slot to the slot the cluster had
+/// finalized when it began: nothing older is the program's, and nothing newer
+/// is taken up before a node has called it final.
+#[sqlx::test(migrations = "../../crates/data-model/migrations")]
+#[ignore = "needs DATABASE_URL"]
+async fn a_run_reads_from_the_programs_first_slot_to_the_finalized_one(pool: PgPool) {
+    // The address was named by a transaction before the program was there.
+    let before = claim_by(9, SLOT, 29, 9);
+    let [_, claim, request, fulfill] = lifecycle();
+    let mut chain = Chain::of(&[&before, &claim, &request, &fulfill]);
+    // The node that is asked for the slot is behind the one that lists.
+    chain.tip = SLOT + 2;
+    let raffles = Raffles::new(RafflesProgram {
+        program_id: pk(PROGRAM),
+        deploy_slot: SLOT + 1,
+    })
+    .unwrap();
+    let (das, node) = node(chain).await;
+
+    let report = sweep::run(&pool, &das, &raffles).await.unwrap();
+    assert_eq!(
+        (report.from_slot, report.through_slot, report.signatures),
+        ((SLOT + 1) as i64, Some((SLOT + 2) as i64), 2)
+    );
+    assert_eq!(
+        fetched(&node),
+        [claim.signature.clone(), request.signature.clone()]
+    );
+    assert_eq!(
+        swept(&pool).await.checkpoint.unwrap().slot,
+        (SLOT + 2) as i64
+    );
+
+    node.lock().unwrap().tip = SLOT + 40;
+    let report = sweep::run(&pool, &das, &raffles).await.unwrap();
+    assert_eq!(
+        (report.from_slot, report.signatures, report.recovered),
+        ((SLOT + 3) as i64, 1, 1)
+    );
+    assert_eq!(fetched(&node).last(), Some(&fulfill.signature));
+    assert!(logged(&pool, &before.signature).await.is_empty());
+}
+
+/// An event is dated by the chain: its transaction's own block time, the
+/// listing's, or the slot's. Where none of them has one the run stops, and
+/// no time is made up.
+#[sqlx::test(migrations = "../../crates/data-model/migrations")]
+#[ignore = "needs DATABASE_URL"]
+async fn an_event_is_dated_by_the_chain_or_the_run_stops(pool: PgPool) {
+    let create = create(SLOT);
+    let mut undated = create.answer();
+    undated.as_object_mut().unwrap().remove("blockTime");
+    let mut chain = Chain::of(&[&create]);
+    chain.answers.insert(create.signature.clone(), undated);
+    let raffles = follower(PROGRAM);
+    let (das, node) = node(chain).await;
+    let stored = || async {
+        let time: Option<DateTime<Utc>> =
+            sqlx::query_scalar("SELECT block_time FROM raffle_events")
+                .fetch_optional(&pool)
+                .await
+                .unwrap();
+        time
+    };
+
+    // The listing's.
+    sweep::run(&pool, &das, &raffles).await.unwrap();
+    assert_eq!(stored().await, Some(at(SLOT)));
+    assert!(asked(&node, "getBlockTime").is_empty());
+
+    // The slot's, where the listing has none either.
+    clear(&pool).await;
+    {
+        let mut chain = node.lock().unwrap();
+        chain.listing_times = false;
+        chain.block_time = Some(T0 + 77);
+    }
+    sweep::run(&pool, &das, &raffles).await.unwrap();
+    assert_eq!(stored().await, Utc.timestamp_opt(T0 + 77, 0).single());
+    assert_eq!(asked(&node, "getBlockTime"), [json!([SLOT])]);
+
+    // Nobody's.
+    clear(&pool).await;
+    node.lock().unwrap().block_time = None;
+    let error = sweep::run(&pool, &das, &raffles).await.unwrap_err();
+    assert!(format!("{error:#}").contains("no block time"), "{error:#}");
+    assert_eq!(stored().await, None);
+    assert_eq!(swept(&pool).await.checkpoint, None);
+}
+
+/// The schedule runs the sweep where the cluster has the program, and that
+/// alone decides it: with every NFT job turned off it is the one job left,
+/// and without a program, or with its own knob at zero, there is none.
+#[sqlx::test(migrations = "../../crates/data-model/migrations")]
+#[ignore = "needs DATABASE_URL"]
+async fn the_schedule_sweeps_where_there_is_a_program(pool: PgPool) {
+    let [create, claim, request, fulfill] = lifecycle();
+    let all = [&create, &claim, &request, &fulfill];
+    let (das, node) = node(Chain::of(&all)).await;
+    let cadence = |sweep_interval_secs: u64| Cadence {
+        reconcile: ReconcileConfig {
+            interval_secs: 0,
+            deep_interval_secs: 0,
+            rps: 10,
+            tip_interval_secs: 0,
+        },
+        rarity: RarityConfig { interval_secs: 0 },
+        raffles: RafflesConfig {
+            sweep_interval_secs,
+        },
+    };
+    let lane = Lane::webhook(Cluster::Devnet);
+
+    // Nothing to run: the schedule ends at once, and asks the node nothing.
+    for (interval, raffles) in [(600, None), (0, Some(follower(PROGRAM)))] {
+        let (_stop, shutdown) = watch::channel(false);
+        let idle = schedule::run(
+            pool.clone(),
+            das.clone(),
+            lane,
+            cadence(interval),
+            raffles,
+            Arc::default(),
+            shutdown,
+        );
+        tokio::time::timeout(Duration::from_secs(1), idle)
+            .await
+            .expect("a schedule with no job returns");
+    }
+    assert!(node.lock().unwrap().requests.is_empty());
+
+    let raffles = follower(PROGRAM);
+    let nudge = Arc::new(tokio::sync::Notify::new());
+    let (stop, shutdown) = watch::channel(false);
+    let task = tokio::spawn(schedule::run(
+        pool.clone(),
+        das,
+        lane,
+        cadence(600),
+        Some(raffles.clone()),
+        nudge.clone(),
+        shutdown,
+    ));
+    // A lane connected: the first pass does not wait for the tick. The sweep
+    // never ran for this program, so it is due.
+    nudge.notify_one();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let state = sweep_state::state(&pool, &pk(PROGRAM)).await.unwrap();
+        if state.is_some_and(|state| state.status == "done") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the schedule never swept");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(swept(&pool).await.progress["recovered"], 4);
+    assert_drawn(&pool, "reconcile").await;
+    // Not due again on the next connect: one run, one fetch a signature.
+    nudge.notify_one();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(fetched(&node).len(), 4);
+
+    stop.send(true).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("the schedule stops on shutdown")
         .unwrap();
 }

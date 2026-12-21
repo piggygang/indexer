@@ -22,6 +22,7 @@ pub use asset::Asset;
 pub use backfill::{BackfillOptions, BackfillReport, BatchProgress, CollectionReport};
 pub use client::{
     ArchivedTx, DasClient, DasError, MintSupply, Reachability, SearchFilter, SearchPage,
-    SignatureInfo, TxPage, MAX_ACCOUNTS,
+    SignatureInfo, SignatureStatus, SignatureStatuses, TxPage, MAX_ACCOUNTS,
+    MAX_SIGNATURE_STATUSES,
 };
 pub use cluster::ClusterError;

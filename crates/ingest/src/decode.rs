@@ -1210,6 +1210,52 @@ pub fn invocations_json(payload: &Value) -> Vec<Invocation> {
     out
 }
 
+/// What a payload says became of its transaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Execution {
+    /// It ran, and the payload has what [`invocations`] reads of it.
+    Succeeded,
+    /// It failed, and nothing in it happened.
+    Failed,
+}
+
+/// What the payload says became of its transaction, and `None` when it does
+/// not say or is not all there.
+///
+/// [`invocations`] is empty for a transaction that ran nothing and for a
+/// payload it cannot read, and a caller that only adds to what is stored need
+/// not tell the two apart. One that takes "nothing ran" as a fact has to: the
+/// raffles signature sweep (PIG-120) deletes the events stored for a
+/// transaction that emitted none. So `Succeeded` is every part [`invocations`]
+/// reads being there to be read: a meta whose `err` is there and null, the
+/// message's instructions, and the inner instructions as a list. A node that
+/// kept no meta answers `meta: null`, and one that recorded no inner
+/// instructions answers `innerInstructions: null`, where a program's events
+/// would have been: neither is a transaction without events.
+///
+/// This is the **fourth** permitted match on [`RawPayload`], here for the
+/// reason the other three are.
+pub fn execution(update: &TransactionUpdate) -> Option<Execution> {
+    let RawPayload::Json(payload) = &update.raw else {
+        return None;
+    };
+    if update.failed {
+        return Some(Execution::Failed);
+    }
+    let meta = pick(payload, &["/transaction/meta", "/meta"])?;
+    match meta.get("err")? {
+        Value::Null => {}
+        _ => return Some(Execution::Failed),
+    }
+    let message = pick(
+        payload,
+        &["/transaction/transaction/message", "/transaction/message"],
+    )?;
+    message.get("instructions")?.as_array()?;
+    meta.get("innerInstructions")?.as_array()?;
+    Some(Execution::Succeeded)
+}
+
 /// One instruction of either form, or `None` when it names no program.
 fn invocation(
     instruction: &Value,
@@ -3258,6 +3304,83 @@ mod tests {
         let mut no_meta = p.clone();
         no_meta["transaction"]["meta"] = Value::Null;
         assert!(invocations_json(&no_meta).is_empty());
+    }
+
+    /// "It emitted nothing" is a fact the signature sweep deletes on, so a
+    /// payload that cannot be read must never be one that ran nothing.
+    #[test]
+    fn a_payload_that_does_not_say_what_became_of_it_has_no_execution() {
+        let program = pk(70);
+        let ws = payload(
+            &[pk(72)],
+            vec![raw(&program, &[], &[7], None)],
+            vec![],
+            vec![],
+        );
+        let update = |failed: bool, raw: RawPayload| TransactionUpdate {
+            filters: vec![],
+            slot: 100,
+            signature: "SYNsig".into(),
+            failed,
+            account_keys: vec![],
+            raw,
+        };
+        let of = |payload: &Value| execution(&update(false, RawPayload::Json(payload.clone())));
+
+        // Both nestings, as `invocations_json` reads them.
+        assert_eq!(of(&ws), Some(Execution::Succeeded));
+        assert_eq!(of(&ws["transaction"]), Some(Execution::Succeeded));
+        // No inner instructions at all is a transaction that invoked nothing.
+        assert_eq!(ws["transaction"]["meta"]["innerInstructions"], json!([]));
+
+        let mut failed = ws.clone();
+        failed["transaction"]["meta"]["err"] = json!({"InstructionError": [0, {"Custom": 6000}]});
+        assert_eq!(of(&failed), Some(Execution::Failed));
+        // The transport's own word for it, where it gives one.
+        assert_eq!(
+            execution(&update(true, RawPayload::Json(ws.clone()))),
+            Some(Execution::Failed)
+        );
+
+        let mut no_meta = ws.clone();
+        no_meta["transaction"]["meta"] = Value::Null;
+        assert_eq!(of(&no_meta), None);
+
+        let mut no_err = ws.clone();
+        no_err["transaction"]["meta"]
+            .as_object_mut()
+            .unwrap()
+            .remove("err");
+        assert_eq!(of(&no_err), None);
+
+        // Where a program's events would have been.
+        let mut inner_unrecorded = ws.clone();
+        inner_unrecorded["transaction"]["meta"]["innerInstructions"] = Value::Null;
+        assert_eq!(of(&inner_unrecorded), None);
+        let mut inner_missing = ws.clone();
+        inner_missing["transaction"]["meta"]
+            .as_object_mut()
+            .unwrap()
+            .remove("innerInstructions");
+        assert_eq!(of(&inner_missing), None);
+
+        let mut no_message = ws.clone();
+        no_message["transaction"]["transaction"]
+            .as_object_mut()
+            .unwrap()
+            .remove("message");
+        assert_eq!(of(&no_message), None);
+        let mut no_instructions = ws.clone();
+        no_instructions["transaction"]["transaction"]["message"]["instructions"] = Value::Null;
+        assert_eq!(of(&no_instructions), None);
+
+        assert_eq!(of(&Value::Null), None);
+        assert_eq!(execution(&update(false, RawPayload::Bytes(vec![1]))), None);
+
+        // Whatever has an execution that succeeded is read by `invocations`
+        // as the same thing: one cannot say "ran" where the other says
+        // "nothing to read".
+        assert_eq!(invocations_json(&ws).len(), 1);
     }
 
     /// The `json` encoding and a raw webhook point into the account keys:
