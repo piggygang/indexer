@@ -74,6 +74,8 @@ pub enum DasError {
     BatchTooLarge(usize),
     #[error("getMultipleAccounts accepts at most {MAX_ACCOUNTS} accounts, got {0}")]
     TooManyAccounts(usize),
+    #[error("getSignatureStatuses accepts at most {MAX_SIGNATURE_STATUSES} signatures, got {0}")]
+    TooManySignatures(usize),
 }
 
 /// The JSON-RPC error codes with which a Solana node says "not now" rather
@@ -101,9 +103,10 @@ impl DasError {
         match self {
             DasError::Transport(_) | DasError::Status { .. } => false,
             DasError::Rpc { code, .. } => !code.is_some_and(|code| NOT_YET.contains(&code)),
-            DasError::Decode { .. } | DasError::BatchTooLarge(_) | DasError::TooManyAccounts(_) => {
-                true
-            }
+            DasError::Decode { .. }
+            | DasError::BatchTooLarge(_)
+            | DasError::TooManyAccounts(_)
+            | DasError::TooManySignatures(_) => true,
         }
     }
 
@@ -211,6 +214,43 @@ impl RateLimiter {
         };
         tokio::time::sleep_until(deadline).await;
     }
+}
+
+/// `getSignatureStatuses` accepts at most this many signatures in one call.
+pub const MAX_SIGNATURE_STATUSES: usize = 256;
+
+/// What a node says of one signature it was asked about by name
+/// (`getSignatureStatuses`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignatureStatus {
+    /// The node has no transaction of that signature, in its recent blocks or
+    /// in its history.
+    Unknown,
+    /// The node has it and does not say it is finalized: processed, confirmed,
+    /// or a status this client has no name for.
+    Pending,
+    /// Finalized, in this slot.
+    Finalized { slot: i64 },
+}
+
+/// One answer of `getSignatureStatuses`, in request order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignatureStatuses {
+    /// The slot the node answered at. A node that is behind has not seen what
+    /// it says it does not know, and this is how a caller tells.
+    pub context_slot: i64,
+    pub statuses: Vec<SignatureStatus>,
+}
+
+/// A finalized block, as far as the raffles sweep reads one (`getBlock`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FinalizedBlock {
+    /// The slot of the block this one was built on. Every slot between the
+    /// two is one the chain skipped: that is this block's own statement, and
+    /// holds whatever else the node that served it keeps or lacks.
+    pub parent_slot: i64,
+    /// The signature of every transaction in the block, failed ones included.
+    pub signatures: Vec<String>,
 }
 
 /// One entry of `getSignaturesForAddress`.
@@ -427,6 +467,195 @@ impl DasClient {
         ]);
         let value = self.rpc("getTransaction", params).await?;
         Ok((!value.is_null()).then_some(value))
+    }
+
+    /// The newest slot the cluster has finalized.
+    ///
+    /// What a reader of finalized state takes *before* it reads: everything it
+    /// is then told about slots up to this one is the chain's last word on
+    /// them.
+    pub async fn get_finalized_slot(&self) -> Result<i64, DasError> {
+        let result = self
+            .rpc_stated("getSlot", json!([{"commitment": "finalized"}]))
+            .await?;
+        result.as_i64().ok_or_else(|| DasError::Rpc {
+            method: "getSlot".into(),
+            message: format!("expected a number, got {result}"),
+            code: None,
+        })
+    }
+
+    /// [`Self::get_signatures_for_address`] at `finalized`: the signatures the
+    /// finalized chain has for an address, newest first, failed ones included.
+    ///
+    /// For the reader whose word is final (the raffles signature sweep,
+    /// PIG-120). A signature that is here ran, in this slot, and stays; one
+    /// listed at `confirmed` may yet run in another slot or in none.
+    ///
+    /// `until` asks the node to stop before a signature the caller has
+    /// already read. It only shortens the answer: a node that does not know
+    /// the signature lists on past it, so the caller still decides by slot
+    /// where its reading ends.
+    pub async fn get_finalized_signatures(
+        &self,
+        address: &str,
+        before: Option<&str>,
+        until: Option<&str>,
+        limit: u32,
+    ) -> Result<Vec<SignatureInfo>, DasError> {
+        let mut options = json!({ "limit": limit, "commitment": "finalized" });
+        if let Some(before) = before {
+            options["before"] = json!(before);
+        }
+        if let Some(until) = until {
+            options["until"] = json!(until);
+        }
+        let value = self
+            .rpc_stated("getSignaturesForAddress", json!([address, options]))
+            .await?;
+        serde_json::from_value(value).map_err(|source| DasError::Decode {
+            method: "getSignaturesForAddress".into(),
+            source,
+        })
+    }
+
+    /// [`Self::get_transaction`] at `finalized`. `None` when the finalized
+    /// chain has no transaction of that signature, which a transaction that is
+    /// only confirmed so far also gets. Only the node's `result: null` is
+    /// that: an answer with no `result` at all is an error.
+    pub async fn get_finalized_transaction(
+        &self,
+        signature: &str,
+    ) -> Result<Option<Value>, DasError> {
+        let params = json!([
+            signature,
+            {
+                "encoding": "jsonParsed",
+                "commitment": "finalized",
+                "maxSupportedTransactionVersion": MAX_TRANSACTION_VERSION,
+            }
+        ]);
+        // `None` is "no such transaction", and the caller deletes on it: only
+        // the node's own `null` may say so.
+        let value = self.rpc_stated("getTransaction", params).await?;
+        Ok((!value.is_null()).then_some(value))
+    }
+
+    /// What the node has of up to [`MAX_SIGNATURE_STATUSES`] signatures, in
+    /// request order, its history searched and not only its recent blocks.
+    ///
+    /// The one way to ask after a signature a listing did not carry. The
+    /// caller deletes on [`SignatureStatus::Unknown`], so nothing this does
+    /// not understand may read as that: an answer of another length, or an
+    /// entry that is neither `null` nor an object, is an error, and an object
+    /// that does not say `finalized` with a slot is [`SignatureStatus::Pending`].
+    pub async fn get_signature_statuses(
+        &self,
+        signatures: &[String],
+    ) -> Result<SignatureStatuses, DasError> {
+        const METHOD: &str = "getSignatureStatuses";
+        let malformed = |message: String| DasError::Rpc {
+            method: METHOD.into(),
+            message,
+            code: None,
+        };
+        if signatures.len() > MAX_SIGNATURE_STATUSES {
+            return Err(DasError::TooManySignatures(signatures.len()));
+        }
+        let params = json!([signatures, {"searchTransactionHistory": true}]);
+        let result = self.rpc_stated(METHOD, params).await?;
+        let context_slot = result
+            .pointer("/context/slot")
+            .and_then(Value::as_i64)
+            .ok_or_else(|| malformed("expected a slot in `context`".into()))?;
+        let entries = result
+            .get("value")
+            .and_then(Value::as_array)
+            .filter(|entries| entries.len() == signatures.len())
+            // Positions are all that tie an answer to its signature.
+            .ok_or_else(|| {
+                malformed(format!("expected {} entries in `value`", signatures.len()))
+            })?;
+        let statuses = entries
+            .iter()
+            .map(signature_status)
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| malformed("an entry of `value` is neither null nor an object".into()))?;
+        Ok(SignatureStatuses {
+            context_slot,
+            statuses,
+        })
+    }
+
+    /// The first slot at or after `slot` that the node has a finalized block
+    /// of (`getBlocksWithLimit`), and `None` where it has none that far up.
+    ///
+    /// It says where a block is and nothing of the slots before it: a node
+    /// that keeps no blocks that old answers with the first one it does keep.
+    /// What may be concluded about `slot` is in that block
+    /// ([`Self::get_finalized_block`]). An answer that is not one slot, at or
+    /// after the one asked for, or none at all, is an error.
+    pub async fn get_first_finalized_block(&self, slot: i64) -> Result<Option<i64>, DasError> {
+        const METHOD: &str = "getBlocksWithLimit";
+        let params = json!([slot, 1, {"commitment": "finalized"}]);
+        let result = self.rpc_stated(METHOD, params).await?;
+        let first = match result.as_array().map(Vec::as_slice) {
+            Some([]) => Some(None),
+            Some([first]) => first.as_i64().filter(|first| *first >= slot).map(Some),
+            _ => None,
+        };
+        first.ok_or_else(|| DasError::Rpc {
+            method: METHOD.into(),
+            message: format!("expected at most one slot, at or after {slot}, got {result}"),
+            code: None,
+        })
+    }
+
+    /// The finalized block of `slot` (`getBlock`): the slot it was built on
+    /// and the signatures of its transactions.
+    ///
+    /// For the reader that deletes on "the finalized chain has no such
+    /// transaction in that slot" (the raffles signature sweep, PIG-120). A
+    /// node says "I do not know it" of a signature in any part of the chain's
+    /// history it does not keep; a block it serves is a statement about one
+    /// slot that does not depend on what else it keeps. `None` is the node's
+    /// own `result: null`. A slot the node has no block of is a JSON-RPC
+    /// error, and says less than it seems to: "skipped, or missing" is one
+    /// answer (-32007, -32009).
+    ///
+    /// `transactionDetails: "signatures"`, so no transaction is decoded and
+    /// no version is named: a node serves a block that holds a version-1
+    /// transaction this way (the public devnet endpoint, 2026-12-21).
+    pub async fn get_finalized_block(&self, slot: i64) -> Result<Option<FinalizedBlock>, DasError> {
+        const METHOD: &str = "getBlock";
+        let params = json!([
+            slot,
+            {"commitment": "finalized", "transactionDetails": "signatures", "rewards": false}
+        ]);
+        let result = self.rpc_stated(METHOD, params).await?;
+        if result.is_null() {
+            return Ok(None);
+        }
+        let block = (|| {
+            let parent_slot = result.get("parentSlot")?.as_i64()?;
+            let signatures = result
+                .get("signatures")?
+                .as_array()?
+                .iter()
+                .map(|signature| signature.as_str().map(str::to_owned))
+                .collect::<Option<Vec<_>>>()?;
+            Some(FinalizedBlock {
+                parent_slot,
+                signatures,
+            })
+        })();
+        // The caller deletes on a signature not being in the list, so a block
+        // without its list is no block.
+        block.map(Some).ok_or_else(|| DasError::Rpc {
+            method: METHOD.into(),
+            message: "expected a block with its `parentSlot` and its `signatures`".into(),
+            code: None,
+        })
     }
 
     /// The token supply of up to [`MAX_ACCOUNTS`] mints, in request order,
@@ -669,8 +898,32 @@ impl DasClient {
         })
     }
 
-    /// A JSON-RPC call with retries. Returns the `result` member.
+    /// A JSON-RPC call with retries. Returns the `result` member, and `null`
+    /// for an answer that has none.
     async fn rpc(&self, method: &str, params: Value) -> Result<Value, DasError> {
+        Ok(self.answer(method, params).await?.unwrap_or(Value::Null))
+    }
+
+    /// [`Self::rpc`] for a caller to whom `null` is an answer: an envelope
+    /// with neither a `result` nor an `error` is an error here, and never the
+    /// `null` it would otherwise pass for.
+    ///
+    /// The raffles sweep deletes stored events on "the finalized chain has no
+    /// such transaction", which is `result: null`. A proxy's `200` with some
+    /// other body must not say it.
+    async fn rpc_stated(&self, method: &str, params: Value) -> Result<Value, DasError> {
+        self.answer(method, params)
+            .await?
+            .ok_or_else(|| DasError::Rpc {
+                method: method.into(),
+                message: "the answer carries neither a result nor an error".into(),
+                code: None,
+            })
+    }
+
+    /// A JSON-RPC call with retries. Returns the `result` member as the node
+    /// sent it, `None` when the answer has none.
+    async fn answer(&self, method: &str, params: Value) -> Result<Option<Value>, DasError> {
         let body = json!({"jsonrpc": "2.0", "id": "indexer", "method": method, "params": params});
         let url = self.url();
 
@@ -680,7 +933,7 @@ impl DasClient {
                 limiter.acquire().await;
             }
             let response = self.http.post(&url).json(&body).send().await;
-            let outcome: Result<Value, DasError> = match response {
+            let outcome: Result<Option<Value>, DasError> = match response {
                 Ok(response) => {
                     let status = response.status();
                     if status.is_success() {
@@ -698,9 +951,7 @@ impl DasClient {
                                     code: error.code,
                                 });
                             }
-                            Ok(RpcResponse { result, .. }) => {
-                                return Ok(result.unwrap_or(Value::Null))
-                            }
+                            Ok(RpcResponse { result, .. }) => return Ok(result),
                             Err(e) => Err(transport(e)),
                         }
                     } else {
@@ -806,10 +1057,18 @@ impl DasClient {
 
 #[derive(Deserialize)]
 struct RpcResponse {
-    #[serde(default)]
+    /// `Some(Value::Null)` for `"result": null`, and `None` only when the
+    /// member is not there: the two are different answers.
+    #[serde(default, deserialize_with = "stated")]
     result: Option<Value>,
     #[serde(default)]
     error: Option<RpcError>,
+}
+
+/// A member that is there, whatever its value: `null` included, which serde's
+/// own `Option` would read as absent.
+fn stated<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(deserializer).map(Some)
 }
 
 #[derive(Deserialize)]
@@ -818,6 +1077,20 @@ struct RpcError {
     message: String,
     #[serde(default)]
     code: Option<i64>,
+}
+
+/// One entry of a `getSignatureStatuses` answer. `None` for one that is
+/// neither `null` nor an object, which is no answer at all.
+fn signature_status(entry: &Value) -> Option<SignatureStatus> {
+    if entry.is_null() {
+        return Some(SignatureStatus::Unknown);
+    }
+    let entry = entry.as_object()?;
+    let finalized = entry.get("confirmationStatus").and_then(Value::as_str) == Some("finalized");
+    Some(match entry.get("slot").and_then(Value::as_i64) {
+        Some(slot) if finalized => SignatureStatus::Finalized { slot },
+        _ => SignatureStatus::Pending,
+    })
 }
 
 /// One `getMultipleAccounts` entry, read as a mint.
@@ -893,7 +1166,8 @@ fn is_retryable(error: &DasError) -> bool {
         DasError::Rpc { .. }
         | DasError::Decode { .. }
         | DasError::BatchTooLarge(_)
-        | DasError::TooManyAccounts(_) => false,
+        | DasError::TooManyAccounts(_)
+        | DasError::TooManySignatures(_) => false,
     }
 }
 
@@ -1601,6 +1875,392 @@ mod tests {
             .unwrap();
         assert_eq!(page.data.len(), 1);
         assert_eq!(page.data[0].value["version"], 1);
+    }
+
+    /// What the raffles sweep writes over a delivery's reading has to be the
+    /// chain's last word, so each of its reads says `finalized` itself and
+    /// never leaves the commitment to the node's default.
+    #[tokio::test]
+    async fn the_finalized_reads_ask_for_finalized() {
+        fn refused() -> String {
+            json!({"jsonrpc": "2.0", "id": "indexer",
+                   "error": {"code": -32602, "message": "not the request this test expects"}})
+            .to_string()
+        }
+
+        let endpoint = test_support::answering_with("200 OK", |request| {
+            if !(request.contains(r#""method":"getSlot""#)
+                && request.contains(r#""commitment":"finalized""#))
+            {
+                return refused();
+            }
+            json!({"jsonrpc": "2.0", "id": "indexer", "result": 475_000_000u64}).to_string()
+        })
+        .await;
+        let client = DasClient::with_endpoint(&endpoint, "").unwrap();
+        assert_eq!(client.get_finalized_slot().await.unwrap(), 475_000_000);
+
+        let endpoint = test_support::answering_with("200 OK", |request| {
+            if !(request.contains(r#""method":"getSignaturesForAddress""#)
+                && request.contains(r#""SYNprogram""#)
+                && request.contains(r#""commitment":"finalized""#)
+                && request.contains(r#""before":"SYNnewer""#)
+                && request.contains(r#""until":"SYNread""#)
+                && request.contains(r#""limit":1000"#))
+            {
+                return refused();
+            }
+            json!({"jsonrpc": "2.0", "id": "indexer", "result": [
+                {"signature": "SYNsigB", "slot": 12, "blockTime": 1_700_000_012, "err": null},
+                {"signature": "SYNsigA", "slot": 11, "blockTime": null,
+                 "err": {"InstructionError": [0, "Custom"]}},
+            ]})
+            .to_string()
+        })
+        .await;
+        let client = DasClient::with_endpoint(&endpoint, "").unwrap();
+        let listed = client
+            .get_finalized_signatures("SYNprogram", Some("SYNnewer"), Some("SYNread"), 1000)
+            .await
+            .unwrap();
+        assert_eq!(listed.len(), 2);
+        assert_eq!(
+            (listed[0].signature.as_str(), listed[0].slot),
+            ("SYNsigB", 12)
+        );
+        assert!(!listed[0].failed());
+        assert!(listed[1].failed());
+
+        let endpoint = test_support::answering_with("200 OK", |request| {
+            if !(request.contains(r#""method":"getTransaction""#)
+                && request.contains(r#""commitment":"finalized""#)
+                && request.contains(r#""encoding":"jsonParsed""#)
+                && request.contains(r#""maxSupportedTransactionVersion":1"#))
+            {
+                return refused();
+            }
+            json!({"jsonrpc": "2.0", "id": "indexer", "result": {"slot": 12}}).to_string()
+        })
+        .await;
+        let client = DasClient::with_endpoint(&endpoint, "").unwrap();
+        assert_eq!(
+            client.get_finalized_transaction("SYNsigB").await.unwrap(),
+            Some(json!({"slot": 12}))
+        );
+
+        // The finalized chain not having it is an answer, and not an error.
+        let endpoint = test_support::answering_with("200 OK", |_request| {
+            json!({"jsonrpc": "2.0", "id": "indexer", "result": null}).to_string()
+        })
+        .await;
+        let client = DasClient::with_endpoint(&endpoint, "").unwrap();
+        assert_eq!(
+            client.get_finalized_transaction("SYNsigB").await.unwrap(),
+            None
+        );
+
+        let endpoint = test_support::answering_with("200 OK", |request| {
+            if !(request.contains(r#""method":"getBlocksWithLimit""#)
+                && request.contains(r#"[475000000,1,{"commitment":"finalized"}]"#))
+            {
+                return refused();
+            }
+            json!({"jsonrpc": "2.0", "id": "indexer", "result": [475_000_004u64]}).to_string()
+        })
+        .await;
+        let client = DasClient::with_endpoint(&endpoint, "").unwrap();
+        assert_eq!(
+            client.get_first_finalized_block(475_000_000).await.unwrap(),
+            Some(475_000_004)
+        );
+
+        // Signatures alone: nothing is decoded, so no version is named.
+        let endpoint = test_support::answering_with("200 OK", |request| {
+            if !(request.contains(r#""method":"getBlock""#)
+                && request.contains(r#"[475000004,{"#)
+                && request.contains(r#""commitment":"finalized""#)
+                && request.contains(r#""transactionDetails":"signatures""#)
+                && request.contains(r#""rewards":false"#)
+                && !request.contains("maxSupportedTransactionVersion"))
+            {
+                return refused();
+            }
+            json!({"jsonrpc": "2.0", "id": "indexer", "result": {
+                "blockHeight": 463_000_000u64, "blockTime": 1_797_874_453,
+                "blockhash": "SYNhash", "previousBlockhash": "SYNparent",
+                "parentSlot": 474_999_999u64,
+                "signatures": ["SYNsigA", "SYNsigB"],
+            }})
+            .to_string()
+        })
+        .await;
+        let client = DasClient::with_endpoint(&endpoint, "").unwrap();
+        assert_eq!(
+            client.get_finalized_block(475_000_004).await.unwrap(),
+            Some(FinalizedBlock {
+                parent_slot: 474_999_999,
+                signatures: vec!["SYNsigA".into(), "SYNsigB".into()],
+            })
+        );
+    }
+
+    /// The sweep deletes on what a block does not hold and on which slot it
+    /// was built on, so an answer it cannot read as that is an error: never a
+    /// block with no transactions, and never "no block from there on".
+    #[tokio::test]
+    async fn a_block_answer_of_another_shape_is_an_error() {
+        async fn client(result: Value) -> DasClient {
+            let endpoint = test_support::answering_with("200 OK", move |_request| {
+                json!({"jsonrpc": "2.0", "id": "indexer", "result": result}).to_string()
+            })
+            .await;
+            DasClient::with_endpoint(&endpoint, "")
+                .unwrap()
+                .with_max_attempts(1)
+        }
+        let malformed = |error: DasError, shown: &Value| {
+            assert!(
+                matches!(error, DasError::Rpc { code: None, .. }),
+                "{shown}: {error:?}"
+            );
+        };
+
+        for result in [
+            // A block from before the slot asked about.
+            json!([9]),
+            // More than the one asked for.
+            json!([10, 11]),
+            json!(["10"]),
+            json!({"slot": 10}),
+            json!(null),
+        ] {
+            let error = client(result.clone())
+                .await
+                .get_first_finalized_block(10)
+                .await
+                .unwrap_err();
+            malformed(error, &result);
+        }
+        // None from there on is an answer, and so is the slot itself.
+        let none = client(json!([])).await;
+        assert_eq!(none.get_first_finalized_block(10).await.unwrap(), None);
+        let itself = client(json!([10])).await;
+        assert_eq!(
+            itself.get_first_finalized_block(10).await.unwrap(),
+            Some(10)
+        );
+
+        for result in [
+            json!({}),
+            // `transactionDetails: "none"`, or a node that left the list out.
+            json!({"parentSlot": 9}),
+            json!({"signatures": []}),
+            json!({"parentSlot": "9", "signatures": []}),
+            json!({"parentSlot": 9, "signatures": null}),
+            json!({"parentSlot": 9, "signatures": ["SYNsigA", 7]}),
+            json!([]),
+        ] {
+            let error = client(result.clone())
+                .await
+                .get_finalized_block(10)
+                .await
+                .unwrap_err();
+            malformed(error, &result);
+        }
+        // A block nothing ran in is a block.
+        let empty = client(json!({"parentSlot": 9, "signatures": []})).await;
+        assert_eq!(
+            empty.get_finalized_block(10).await.unwrap(),
+            Some(FinalizedBlock {
+                parent_slot: 9,
+                signatures: Vec::new(),
+            })
+        );
+        let null = client(json!(null)).await;
+        assert_eq!(null.get_finalized_block(10).await.unwrap(), None);
+    }
+
+    /// A slot the node has no block of is its JSON-RPC error, with the code
+    /// it gave: the caller tells a refusal from no answer by it.
+    #[tokio::test]
+    async fn a_slot_without_a_block_is_the_nodes_error() {
+        let endpoint = test_support::answering_with("200 OK", |_request| {
+            json!({"jsonrpc": "2.0", "id": "indexer", "error": {
+                "code": -32007,
+                "message": "Slot 10 was skipped, or missing due to ledger jump to recent snapshot",
+            }})
+            .to_string()
+        })
+        .await;
+        let client = DasClient::with_endpoint(&endpoint, "").unwrap();
+        let error = client.get_finalized_block(10).await.unwrap_err();
+        assert!(
+            matches!(
+                error,
+                DasError::Rpc {
+                    code: Some(-32007),
+                    ..
+                }
+            ),
+            "{error:?}"
+        );
+    }
+
+    /// "No such transaction" is what the raffles sweep deletes on, so it has
+    /// to be the node saying `result: null`. A `200` whose body has neither a
+    /// `result` nor an `error` — a proxy's, a truncated one — says nothing,
+    /// and none of the sweep's reads may take it for an answer.
+    #[tokio::test]
+    async fn an_answer_without_a_result_is_no_answer_to_the_finalized_reads() {
+        // One server a request: each answers once.
+        async fn client() -> DasClient {
+            let endpoint = test_support::answering_with("200 OK", |_request| {
+                json!({"jsonrpc": "2.0", "id": "indexer"}).to_string()
+            })
+            .await;
+            DasClient::with_endpoint(&endpoint, "")
+                .unwrap()
+                .with_max_attempts(1)
+        }
+        let neither = |error: DasError| {
+            let text = error.to_string();
+            assert!(
+                text.contains("neither a result nor an error"),
+                "unexpected error: {text}"
+            );
+        };
+        neither(
+            client()
+                .await
+                .get_finalized_transaction("SYNsigB")
+                .await
+                .unwrap_err(),
+        );
+        neither(client().await.get_finalized_slot().await.unwrap_err());
+        neither(
+            client()
+                .await
+                .get_finalized_signatures("SYNprogram", None, None, 10)
+                .await
+                .unwrap_err(),
+        );
+        neither(
+            client()
+                .await
+                .get_signature_statuses(&["SYNsigB".to_string()])
+                .await
+                .unwrap_err(),
+        );
+        neither(
+            client()
+                .await
+                .get_first_finalized_block(10)
+                .await
+                .unwrap_err(),
+        );
+        neither(client().await.get_finalized_block(10).await.unwrap_err());
+        // Every other read keeps the `null` it always took such an answer for.
+        assert_eq!(
+            client().await.get_transaction("SYNsigB").await.unwrap(),
+            None
+        );
+    }
+
+    /// The sweep deletes a signature's events on `Unknown`, so only the node
+    /// saying `null` for it, with its history searched, may read as that.
+    #[tokio::test]
+    async fn only_a_null_status_is_an_unknown_signature() {
+        let signatures: Vec<String> = ["SYNsigA", "SYNsigB", "SYNsigC", "SYNsigD", "SYNsigE"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let endpoint = test_support::answering_with("200 OK", |request| {
+            let asked_as_intended = request.contains(r#""method":"getSignatureStatuses""#)
+                && request.contains(r#"["SYNsigA","SYNsigB","SYNsigC","SYNsigD","SYNsigE"]"#)
+                && request.contains(r#""searchTransactionHistory":true"#);
+            if !asked_as_intended {
+                return json!({"jsonrpc": "2.0", "id": "indexer",
+                              "error": {"code": -32602, "message": "not the request this test expects"}})
+                .to_string();
+            }
+            json!({"jsonrpc": "2.0", "id": "indexer", "result": {
+                "context": {"slot": 475_000_100u64},
+                "value": [
+                    null,
+                    {"slot": 475_000_000u64, "confirmations": null, "err": null,
+                     "status": {"Ok": null}, "confirmationStatus": "finalized"},
+                    {"slot": 475_000_090u64, "confirmations": 3, "err": null,
+                     "status": {"Ok": null}, "confirmationStatus": "confirmed"},
+                    // A failed transaction is on the chain all the same.
+                    {"slot": 475_000_001u64, "confirmations": null,
+                     "err": {"InstructionError": [0, "Custom"]},
+                     "confirmationStatus": "finalized"},
+                    // Finalized where? Not an answer to act on.
+                    {"confirmationStatus": "finalized"},
+                ],
+            }})
+            .to_string()
+        })
+        .await;
+        let client = DasClient::with_endpoint(&endpoint, "").unwrap();
+        let answer = client.get_signature_statuses(&signatures).await.unwrap();
+        assert_eq!(answer.context_slot, 475_000_100);
+        assert_eq!(
+            answer.statuses,
+            vec![
+                SignatureStatus::Unknown,
+                SignatureStatus::Finalized { slot: 475_000_000 },
+                SignatureStatus::Pending,
+                SignatureStatus::Finalized { slot: 475_000_001 },
+                SignatureStatus::Pending,
+            ]
+        );
+    }
+
+    /// An answer that cannot be matched to the request answers for none of it.
+    #[tokio::test]
+    async fn a_status_answer_of_another_shape_is_an_error() {
+        let signatures = vec!["SYNsigA".to_string(), "SYNsigB".to_string()];
+        let answers = [
+            // One entry short: positions are all that tie the two together.
+            json!({"context": {"slot": 5}, "value": [null]}),
+            // No slot to hold the answer against.
+            json!({"value": [null, null]}),
+            // Neither `null` nor a status.
+            json!({"context": {"slot": 5}, "value": [null, "finalized"]}),
+            json!({"context": {"slot": 5}, "value": [null, false]}),
+            json!(null),
+        ];
+        for result in answers {
+            let shown = result.to_string();
+            let endpoint = test_support::answering_with("200 OK", move |_request| {
+                json!({"jsonrpc": "2.0", "id": "indexer", "result": result}).to_string()
+            })
+            .await;
+            let client = DasClient::with_endpoint(&endpoint, "").unwrap();
+            let error = client
+                .get_signature_statuses(&signatures)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(error, DasError::Rpc { code: None, .. }),
+                "{shown}: {error:?}"
+            );
+            // The same request would get the same answer again.
+            assert!(error.is_final(), "{shown}");
+        }
+    }
+
+    #[tokio::test]
+    async fn too_many_signatures_are_rejected_before_the_network() {
+        let client = DasClient::with_endpoint("https://example.invalid", "k").unwrap();
+        let signatures = vec![String::new(); MAX_SIGNATURE_STATUSES + 1];
+        let error = client
+            .get_signature_statuses(&signatures)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, DasError::TooManySignatures(n) if n == MAX_SIGNATURE_STATUSES + 1));
+        assert!(!is_retryable(&error));
     }
 
     #[tokio::test]

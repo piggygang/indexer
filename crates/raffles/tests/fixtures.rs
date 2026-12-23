@@ -10,7 +10,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use indexer_ingest::decode::invocations_json;
+use indexer_ingest::decode::{execution, invocations_json, Execution};
 use indexer_ingest::{RawPayload, TransactionUpdate};
 use indexer_raffles::events::{
     AuthorityAccepted, AuthorityProposed, ConfigInitialized, ConfigUpdated, EntriesClaimed,
@@ -311,6 +311,33 @@ fn each_recording_is_the_instruction_it_is_named_for_and_its_event() {
         assert_eq!(
             instruction.accounts.get("program"),
             Some(fixtures.program_id)
+        );
+    }
+}
+
+/// The signature sweep (PIG-120) takes a reading only from an answer that is
+/// all there, every instruction read whole, and stops at one that is not. So
+/// every answer a node gave, in either form, has to be one it takes: a check
+/// that refused a real answer would stop the sweep at the first transaction.
+#[test]
+fn every_recording_is_an_answer_that_is_all_there() {
+    let fixtures = Fixtures::load();
+    assert!(fixtures
+        .recordings
+        .iter()
+        .any(|r| r.encoding != "jsonParsed"));
+    for recording in &fixtures.recordings {
+        let expected = if recording.payload["meta"]["err"].is_null() {
+            Execution::Succeeded
+        } else {
+            Execution::Failed
+        };
+        assert_eq!(
+            execution(&recording.update()),
+            Some(expected),
+            "{} ({})",
+            recording.name,
+            recording.encoding
         );
     }
 }

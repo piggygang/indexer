@@ -1210,6 +1210,118 @@ pub fn invocations_json(payload: &Value) -> Vec<Invocation> {
     out
 }
 
+/// What a payload says became of its transaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Execution {
+    /// It ran, and the payload has what [`invocations`] reads of it, every
+    /// instruction read whole.
+    Succeeded,
+    /// It failed, and nothing in it happened.
+    Failed,
+}
+
+/// What the payload says became of its transaction, and `None` when it does
+/// not say or is not all there.
+///
+/// [`invocations`] is empty for a transaction that ran nothing and for a
+/// payload it cannot read, and in a payload it can read it passes over an
+/// instruction it cannot. A caller that only adds to what is stored need not
+/// tell these apart. One that takes "nothing ran" as a fact has to: the
+/// raffles signature sweep (PIG-120) deletes the events stored for a
+/// transaction that emitted none, and the ones stored past the number its
+/// reading has. So `Succeeded` is every part [`invocations`] reads being
+/// there to be read: a meta whose `err` is there and null, the message's
+/// instructions, and the inner instructions as a list of groups that each
+/// name an instruction of the message and carry their own list. And every
+/// instruction of either list read whole ([`whole`]), through account keys
+/// that were each read themselves. A node that kept no meta answers
+/// `meta: null`, and one that recorded no inner instructions answers
+/// `innerInstructions: null`, where a program's events would have been:
+/// neither is a transaction without events, and neither is one with an
+/// instruction that names no program, or points at an account the payload
+/// does not carry.
+///
+/// This is the **fourth** permitted match on [`RawPayload`], here for the
+/// reason the other three are.
+pub fn execution(update: &TransactionUpdate) -> Option<Execution> {
+    let RawPayload::Json(payload) = &update.raw else {
+        return None;
+    };
+    if update.failed {
+        return Some(Execution::Failed);
+    }
+    let meta = pick(payload, &["/transaction/meta", "/meta"])?;
+    match meta.get("err")? {
+        Value::Null => {}
+        _ => return Some(Execution::Failed),
+    }
+    let message = pick(
+        payload,
+        &["/transaction/transaction/message", "/transaction/message"],
+    )?;
+    let outer = message.get("instructions")?.as_array()?;
+    // What the index form points into. [`account_keys`] leaves out an entry
+    // it cannot read, and every key after that one answers to another index.
+    let keys = account_keys(message, meta);
+    if keys.len() != key_entries(message, meta) {
+        return None;
+    }
+    let read = |instruction: &Value| whole(instruction, &keys).then_some(());
+    for instruction in outer {
+        read(instruction)?;
+    }
+    // Every group as [`invocations_json`] takes it: one without its index or
+    // its instructions is passed over there, and so is one whose index is no
+    // instruction of the message, with the events it held.
+    for group in meta.get("innerInstructions")?.as_array()? {
+        let index = group.get("index")?.as_u64()?;
+        if usize::try_from(index).map_or(true, |index| index >= outer.len()) {
+            return None;
+        }
+        for instruction in group.get("instructions")?.as_array()? {
+            read(instruction)?;
+        }
+    }
+    Some(Execution::Succeeded)
+}
+
+/// How many account keys the payload lists, read or not: the message's, and
+/// the ones a lookup table loaded.
+fn key_entries(message: &Value, meta: &Value) -> usize {
+    let listed = |list: Option<&Value>| list.and_then(Value::as_array).map_or(0, Vec::len);
+    listed(message.get("accountKeys"))
+        + listed(meta.pointer("/loadedAddresses/writable"))
+        + listed(meta.pointer("/loadedAddresses/readonly"))
+}
+
+/// Whether [`invocation`] reads all there is of `instruction`: the program it
+/// names and, unless the node parsed it, which leaves names where the bytes
+/// were, every account it lists and its data.
+///
+/// What [`invocation`] makes of the rest is fit for a reader that only adds:
+/// no invocation for an instruction that names no program, an empty address
+/// for an account it cannot resolve, no data for data it cannot read. Each is
+/// an instruction a program decoder then takes for something else, or for
+/// nothing: a program's event that is not counted as one.
+fn whole(instruction: &Value, keys: &[String]) -> bool {
+    let Some(read) = invocation(instruction, keys, 0, None, None) else {
+        return false;
+    };
+    if read.program_id.is_empty() {
+        return false;
+    }
+    if instruction.get("parsed").is_some() {
+        return true;
+    }
+    let listed = instruction
+        .get("accounts")
+        .and_then(Value::as_array)
+        .map(Vec::len);
+    listed == Some(read.accounts.len())
+        && read.accounts.iter().all(|account| !account.is_empty())
+        && read.data.is_some()
+}
+
 /// One instruction of either form, or `None` when it names no program.
 fn invocation(
     instruction: &Value,
@@ -3258,6 +3370,224 @@ mod tests {
         let mut no_meta = p.clone();
         no_meta["transaction"]["meta"] = Value::Null;
         assert!(invocations_json(&no_meta).is_empty());
+    }
+
+    /// "It emitted nothing" is a fact the signature sweep deletes on, so a
+    /// payload that cannot be read must never be one that ran nothing.
+    #[test]
+    fn a_payload_that_does_not_say_what_became_of_it_has_no_execution() {
+        let program = pk(70);
+        let ws = payload(
+            &[pk(72)],
+            vec![raw(&program, &[], &[7], None)],
+            vec![],
+            vec![],
+        );
+        let update = |failed: bool, raw: RawPayload| TransactionUpdate {
+            filters: vec![],
+            slot: 100,
+            signature: "SYNsig".into(),
+            failed,
+            account_keys: vec![],
+            raw,
+        };
+        let of = |payload: &Value| execution(&update(false, RawPayload::Json(payload.clone())));
+
+        // Both nestings, as `invocations_json` reads them.
+        assert_eq!(of(&ws), Some(Execution::Succeeded));
+        assert_eq!(of(&ws["transaction"]), Some(Execution::Succeeded));
+        // No inner instructions at all is a transaction that invoked nothing.
+        assert_eq!(ws["transaction"]["meta"]["innerInstructions"], json!([]));
+
+        let mut failed = ws.clone();
+        failed["transaction"]["meta"]["err"] = json!({"InstructionError": [0, {"Custom": 6000}]});
+        assert_eq!(of(&failed), Some(Execution::Failed));
+        // The transport's own word for it, where it gives one.
+        assert_eq!(
+            execution(&update(true, RawPayload::Json(ws.clone()))),
+            Some(Execution::Failed)
+        );
+
+        let mut no_meta = ws.clone();
+        no_meta["transaction"]["meta"] = Value::Null;
+        assert_eq!(of(&no_meta), None);
+
+        let mut no_err = ws.clone();
+        no_err["transaction"]["meta"]
+            .as_object_mut()
+            .unwrap()
+            .remove("err");
+        assert_eq!(of(&no_err), None);
+
+        // Where a program's events would have been.
+        let mut inner_unrecorded = ws.clone();
+        inner_unrecorded["transaction"]["meta"]["innerInstructions"] = Value::Null;
+        assert_eq!(of(&inner_unrecorded), None);
+        let mut inner_missing = ws.clone();
+        inner_missing["transaction"]["meta"]
+            .as_object_mut()
+            .unwrap()
+            .remove("innerInstructions");
+        assert_eq!(of(&inner_missing), None);
+
+        // A group is read by its index and its instructions: without either
+        // it is passed over, and whatever it held with it.
+        let mut grouped = ws.clone();
+        grouped["transaction"]["meta"]["innerInstructions"] =
+            json!([{"index": 0, "instructions": []}]);
+        assert_eq!(of(&grouped), Some(Execution::Succeeded));
+        for broken in [
+            json!([{"index": 0}]),
+            json!([{"index": 0, "instructions": null}]),
+            json!([{"instructions": []}]),
+            json!([{"index": "0", "instructions": []}]),
+            json!([{"index": 0, "instructions": []}, null]),
+        ] {
+            let mut payload = ws.clone();
+            payload["transaction"]["meta"]["innerInstructions"] = broken.clone();
+            assert_eq!(of(&payload), None, "{broken}");
+        }
+
+        let mut no_message = ws.clone();
+        no_message["transaction"]["transaction"]
+            .as_object_mut()
+            .unwrap()
+            .remove("message");
+        assert_eq!(of(&no_message), None);
+        let mut no_instructions = ws.clone();
+        no_instructions["transaction"]["transaction"]["message"]["instructions"] = Value::Null;
+        assert_eq!(of(&no_instructions), None);
+
+        assert_eq!(of(&Value::Null), None);
+        assert_eq!(execution(&update(false, RawPayload::Bytes(vec![1]))), None);
+
+        // Whatever has an execution that succeeded is read by `invocations`
+        // as the same thing: one cannot say "ran" where the other says
+        // "nothing to read".
+        assert_eq!(invocations_json(&ws).len(), 1);
+    }
+
+    /// `invocations` passes over an instruction it cannot read, and reads
+    /// what it can of one it can only half read. The sweep deletes the stored
+    /// events its reading has no place for, so a payload with such an
+    /// instruction is not one that says how many there were: a program's
+    /// event that was passed over is an event the reading is short of.
+    #[test]
+    fn a_payload_with_an_instruction_that_cannot_be_read_has_no_execution() {
+        let (payer, program, authority) = (pk(72), pk(70), pk(71));
+        let of = |payload: &Value| {
+            execution(&TransactionUpdate {
+                filters: vec![],
+                slot: 100,
+                signature: "SYNsig".into(),
+                failed: false,
+                account_keys: vec![],
+                raw: RawPayload::Json(payload.clone()),
+            })
+        };
+        // A program's instruction and, under it, the program invoking itself:
+        // the shape of an event.
+        let event = raw(&program, &[&authority], &[8, 9], Some(2));
+        let mut whole = payload(
+            &[payer.clone(), authority.clone(), program.clone()],
+            vec![raw(&program, &[&payer], &[7], None)],
+            vec![],
+            vec![],
+        );
+        whole["transaction"]["meta"]["innerInstructions"] =
+            json!([{"index": 0, "instructions": [event.clone()]}]);
+        assert_eq!(of(&whole), Some(Execution::Succeeded));
+        assert_eq!(invocations_json(&whole).len(), 2);
+
+        let inner = |change: &dyn Fn(&mut Value)| {
+            let mut payload = whole.clone();
+            change(&mut payload["transaction"]["meta"]["innerInstructions"][0]["instructions"][0]);
+            payload
+        };
+        let without = |field: &'static str| {
+            inner(&move |instruction| {
+                instruction.as_object_mut().unwrap().remove(field);
+            })
+        };
+        let cases = [
+            ("names no program", without("programId")),
+            (
+                "a program past the account keys",
+                inner(&|instruction| {
+                    instruction.as_object_mut().unwrap().remove("programId");
+                    instruction["programIdIndex"] = json!(9);
+                }),
+            ),
+            (
+                "not an instruction",
+                inner(&|instruction| *instruction = Value::Null),
+            ),
+            (
+                "a program that is no address",
+                inner(&|instruction| instruction["programId"] = json!("")),
+            ),
+            ("lists no accounts", without("accounts")),
+            (
+                "an account past the account keys",
+                inner(&|instruction| instruction["accounts"] = json!([9])),
+            ),
+            (
+                "an account that is no address",
+                inner(&|instruction| instruction["accounts"] = json!([null])),
+            ),
+            ("carries no data", without("data")),
+            (
+                "data that is not base58",
+                inner(&|instruction| instruction["data"] = json!("0OIl")),
+            ),
+        ];
+        for (why, payload) in &cases {
+            assert_eq!(of(payload), None, "{why}");
+        }
+        // The first three are passed over outright: the reading is one
+        // invocation short, with nothing to say so.
+        for (why, payload) in &cases[..3] {
+            assert_eq!(invocations_json(payload).len(), 1, "{why}");
+        }
+
+        // The same of a top-level instruction.
+        let mut outer = whole.clone();
+        outer["transaction"]["transaction"]["message"]["instructions"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("data");
+        assert_eq!(of(&outer), None);
+
+        // A group that names no instruction of the message is passed over
+        // with everything in it.
+        let mut stray_group = whole.clone();
+        stray_group["transaction"]["meta"]["innerInstructions"][0]["index"] = json!(1);
+        assert_eq!(of(&stray_group), None);
+        assert_eq!(invocations_json(&stray_group).len(), 1);
+
+        // An account key that is not read moves every key after it, for the
+        // index form: one entry of the list that is neither form.
+        let mut short_keys = whole.clone();
+        short_keys["transaction"]["transaction"]["message"]["accountKeys"][0] = json!(7);
+        assert_eq!(of(&short_keys), None);
+        let mut short_loaded = whole.clone();
+        short_loaded["transaction"]["meta"]["loadedAddresses"] =
+            json!({"writable": [null], "readonly": []});
+        assert_eq!(of(&short_loaded), None);
+
+        // What the node parsed has names and no bytes, and that is all of
+        // it: a token transfer under the program takes nothing from the
+        // reading.
+        let mut parsed = whole.clone();
+        parsed["transaction"]["meta"]["innerInstructions"][0]["instructions"] = json!([
+            spl(
+                "transfer",
+                json!({"source": pk(1), "destination": pk(2), "amount": "1"})
+            ),
+            event,
+        ]);
+        assert_eq!(of(&parsed), Some(Execution::Succeeded));
+        assert_eq!(invocations_json(&parsed).len(), 3);
     }
 
     /// The `json` encoding and a raw webhook point into the account keys:

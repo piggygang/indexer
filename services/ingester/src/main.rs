@@ -173,8 +173,14 @@ async fn main() -> anyhow::Result<()> {
             Some(Transport::Webhook) => Lane::webhook(cluster),
             _ => Lane::ws(cluster),
         },
-        config.reconcile.clone(),
-        config.rarity.clone(),
+        schedule::Cadence {
+            reconcile: config.reconcile.clone(),
+            rarity: config.rarity.clone(),
+            raffles: config.raffles.clone(),
+        },
+        // The signature sweep's handle on the program: a clone, so what it
+        // flags wakes the one rebuild task below.
+        raffles.clone(),
         nudge.clone(),
         shutdown.clone(),
     ));

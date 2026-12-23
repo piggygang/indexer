@@ -4445,3 +4445,1295 @@ async fn the_mirror_is_replaced_by_a_read_no_older_than_its_events(pool: PgPool)
     assert!(recorded.mirror_flagged);
     assert_eq!(mirror::state(&pool).await.unwrap().flagged_slot, Some(71));
 }
+
+// ---------------------------------------------------------------------------
+// The signature sweep's writer (PIG-120): `settle`, `remove` and its state.
+// The contract is in `migrations/20261221001200_raffle_sweep.sql`.
+// ---------------------------------------------------------------------------
+
+/// `transaction` as the finalized chain has it, having emitted `emitted`
+/// events.
+fn finalized(transaction: &Transaction, emitted: u32) -> raffles::Finalized {
+    let mut transaction = transaction.clone();
+    transaction.source = "reconcile".into();
+    raffles::Finalized {
+        transaction,
+        emitted,
+    }
+}
+
+/// Settles `transaction` as a reading of all it emitted.
+async fn finalize(pool: &PgPool, transaction: &Transaction) -> raffles::Settled {
+    let emitted = transaction.events.len() as u32;
+    raffles::settle(pool, &finalized(transaction, emitted))
+        .await
+        .unwrap()
+        .settled
+}
+
+/// `(event_index, name, slot, source)` of what the log holds of a signature.
+async fn logged(pool: &PgPool, signature: u8) -> Vec<(i32, String, i64, String)> {
+    sqlx::query_as(
+        "SELECT event_index, name, slot, source FROM raffle_events \
+          WHERE signature = $1 ORDER BY event_index",
+    )
+    .bind(sig(signature))
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+/// An event a lane dropped is recovered: the finalized reading of a
+/// transaction the log lacks is written as a delivery of it would have been,
+/// and the raffle's rows are those the complete log gives. And every reading
+/// the log already has changes nothing, not even a timestamp.
+#[sqlx::test]
+#[ignore = "needs DATABASE_URL"]
+async fn a_finalized_reading_the_log_lacks_is_recovered(pool: PgPool) {
+    let life = drawn_raffle();
+    record_all(&pool, &life.iter().collect::<Vec<_>>()).await;
+    let expected = snapshot(&pool, false).await;
+    clear(&pool).await;
+
+    // The second claim never arrived.
+    let delivered: Vec<&Transaction> = life.iter().filter(|t| t.signature != sig(3)).collect();
+    record_all(&pool, &delivered).await;
+    settle(&pool).await;
+    assert_ne!(snapshot(&pool, false).await, expected);
+
+    let before = snapshot(&pool, true).await;
+    for transaction in &delivered {
+        let settled = finalize(&pool, transaction).await;
+        assert_eq!(
+            settled,
+            raffles::Settled::Recorded(Recorded {
+                redelivered: 1,
+                ..Recorded::default()
+            }),
+            "{}",
+            transaction.signature
+        );
+    }
+    assert_eq!(
+        snapshot(&pool, true).await,
+        before,
+        "what the log has is left alone"
+    );
+    assert_eq!(logged(&pool, 1).await[0].3, "live");
+
+    let raffles::Settled::Recorded(recovered) = finalize(&pool, &life[2]).await else {
+        panic!("the log had nothing to contradict");
+    };
+    // Older than what is applied at its address: stored, and left to the
+    // rebuild, as a late delivery is.
+    assert_eq!(
+        (recovered.inserted, recovered.applied, recovered.deferred),
+        (1, 0, 1)
+    );
+    assert_eq!(recovered.flagged, [pk(RAFFLE)]);
+    assert_eq!(
+        logged(&pool, 3).await,
+        [(0, "EntriesClaimed".to_string(), 12, "reconcile".to_string())]
+    );
+    settle(&pool).await;
+    assert_eq!(snapshot(&pool, false).await, expected);
+
+    // In order, on a log with nothing in it, a reading is applied as it comes.
+    clear(&pool).await;
+    for transaction in &life {
+        let raffles::Settled::Recorded(recorded) = finalize(&pool, transaction).await else {
+            panic!("nothing stored to contradict");
+        };
+        assert_eq!((recorded.inserted, recorded.applied), (1, 1));
+    }
+    assert_eq!(snapshot(&pool, false).await, expected);
+}
+
+/// A transaction first read without its first event has its later ones at the
+/// wrong indexes for good: a delivery of the whole of it is refused. The
+/// finalized reading replaces what is stored, all of it, and after the rebuild
+/// the raffle's rows are those the complete log gives.
+#[sqlx::test]
+#[ignore = "needs DATABASE_URL"]
+async fn a_transaction_stored_without_its_first_event_is_replaced_whole(pool: PgPool) {
+    // One transaction creates the raffle and enters it; another enters later.
+    let whole = tx(1, 10, vec![created("whole"), claimed(20, 0, 2, 30)]);
+    let later = tx(2, 11, vec![claimed(21, 2, 1, 31)]);
+    record_all(&pool, &[&whole, &later]).await;
+    let expected = snapshot(&pool, false).await;
+    assert_eq!(raffles_at(&pool).await, [("active".to_string(), 3, false)]);
+    clear(&pool).await;
+
+    // As a reader that missed the create stored it: the claim alone, at 0.
+    let partial = tx(1, 10, vec![claimed(20, 0, 2, 30)]);
+    record_all(&pool, &[&partial, &later]).await;
+    settle(&pool).await;
+    assert_eq!(raffles_at(&pool).await, []);
+
+    let refused = record(&pool, &whole).await;
+    assert_eq!(refused.contradicted, Some(0));
+    assert_eq!(logged(&pool, 1).await.len(), 1);
+
+    let settled = finalize(&pool, &whole).await;
+    assert_eq!(
+        settled,
+        raffles::Settled::Replaced(raffles::Replacement {
+            removed: 1,
+            inserted: 2,
+            flagged: vec![pk(RAFFLE)],
+            mirror_flagged: false,
+        })
+    );
+    assert_eq!(
+        logged(&pool, 1).await,
+        [
+            (0, "RaffleCreated".to_string(), 10, "reconcile".to_string()),
+            (1, "EntriesClaimed".to_string(), 10, "reconcile".to_string()),
+        ]
+    );
+    // Stored and not applied: the rebuild is what puts them in the rows.
+    assert!(address(&pool).await.1);
+    settle(&pool).await;
+    assert_eq!(snapshot(&pool, false).await, expected);
+
+    // And now the log has it as the chain does.
+    let before = snapshot(&pool, true).await;
+    assert!(matches!(
+        finalize(&pool, &whole).await,
+        raffles::Settled::Recorded(Recorded {
+            inserted: 0,
+            redelivered: 2,
+            ..
+        })
+    ));
+    assert_eq!(snapshot(&pool, true).await, before);
+}
+
+/// What "contradicts" means for a finalized reading: the signature at another
+/// slot, another event at an index, or an event at an index the transaction
+/// never emitted. An index it did emit, which this release cannot read, says
+/// nothing against the event a later release stored there.
+#[sqlx::test]
+#[ignore = "needs DATABASE_URL"]
+async fn a_finalized_reading_replaces_only_what_it_contradicts(pool: PgPool) {
+    let create = tx(1, 10, vec![created("held")]);
+    let two = tx(2, 11, vec![claimed(20, 0, 2, 30), claimed(21, 2, 1, 31)]);
+    record_all(&pool, &[&create, &two]).await;
+    let before = snapshot(&pool, true).await;
+
+    // This release reads the first claim only, of the two that were emitted.
+    let first_only = tx(2, 11, vec![claimed(20, 0, 2, 30)]);
+    let settled = raffles::settle(&pool, &finalized(&first_only, 2))
+        .await
+        .unwrap()
+        .settled;
+    assert!(
+        matches!(&settled, raffles::Settled::Recorded(r) if r.inserted == 0),
+        "{settled:?}"
+    );
+    // Nor does a reading of nothing at all, of a transaction that emitted two.
+    let unread = tx(2, 11, vec![]);
+    let settled = raffles::settle(&pool, &finalized(&unread, 2))
+        .await
+        .unwrap()
+        .settled;
+    assert!(
+        matches!(&settled, raffles::Settled::Recorded(r) if *r == Recorded::default()),
+        "{settled:?}"
+    );
+    assert_eq!(snapshot(&pool, true).await, before);
+    assert_eq!(logged(&pool, 2).await.len(), 2);
+
+    // A reading that claims an event past what was emitted is no reading.
+    let err = raffles::settle(&pool, &finalized(&two, 1))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, RecordError::Invalid { index: 1, .. }),
+        "{err}"
+    );
+    assert_eq!(snapshot(&pool, true).await, before);
+
+    // The transaction emitted one event: the one stored at index 1 is none
+    // of this execution's.
+    let settled = raffles::settle(&pool, &finalized(&first_only, 1))
+        .await
+        .unwrap()
+        .settled;
+    assert_eq!(
+        settled,
+        raffles::Settled::Replaced(raffles::Replacement {
+            removed: 2,
+            inserted: 1,
+            flagged: vec![pk(RAFFLE)],
+            mirror_flagged: false,
+        })
+    );
+    settle(&pool).await;
+    assert_eq!(raffles_at(&pool).await, [("active".to_string(), 2, false)]);
+
+    // Another event at the index it has.
+    let other = tx(2, 11, vec![claimed(22, 0, 2, 32)]);
+    let raffles::Settled::Replaced(replaced) = finalize(&pool, &other).await else {
+        panic!("another event at index 0");
+    };
+    assert_eq!((replaced.removed, replaced.inserted), (1, 1));
+
+    // The same event, in another slot: the fork it was read on did not last.
+    let moved = tx(2, 13, vec![claimed(22, 0, 2, 32)]);
+    let raffles::Settled::Replaced(replaced) = finalize(&pool, &moved).await else {
+        panic!("the signature at another slot");
+    };
+    assert_eq!((replaced.removed, replaced.inserted), (1, 1));
+    assert_eq!(
+        logged(&pool, 2).await,
+        [(0, "EntriesClaimed".to_string(), 13, "reconcile".to_string())]
+    );
+
+    settle(&pool).await;
+    let rebuilt = snapshot(&pool, false).await;
+    clear(&pool).await;
+    record_all(&pool, &[&create, &moved]).await;
+    assert_eq!(rebuilt, snapshot(&pool, false).await);
+}
+
+/// The two readings need not be of one raffle: every address either names is
+/// flagged, the one whose rows hold what was deleted and the one the stored
+/// events now belong to.
+#[sqlx::test]
+#[ignore = "needs DATABASE_URL"]
+async fn a_replacement_flags_the_addresses_of_both_readings(pool: PgPool) {
+    const OTHER: u8 = 5;
+    let here = tx(1, 10, vec![created("here")]);
+    let there = tx(2, 10, vec![created_for(OTHER, "there")]);
+    let mut claim_there = claimed(20, 0, 2, 30);
+    let Event::EntriesClaimed(claim) = &mut claim_there else {
+        unreachable!()
+    };
+    claim.raffle = pk(OTHER);
+    let stored = tx(3, 11, vec![claimed(20, 0, 2, 30)]);
+    let read = tx(3, 11, vec![claim_there]);
+
+    record_all(&pool, &[&here, &there, &read]).await;
+    let expected = snapshot(&pool, false).await;
+    clear(&pool).await;
+
+    record_all(&pool, &[&here, &there, &stored]).await;
+    let raffles::Settled::Replaced(replaced) = finalize(&pool, &read).await else {
+        panic!("another event at index 0");
+    };
+    let mut both = vec![pk(RAFFLE), pk(OTHER)];
+    both.sort();
+    assert_eq!(replaced.flagged, both);
+    let dirty: Vec<String> = raffles::dirty_addresses(&pool, 10, &[]).await.unwrap();
+    assert_eq!(dirty.len(), 2);
+    settle(&pool).await;
+    assert_eq!(snapshot(&pool, false).await, expected);
+}
+
+/// A signature the finalized chain does not have emitted nothing: its events
+/// go, and the rebuild takes what they did out of the rows.
+#[sqlx::test]
+#[ignore = "needs DATABASE_URL"]
+async fn a_signature_the_chain_does_not_have_is_removed(pool: PgPool) {
+    let life = drawn_raffle();
+    record_all(&pool, &[&life[0], &life[1]]).await;
+    let expected = snapshot(&pool, false).await;
+    let before = address(&pool).await;
+    record(&pool, &life[2]).await;
+    assert_eq!(raffles_at(&pool).await, [("active".to_string(), 3, false)]);
+    assert!(address(&pool).await.0 > before.0);
+
+    assert!(raffles::holds(&pool, &sig(3)).await.unwrap());
+    let removed = raffles::remove(&pool, &sig(3), Some(12)).await.unwrap();
+    assert_eq!(
+        removed,
+        raffles::Removal::Removed(raffles::Replacement {
+            removed: 1,
+            inserted: 0,
+            flagged: vec![pk(RAFFLE)],
+            mirror_flagged: false,
+        })
+    );
+    assert!(!raffles::holds(&pool, &sig(3)).await.unwrap());
+    // The rows still show the claim until the address is folded again.
+    assert_eq!(raffles_at(&pool).await, [("active".to_string(), 3, false)]);
+    settle(&pool).await;
+    assert_eq!(snapshot(&pool, false).await, expected);
+    // The address too is where the log without it leaves it: an event of a
+    // slot between the two is in order again.
+    assert_eq!(address(&pool).await, before);
+
+    // Nothing held, nothing done: not a row touched, not an address flagged.
+    let before = snapshot(&pool, true).await;
+    for unknown in [sig(3), sig(99)] {
+        for seen_at in [None, Some(12)] {
+            assert_eq!(
+                raffles::remove(&pool, &unknown, seen_at).await.unwrap(),
+                raffles::Removal::NotHeld
+            );
+        }
+    }
+    assert!(!address(&pool).await.1);
+    assert_eq!(snapshot(&pool, true).await, before);
+
+    // A failed transaction is the same thing to the log: a reading of no
+    // event, of a transaction that emitted none.
+    record(&pool, &life[2]).await;
+    let failed = tx(3, 12, vec![]);
+    let settled = raffles::settle(&pool, &finalized(&failed, 0))
+        .await
+        .unwrap()
+        .settled;
+    assert!(
+        matches!(&settled, raffles::Settled::Replaced(r) if (r.removed, r.inserted) == (1, 0)),
+        "{settled:?}"
+    );
+    settle(&pool).await;
+    assert_eq!(snapshot(&pool, false).await, expected);
+    // And one the log holds nothing of takes no lock and writes no row.
+    let settled = raffles::settle(&pool, &finalized(&tx(9, 30, vec![]), 0))
+        .await
+        .unwrap()
+        .settled;
+    assert_eq!(settled, raffles::Settled::Recorded(Recorded::default()));
+}
+
+/// A config or registry event that is replaced or removed flags the mirror
+/// again, even one read after the event's slot: that read may have been of
+/// the fork the event ran on.
+#[sqlx::test]
+#[ignore = "needs DATABASE_URL"]
+async fn a_replaced_registry_event_flags_the_mirror_whatever_it_was_read_at(pool: PgPool) {
+    record(&pool, &tx(1, 50, vec![creator_added(40)])).await;
+    let read = |slot: i64| Snapshot {
+        read_slot: slot,
+        config: None,
+        creators: vec![],
+        prizes: vec![],
+    };
+    assert_eq!(
+        mirror::replace(&pool, &read(60)).await.unwrap(),
+        Replaced::Written
+    );
+    assert!(!mirror::state(&pool).await.unwrap().dirty);
+
+    // The finalized chain has it two slots on.
+    let raffles::Settled::Replaced(replaced) =
+        finalize(&pool, &tx(1, 52, vec![creator_added(40)])).await
+    else {
+        panic!("the signature at another slot");
+    };
+    assert!(replaced.mirror_flagged);
+    assert!(replaced.flagged.is_empty());
+    let state = mirror::state(&pool).await.unwrap();
+    assert_eq!(
+        (state.dirty, state.flagged_slot, state.read_slot),
+        (true, Some(52), Some(60))
+    );
+
+    assert_eq!(
+        mirror::replace(&pool, &read(61)).await.unwrap(),
+        Replaced::Written
+    );
+    assert!(!mirror::state(&pool).await.unwrap().dirty);
+
+    // Or does not have it at all.
+    let raffles::Removal::Removed(removed) =
+        raffles::remove(&pool, &sig(1), Some(52)).await.unwrap()
+    else {
+        panic!("the log holds it in slot 52");
+    };
+    assert!(removed.mirror_flagged);
+    assert_eq!(removed.removed, 1);
+    let state = mirror::state(&pool).await.unwrap();
+    assert_eq!((state.dirty, state.flagged_slot), (true, Some(52)));
+}
+
+/// What the sweep asks the log after a run: the signatures it holds in the
+/// slots the run covered, both ends included.
+#[sqlx::test]
+#[ignore = "needs DATABASE_URL"]
+async fn the_log_lists_its_signatures_by_slot(pool: PgPool) {
+    let life = drawn_raffle();
+    record_all(&pool, &life.iter().collect::<Vec<_>>()).await;
+    // One signature with two events is one signature.
+    record(
+        &pool,
+        &tx(9, 12, vec![creator_added(40), creator_added(41)]),
+    )
+    .await;
+
+    let mut at_twelve = vec![(sig(3), 12), (sig(9), 12)];
+    at_twelve.sort();
+    let mut expected = vec![(sig(2), 11)];
+    expected.extend(at_twelve);
+    expected.push((sig(4), 20));
+    assert_eq!(
+        raffles::signatures_between(&pool, 11, 20).await.unwrap(),
+        expected
+    );
+    assert_eq!(
+        raffles::signatures_between(&pool, 25, 99).await.unwrap(),
+        []
+    );
+    assert_eq!(
+        raffles::signatures_between(&pool, 24, 24).await.unwrap(),
+        [(sig(8), 24)]
+    );
+}
+
+/// The sweep's row: due until a run says how it ended, and a checkpoint that
+/// never moves back, whichever of two ingesters writes it last.
+#[sqlx::test]
+#[ignore = "needs DATABASE_URL"]
+async fn the_sweeps_checkpoint_only_moves_forward(pool: PgPool) {
+    use raffles::sweep::{self, Checkpoint, Finished, LastRun};
+    let program = pk(77);
+    let checkpoint = |signature: u8, slot: i64| Checkpoint {
+        signature: sig(signature),
+        slot,
+    };
+    let held = |pool: PgPool| {
+        let program = program.clone();
+        async move {
+            let state = sweep::state(&pool, &program).await.unwrap().unwrap();
+            state.checkpoint
+        }
+    };
+
+    assert_eq!(
+        sweep::last_run(&pool, &program).await.unwrap(),
+        LastRun::Never
+    );
+    assert_eq!(sweep::state(&pool, &program).await.unwrap(), None);
+    // Nothing to move before a run began.
+    sweep::advance(&pool, &program, &checkpoint(1, 10), 1, &[])
+        .await
+        .unwrap();
+    assert_eq!(sweep::state(&pool, &program).await.unwrap(), None);
+
+    let started = at(1);
+    sweep::begin(&pool, &program, started).await.unwrap();
+    assert_eq!(
+        sweep::last_run(&pool, &program).await.unwrap(),
+        LastRun::Unfinished
+    );
+    let state = sweep::state(&pool, &program).await.unwrap().unwrap();
+    assert_eq!(
+        (
+            state.checkpoint.clone(),
+            state.status.as_str(),
+            state.started_at
+        ),
+        (None, "running", Some(started))
+    );
+
+    sweep::advance(&pool, &program, &checkpoint(1, 10), 1, &[])
+        .await
+        .unwrap();
+    assert_eq!(held(pool.clone()).await, Some(checkpoint(1, 10)));
+    // Later in the same slot.
+    sweep::advance(&pool, &program, &checkpoint(2, 10), 10, &[])
+        .await
+        .unwrap();
+    assert_eq!(held(pool.clone()).await, Some(checkpoint(2, 10)));
+    // The ingester that is behind does not take it back.
+    sweep::advance(&pool, &program, &checkpoint(3, 9), 1, &[])
+        .await
+        .unwrap();
+    assert_eq!(held(pool.clone()).await, Some(checkpoint(2, 10)));
+
+    let ended = at(2);
+    let finished = Finished {
+        status: "done",
+        progress: serde_json::json!({"corrections": 0}),
+        last_error: None,
+        finished_at: Some(ended),
+    };
+    assert!(sweep::finish(&pool, &program, started, &finished)
+        .await
+        .unwrap());
+    assert_eq!(
+        sweep::last_run(&pool, &program).await.unwrap(),
+        LastRun::Finished(ended)
+    );
+    let state = sweep::state(&pool, &program).await.unwrap().unwrap();
+    assert_eq!(state.status, "done");
+    assert_eq!(state.progress["corrections"], 0);
+
+    // The next run starts from where the last one got to.
+    sweep::begin(&pool, &program, at(3)).await.unwrap();
+    assert_eq!(
+        sweep::last_run(&pool, &program).await.unwrap(),
+        LastRun::Unfinished
+    );
+    assert_eq!(held(pool.clone()).await, Some(checkpoint(2, 10)));
+    // One that was cut short, or failed, leaves the checkpoint where it was.
+    let failed = Finished {
+        status: "failed",
+        progress: serde_json::json!({}),
+        last_error: Some("no answer".into()),
+        finished_at: Some(at(4)),
+    };
+    assert!(sweep::finish(&pool, &program, at(3), &failed)
+        .await
+        .unwrap());
+    let state = sweep::state(&pool, &program).await.unwrap().unwrap();
+    assert_eq!(state.last_error.as_deref(), Some("no answer"));
+    assert_eq!(state.checkpoint, Some(checkpoint(2, 10)));
+
+    // An empty log has nothing for the checkpoint to pass unasked.
+    assert!(pending(&pool).await.is_empty());
+    let unverified = sweep::advance(&pool, &program, &checkpoint(4, 11), 11, &[])
+        .await
+        .unwrap();
+    assert!(unverified.is_empty());
+    let cursor: serde_json::Value = sqlx::query_scalar("SELECT cursor FROM raffle_job_state")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(cursor, serde_json::json!({"signature": sig(4), "slot": 11}));
+
+    // Another program's row is another sweep's.
+    assert_eq!(
+        sweep::last_run(&pool, &pk(78)).await.unwrap(),
+        LastRun::Never
+    );
+
+    // A cursor that is no checkpoint is an error, never "start from the
+    // program's first slot" — and the schedule can still read the row.
+    sqlx::query("UPDATE raffle_job_state SET cursor = '{\"slot\": \"ten\"}'::jsonb")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let err = sweep::state(&pool, &program).await.unwrap_err();
+    assert!(format!("{err:#}").contains("is no checkpoint"), "{err:#}");
+    // Half of one, or a field the sweep never wrote, is no checkpoint either.
+    for cursor in [
+        serde_json::json!({"slot": 10}),
+        serde_json::json!({"signature": sig(1)}),
+        serde_json::json!({"signature": sig(1), "slot": 10, "until": sig(2)}),
+        serde_json::json!({"signature": sig(1), "slot": 10, "pending": [sig(2)]}),
+    ] {
+        sqlx::query("UPDATE raffle_job_state SET cursor = $1")
+            .bind(&cursor)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let err = sweep::state(&pool, &program).await.unwrap_err();
+        assert!(format!("{err:#}").contains("is no checkpoint"), "{cursor}");
+    }
+    // An empty one is no checkpoint yet, and no error: what a reset by hand
+    // leaves.
+    sqlx::query("UPDATE raffle_job_state SET cursor = '{}'::jsonb")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let state = sweep::state(&pool, &program).await.unwrap().unwrap();
+    assert_eq!(state.checkpoint, None);
+    assert_eq!(
+        sweep::last_run(&pool, &program).await.unwrap(),
+        LastRun::Finished(at(4))
+    );
+}
+
+/// What the sweep still has to ask after by name, as a set.
+async fn pending(pool: &PgPool) -> std::collections::BTreeSet<String> {
+    raffles::sweep::pending(pool)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|pending| pending.signature)
+        .collect()
+}
+
+/// A signature a run held against the chain, with `events` of it in the log.
+fn verified(signature: u8, events: usize) -> raffles::sweep::Verified {
+    raffles::sweep::Verified {
+        signature: sig(signature),
+        events,
+    }
+}
+
+/// An event of `signature` in `slot`, stored by a writer that does nothing
+/// but insert it: no lock, no look at the sweep. Any release's, the ones
+/// from before the sweep included.
+async fn insert_as_any_writer(pool: &PgPool, signature: u8, index: i32, slot: i64) {
+    sqlx::query(
+        "INSERT INTO raffle_events \
+            (signature, event_index, slot, block_time, name, raffle, data, source) \
+         SELECT $1, $2, $3, block_time, name, raffle, data, source FROM raffle_events LIMIT 1",
+    )
+    .bind(sig(signature))
+    .bind(index)
+    .bind(slot)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// The signatures of `seeds`, as [`pending`] gives them.
+fn sigs(seeds: &[u8]) -> std::collections::BTreeSet<String> {
+    seeds.iter().map(|seed| sig(*seed)).collect()
+}
+
+/// No run reads a slot the checkpoint has passed. So the checkpoint passes a
+/// slot only with every signature the log holds there either just verified or
+/// on the list, a delivery that stores an event behind it puts itself on the
+/// list, and a signature leaves the list only in the transaction that settles
+/// or removes it — whichever of two runs gets there.
+#[sqlx::test]
+#[ignore = "needs DATABASE_URL"]
+async fn the_checkpoint_passes_no_signature_unasked(pool: PgPool) {
+    use raffles::sweep::{self, Checkpoint};
+    let program = pk(77);
+    let checkpoint = |signature: u8, slot: i64| Checkpoint {
+        signature: sig(signature),
+        slot,
+    };
+    let create = tx(1, 10, vec![created("asked")]);
+    let stray = tx(2, 11, vec![claimed(20, 0, 2, 30)]);
+    let above = tx(3, 12, vec![claimed(21, 2, 1, 31)]);
+    record_all(&pool, &[&create, &stray, &above]).await;
+    sweep::begin(&pool, &program, at(1)).await.unwrap();
+    // Before a run has read a slot nothing is behind anything.
+    assert!(pending(&pool).await.is_empty());
+
+    // The create was held against the chain; the claim in slot 11 was in no
+    // listing. Slot 12 is not passed, and its signature is not asked after.
+    let unverified = sweep::advance(&pool, &program, &checkpoint(2, 11), 1, &[verified(1, 1)])
+        .await
+        .unwrap();
+    assert_eq!(unverified, [sig(2)]);
+    assert_eq!(pending(&pool).await, sigs(&[2]));
+
+    // A delivery that stores an event behind the checkpoint is on the list
+    // by the time it commits.
+    let late = tx(4, 11, vec![claimed(22, 3, 1, 32)]);
+    assert_eq!(record(&pool, &late).await.inserted, 1);
+    assert_eq!(pending(&pool).await, sigs(&[2, 4]));
+    // One that stores nothing is not, and neither is one ahead of it.
+    assert_eq!(record(&pool, &create).await.inserted, 0);
+    record(&pool, &tx(5, 12, vec![claimed(23, 4, 1, 33)])).await;
+    assert_eq!(pending(&pool).await, sigs(&[2, 4]));
+
+    // A run that is behind — another ingester's, during a deploy — moves
+    // nothing back and drops nothing from the list. What it could not verify
+    // itself goes on it, which costs a look.
+    let unverified = sweep::advance(&pool, &program, &checkpoint(9, 10), 1, &[])
+        .await
+        .unwrap();
+    assert_eq!(unverified, [sig(1)]);
+    assert_eq!(
+        sweep::state(&pool, &program)
+            .await
+            .unwrap()
+            .unwrap()
+            .checkpoint,
+        Some(checkpoint(2, 11))
+    );
+    assert_eq!(pending(&pool).await, sigs(&[1, 2, 4]));
+
+    // Settled: off the list, in the transaction that held it against the
+    // chain. Here the chain has what the log has.
+    let settled = finalize(&pool, &create).await;
+    assert!(matches!(&settled, raffles::Settled::Recorded(r) if r.inserted == 0));
+    assert_eq!(pending(&pool).await, sigs(&[2, 4]));
+
+    // Removed: only the execution the caller asked the chain about. The log
+    // holding it in another slot than that, or where the caller saw nothing,
+    // is another writer's since, and it stays, on the list too.
+    for seen_at in [Some(10), None] {
+        assert_eq!(
+            raffles::remove(&pool, &sig(2), seen_at).await.unwrap(),
+            raffles::Removal::Moved
+        );
+    }
+    assert!(raffles::holds(&pool, &sig(2)).await.unwrap());
+    assert_eq!(pending(&pool).await, sigs(&[2, 4]));
+    assert!(matches!(
+        raffles::remove(&pool, &sig(2), Some(11)).await.unwrap(),
+        raffles::Removal::Removed(r) if r.removed == 1
+    ));
+    assert_eq!(pending(&pool).await, sigs(&[4]));
+
+    // The chain has the late one without events: they go, and so does its
+    // place on the list.
+    let settled = raffles::settle(&pool, &finalized(&tx(4, 11, vec![]), 0))
+        .await
+        .unwrap()
+        .settled;
+    assert!(matches!(&settled, raffles::Settled::Replaced(r) if r.removed == 1));
+    assert!(pending(&pool).await.is_empty());
+
+    // And it is written back by a delivery that comes after all that: on the
+    // list again, for the next run.
+    assert_eq!(record(&pool, &late).await.inserted, 1);
+    assert_eq!(pending(&pool).await, sigs(&[4]));
+    // A signature on the list that the log no longer holds has nothing to
+    // be held against the chain: either writer takes it off.
+    sqlx::query("DELETE FROM raffle_events WHERE signature = $1")
+        .bind(sig(4))
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        raffles::remove(&pool, &sig(4), None).await.unwrap(),
+        raffles::Removal::NotHeld
+    );
+    assert!(pending(&pool).await.is_empty());
+    assert_eq!(record(&pool, &late).await.inserted, 1);
+    sqlx::query("DELETE FROM raffle_events WHERE signature = $1")
+        .bind(sig(4))
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(pending(&pool).await, sigs(&[4]));
+    let settled = raffles::settle(&pool, &finalized(&tx(4, 11, vec![]), 0))
+        .await
+        .unwrap()
+        .settled;
+    assert_eq!(settled, raffles::Settled::Recorded(Recorded::default()));
+    assert!(pending(&pool).await.is_empty());
+}
+
+/// The checkpoint's move and the look an insert takes at it take turns. An
+/// insert that has not committed when the checkpoint is about to pass its
+/// slot is waited for, and then its signature is found in the log. The insert
+/// is a bare one, so the lock is the trigger's: the class it names is the one
+/// `advance` takes.
+#[sqlx::test]
+#[ignore = "needs DATABASE_URL"]
+async fn the_checkpoint_waits_for_a_delivery_under_way(pool: PgPool) {
+    use raffles::sweep::{self, Checkpoint};
+    let program = pk(77);
+    sweep::begin(&pool, &program, at(1)).await.unwrap();
+    record(&pool, &tx(1, 10, vec![created("turns")])).await;
+
+    // A delivery whose event is in the slot the checkpoint is about to pass,
+    // and which has not committed.
+    let mut delivery = pool.begin().await.unwrap();
+    sqlx::query(
+        "INSERT INTO raffle_events (signature, event_index, slot, block_time, name, raffle, data, source) \
+         SELECT $1, 0, 11, block_time, name, raffle, data, source FROM raffle_events LIMIT 1",
+    )
+    .bind(sig(2))
+    .execute(&mut *delivery)
+    .await
+    .unwrap();
+
+    let moving = tokio::spawn({
+        let (pool, program) = (pool.clone(), program.clone());
+        async move {
+            let reached = Checkpoint {
+                signature: sig(1),
+                slot: 11,
+            };
+            sweep::advance(&pool, &program, &reached, 1, &[verified(1, 1)])
+                .await
+                .unwrap()
+        }
+    });
+    until_waiting(&pool, "pg_advisory_xact_lock($1, 0)").await;
+    assert!(!moving.is_finished());
+    delivery.commit().await.unwrap();
+
+    assert_eq!(moving.await.unwrap(), [sig(2)]);
+    assert_eq!(pending(&pool).await, sigs(&[2]));
+}
+
+/// A writer that knows nothing of the sweep is held to it all the same: the
+/// release from before it runs beside this one for the length of a deploy,
+/// and in its place after a rollback, and what it stores behind the
+/// checkpoint is asked after like anything else. The list is the log's own
+/// doing, by a trigger, and not the writer's.
+#[sqlx::test]
+#[ignore = "needs DATABASE_URL"]
+async fn a_writer_from_before_the_sweep_is_asked_after_too(pool: PgPool) {
+    use raffles::sweep::{self, Checkpoint};
+    let program = pk(77);
+    record(&pool, &tx(1, 10, vec![created("any writer")])).await;
+    // Before there is a sweep there is nothing to be behind.
+    insert_as_any_writer(&pool, 2, 0, 10).await;
+    assert!(pending(&pool).await.is_empty());
+
+    sweep::begin(&pool, &program, at(1)).await.unwrap();
+    // Nor before its first run has passed a slot.
+    insert_as_any_writer(&pool, 3, 0, 10).await;
+    assert!(pending(&pool).await.is_empty());
+    let reached = Checkpoint {
+        signature: sig(3),
+        slot: 11,
+    };
+    let all = [verified(1, 1), verified(2, 1), verified(3, 1)];
+    sweep::advance(&pool, &program, &reached, 1, &all)
+        .await
+        .unwrap();
+    assert!(pending(&pool).await.is_empty());
+
+    // Behind the checkpoint, and in its slot: on the list, once, however
+    // many events. Ahead of it: the next run's to read.
+    insert_as_any_writer(&pool, 4, 0, 9).await;
+    insert_as_any_writer(&pool, 5, 0, 11).await;
+    insert_as_any_writer(&pool, 5, 1, 11).await;
+    insert_as_any_writer(&pool, 6, 0, 12).await;
+    assert_eq!(pending(&pool).await, sigs(&[4, 5]));
+
+    // An insert that is rolled back leaves nothing on it.
+    let mut undone = pool.begin().await.unwrap();
+    sqlx::query(
+        "INSERT INTO raffle_events (signature, event_index, slot, block_time, name, raffle, data, source) \
+         SELECT $1, 0, 11, block_time, name, raffle, data, source FROM raffle_events LIMIT 1",
+    )
+    .bind(sig(7))
+    .execute(&mut *undone)
+    .await
+    .unwrap();
+    undone.rollback().await.unwrap();
+    assert_eq!(pending(&pool).await, sigs(&[4, 5]));
+
+    // A cursor nobody can read has passed every slot, as far as a writer can
+    // tell: a look too many, and nothing lost while it is mended.
+    sqlx::query("UPDATE raffle_job_state SET cursor = '{\"slot\": \"ten\"}'::jsonb")
+        .execute(&pool)
+        .await
+        .unwrap();
+    insert_as_any_writer(&pool, 8, 0, 1_000).await;
+    assert_eq!(pending(&pool).await, sigs(&[4, 5, 8]));
+    // And one with no checkpoint has passed none.
+    sqlx::query("UPDATE raffle_job_state SET cursor = '{}'::jsonb")
+        .execute(&pool)
+        .await
+        .unwrap();
+    insert_as_any_writer(&pool, 9, 0, 1).await;
+    assert_eq!(pending(&pool).await, sigs(&[4, 5, 8]));
+}
+
+/// A signature the run verified can still gain an event before the
+/// checkpoint passes its slot: a delivery may add one at an index the
+/// finalized reading had none at, and the checkpoint is not past the slot
+/// yet, so nothing tells the sweep of it. The checkpoint takes a signature as
+/// verified only while the log holds as many events of it as were verified;
+/// otherwise it is asked after, and the finalized reading settles it.
+#[sqlx::test]
+#[ignore = "needs DATABASE_URL"]
+async fn a_signature_added_to_since_it_was_verified_is_asked_after(pool: PgPool) {
+    use raffles::sweep::{self, Checkpoint};
+    let program = pk(77);
+    let reached = |signature: u8, slot: i64| Checkpoint {
+        signature: sig(signature),
+        slot,
+    };
+    sweep::begin(&pool, &program, at(1)).await.unwrap();
+    record(&pool, &tx(1, 10, vec![created("counted")])).await;
+
+    // The chain has one claim in each of two transactions, and the run holds
+    // both against it.
+    let first = tx(2, 11, vec![claimed(20, 0, 2, 30)]);
+    let second = tx(3, 11, vec![claimed(21, 2, 1, 31)]);
+    let mut held = Vec::new();
+    for transaction in [&first, &second] {
+        let settlement = raffles::settle(&pool, &finalized(transaction, 1))
+            .await
+            .unwrap();
+        assert!(matches!(&settlement.settled, raffles::Settled::Recorded(r) if r.inserted == 1));
+        held.push(settlement.held);
+    }
+    assert_eq!(held, [1, 1]);
+
+    // Before the checkpoint moves, a delivery adds an event to the second:
+    // one the finalized reading did not have. It is not behind the
+    // checkpoint, so it is not on the list by its own doing.
+    let more = tx(3, 11, vec![claimed(21, 2, 1, 31), claimed(22, 3, 1, 32)]);
+    assert_eq!(record(&pool, &more).await.inserted, 1);
+    assert!(pending(&pool).await.is_empty());
+
+    // The name alone would pass it. The number does not: the one left as it
+    // was verified is passed, the other is asked after.
+    let unverified = sweep::advance(
+        &pool,
+        &program,
+        &reached(3, 11),
+        11,
+        &[verified(2, held[0]), verified(3, held[1])],
+    )
+    .await
+    .unwrap();
+    assert_eq!(unverified, [sig(3)]);
+    assert_eq!(pending(&pool).await, sigs(&[3]));
+
+    // Asked after, the finalized reading stands: the transaction emitted one
+    // event, and the one at index 1 is none of its.
+    let settlement = raffles::settle(&pool, &finalized(&second, 1))
+        .await
+        .unwrap();
+    assert!(
+        matches!(&settlement.settled, raffles::Settled::Replaced(r) if (r.removed, r.inserted) == (2, 1)),
+        "{settlement:?}"
+    );
+    assert_eq!(settlement.held, 1);
+    assert_eq!(logged(&pool, 3).await.len(), 1);
+    assert!(pending(&pool).await.is_empty());
+
+    // What the reading says nothing against is counted with it: a stored
+    // event of a later release's, below the number the transaction emitted.
+    let settlement = raffles::settle(&pool, &finalized(&tx(3, 11, vec![]), 1))
+        .await
+        .unwrap();
+    assert_eq!(settlement.held, 1);
+    // And of a signature the log holds nothing of there is nothing to count.
+    let settlement = raffles::settle(&pool, &finalized(&tx(9, 11, vec![]), 0))
+        .await
+        .unwrap();
+    assert_eq!(settlement.held, 0);
+}
+
+/// README's two statements for moving the sweep's checkpoint back by hand
+/// ("Moving the checkpoint by hand"), as written there but for the slot,
+/// which is bound here. Both move the checkpoint alone: what is still to be
+/// asked after names signatures behind wherever it is put, and is not theirs
+/// to touch. And the second one starts from the program's first slot where
+/// the log has nothing from before the slot asked for, where it would
+/// otherwise change nothing.
+#[sqlx::test]
+#[ignore = "needs DATABASE_URL"]
+async fn the_checkpoint_is_moved_back_by_hand_without_losing_the_list(pool: PgPool) {
+    use raffles::sweep::{self, Checkpoint, Finished, LastRun};
+    const FROM_THE_FIRST_SLOT: &str = "UPDATE raffle_job_state \
+           SET cursor = '{}'::jsonb, finished_at = NULL \
+         WHERE kind = 'signature_sweep'";
+    const FROM_ONE_SLOT_ON: &str = "UPDATE raffle_job_state \
+           SET cursor = coalesce( \
+                   (SELECT jsonb_build_object('signature', e.signature, 'slot', e.slot) \
+                      FROM raffle_events e \
+                     WHERE e.slot < $1 \
+                     ORDER BY e.slot DESC LIMIT 1), \
+                   '{}'::jsonb), \
+               finished_at = NULL \
+         WHERE kind = 'signature_sweep'";
+    let program = pk(77);
+    let reached = |signature: u8, slot: i64| Checkpoint {
+        signature: sig(signature),
+        slot,
+    };
+    let state = |pool: PgPool| {
+        let program = program.clone();
+        async move {
+            let state = sweep::state(&pool, &program).await.unwrap().unwrap();
+            (state.checkpoint, pending(&pool).await)
+        }
+    };
+    let done = Finished {
+        status: "done",
+        progress: serde_json::json!({}),
+        last_error: None,
+        finished_at: Some(at(2)),
+    };
+
+    record_all(
+        &pool,
+        &[
+            &tx(1, 10, vec![created("by hand")]),
+            &tx(2, 11, vec![claimed(20, 0, 2, 30)]),
+            &tx(3, 12, vec![claimed(21, 2, 1, 31)]),
+        ],
+    )
+    .await;
+    let seen = [verified(1, 1), verified(3, 1)];
+    sweep::begin(&pool, &program, at(1)).await.unwrap();
+    sweep::advance(&pool, &program, &reached(3, 12), 1, &seen)
+        .await
+        .unwrap();
+    assert!(sweep::finish(&pool, &program, at(1), &done).await.unwrap());
+    assert_eq!(
+        state(pool.clone()).await,
+        (Some(reached(3, 12)), sigs(&[2]))
+    );
+
+    // From slot 12 on: onto the newest transaction the log has before it.
+    sqlx::query(FROM_ONE_SLOT_ON)
+        .bind(12_i64)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        state(pool.clone()).await,
+        (Some(reached(2, 11)), sigs(&[2]))
+    );
+    // Due at once.
+    assert_eq!(
+        sweep::last_run(&pool, &program).await.unwrap(),
+        LastRun::Unfinished
+    );
+
+    // From a slot the log has nothing before: the program's first slot, and
+    // not the checkpoint left where it was.
+    sqlx::query(FROM_ONE_SLOT_ON)
+        .bind(10_i64)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(state(pool.clone()).await, (None, sigs(&[2])));
+
+    sweep::advance(&pool, &program, &reached(3, 12), 1, &seen)
+        .await
+        .unwrap();
+    assert!(sweep::finish(&pool, &program, at(1), &done).await.unwrap());
+    sqlx::query(FROM_THE_FIRST_SLOT)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(state(pool.clone()).await, (None, sigs(&[2])));
+    assert_eq!(
+        sweep::last_run(&pool, &program).await.unwrap(),
+        LastRun::Unfinished
+    );
+}
+
+/// Two ingesters sweep side by side during a deploy, and the row is the run's
+/// that began last. One that began before it does not end the row, well or
+/// badly: the job stays due at once, as it is while a run is under way, so
+/// the later run cut short is never taken for one that ended.
+#[sqlx::test]
+#[ignore = "needs DATABASE_URL"]
+async fn a_run_ends_the_row_only_while_it_is_the_last_that_began(pool: PgPool) {
+    use raffles::sweep::{self, Finished, LastRun};
+    let program = pk(77);
+    let ended = |status: &'static str, when: i64| Finished {
+        status,
+        progress: serde_json::json!({ "ended": status }),
+        last_error: (status == "failed").then(|| "no answer".to_string()),
+        finished_at: Some(at(when)),
+    };
+    let row = || async {
+        let state = sweep::state(&pool, &program).await.unwrap().unwrap();
+        (
+            state.status,
+            state.progress,
+            state.last_error,
+            state.started_at,
+            state.finished_at,
+        )
+    };
+
+    // No run began, so there is no row to end.
+    assert!(!sweep::finish(&pool, &program, at(1), &ended("done", 2))
+        .await
+        .unwrap());
+    assert_eq!(sweep::state(&pool, &program).await.unwrap(), None);
+
+    sweep::begin(&pool, &program, at(1)).await.unwrap();
+    sweep::begin(&pool, &program, at(2)).await.unwrap();
+    let under_way = row().await;
+    assert_eq!(
+        (under_way.0.as_str(), under_way.3, under_way.4),
+        ("running", Some(at(2)), None)
+    );
+    for outcome in [ended("done", 3), ended("failed", 3)] {
+        assert!(!sweep::finish(&pool, &program, at(1), &outcome)
+            .await
+            .unwrap());
+        assert_eq!(row().await, under_way);
+        assert_eq!(
+            sweep::last_run(&pool, &program).await.unwrap(),
+            LastRun::Unfinished
+        );
+    }
+
+    // The one that began last ends it.
+    assert!(sweep::finish(&pool, &program, at(2), &ended("done", 4))
+        .await
+        .unwrap());
+    assert_eq!(
+        sweep::last_run(&pool, &program).await.unwrap(),
+        LastRun::Finished(at(4))
+    );
+    // And the other one, ending after that, still changes nothing.
+    let ended_by_the_last = row().await;
+    assert!(!sweep::finish(&pool, &program, at(1), &ended("failed", 5))
+        .await
+        .unwrap());
+    assert_eq!(row().await, ended_by_the_last);
+}
+
+/// README's statement for the addresses a rollback past the sweep leaves with
+/// an `applied_slot` ahead of their log ("After a rollback past the sweep"),
+/// as written there. The rebuild of a release from before the sweep keeps the
+/// greater slot, the log having only grown until then, so an address the
+/// sweep took the newest event from comes out of it clean with that event's
+/// slot. That is a delay and no loss: an event arriving at a slot below it is
+/// stored and folded by one more rebuild. And the statement flags such an
+/// address, and no other, for the rebuild that puts it right, after which an
+/// event of a slot in between is applied as it arrives.
+#[sqlx::test]
+#[ignore = "needs DATABASE_URL"]
+async fn an_applied_slot_left_ahead_of_the_log_is_put_right_by_a_rebuild(pool: PgPool) {
+    const FLAG_THE_ONES_AHEAD: &str = "UPDATE raffle_addresses a \
+           SET dirty = true, flagged_at = now() \
+         WHERE NOT a.dirty \
+           AND a.applied_slot > coalesce( \
+                   (SELECT max(e.slot) FROM raffle_events e WHERE e.raffle = a.address), \
+                   -1)";
+    // As the older release's rebuild leaves the address: clean, at the slot
+    // of the event the sweep removed.
+    let left_ahead = |slot: i64| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query("UPDATE raffle_addresses SET applied_slot = $2 WHERE address = $1")
+                .bind(pk(RAFFLE))
+                .bind(slot)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+    };
+    let flag = || async {
+        sqlx::query(FLAG_THE_ONES_AHEAD)
+            .execute(&pool)
+            .await
+            .unwrap()
+            .rows_affected()
+    };
+
+    // What the rows come to with the log in order.
+    let life = drawn_raffle();
+    record_all(&pool, &[&life[0], &life[1], &life[2]]).await;
+    let in_order = snapshot(&pool, false).await;
+    clear(&pool).await;
+
+    // A claim at slot 20 that the chain does not have, removed and rebuilt.
+    let stray = tx(9, 20, vec![claimed(22, 3, 1, 32)]);
+    record_all(&pool, &[&life[0], &life[1], &stray]).await;
+    assert_eq!(address(&pool).await, (Some(20), false));
+    raffles::remove(&pool, &sig(9), Some(20)).await.unwrap();
+    settle(&pool).await;
+    assert_eq!(address(&pool).await, (Some(11), false));
+    // Nothing is ahead of its log, so the statement flags nothing.
+    assert_eq!(flag().await, 0);
+
+    // Left ahead, the address sends an event of a slot in between to a
+    // rebuild, where it would have been applied. Nothing of it is lost.
+    left_ahead(20).await;
+    let late = record(&pool, &life[2]).await;
+    assert_eq!((late.applied, late.deferred), (0, 1));
+    assert_eq!(late.flagged, [pk(RAFFLE)]);
+    settle(&pool).await;
+    assert_eq!(snapshot(&pool, false).await, in_order);
+    assert_eq!(address(&pool).await, (Some(12), false));
+
+    // The statement, before any such event comes: the address is flagged and
+    // rebuilt, and the next event of a slot in between is applied as it
+    // arrives.
+    left_ahead(20).await;
+    assert_eq!(flag().await, 1);
+    assert_eq!(address(&pool).await, (Some(20), true));
+    // One already flagged has its rebuild due and is left as it is.
+    assert_eq!(flag().await, 0);
+    settle(&pool).await;
+    assert_eq!(address(&pool).await, (Some(12), false));
+    let next = record(&pool, &tx(10, 15, vec![claimed(22, 3, 1, 32)])).await;
+    assert_eq!((next.applied, next.deferred), (1, 0));
+    assert_eq!(address(&pool).await, (Some(15), false));
+}
+
+/// What is still to be asked after is asked in turns. A signature fetched for
+/// nothing goes to the back, behind every one not asked after since, so the
+/// ones a node gives no last word on cannot keep a run's budget from the
+/// rest.
+#[sqlx::test]
+#[ignore = "needs DATABASE_URL"]
+async fn the_list_is_asked_in_turns(pool: PgPool) {
+    use raffles::sweep::{self, Checkpoint};
+    let program = pk(77);
+    let turns = || async {
+        let pending = sweep::pending(&pool).await.unwrap();
+        pending
+            .into_iter()
+            .map(|p| (p.signature, p.asked_at.is_some()))
+            .collect::<Vec<_>>()
+    };
+    record_all(
+        &pool,
+        &[
+            &tx(1, 10, vec![created("turns")]),
+            &tx(2, 11, vec![claimed(20, 0, 2, 30)]),
+            &tx(3, 12, vec![claimed(21, 2, 1, 31)]),
+            &tx(4, 13, vec![claimed(22, 3, 1, 32)]),
+        ],
+    )
+    .await;
+    sweep::begin(&pool, &program, at(1)).await.unwrap();
+    let reached = Checkpoint {
+        signature: sig(3),
+        slot: 12,
+    };
+    sweep::advance(
+        &pool,
+        &program,
+        &reached,
+        1,
+        &[verified(1, 1), verified(3, 1)],
+    )
+    .await
+    .unwrap();
+    assert_eq!(turns().await, [(sig(2), false)]);
+
+    // Two more behind the checkpoint, from a lane: on the list in the order
+    // they came, none of them asked after yet.
+    insert_as_any_writer(&pool, 5, 0, 11).await;
+    insert_as_any_writer(&pool, 6, 0, 11).await;
+    assert_eq!(
+        turns().await,
+        [(sig(2), false), (sig(5), false), (sig(6), false)]
+    );
+    // Fetched for nothing: to the back, each behind the one before it.
+    sweep::asked(&pool, &sig(2)).await.unwrap();
+    assert_eq!(
+        turns().await,
+        [(sig(5), false), (sig(6), false), (sig(2), true)]
+    );
+    sweep::asked(&pool, &sig(5)).await.unwrap();
+    assert_eq!(
+        turns().await,
+        [(sig(6), false), (sig(2), true), (sig(5), true)]
+    );
+    sweep::asked(&pool, &sig(2)).await.unwrap();
+    assert_eq!(
+        turns().await,
+        [(sig(6), false), (sig(5), true), (sig(2), true)]
+    );
+    // One above the checkpoint, asked after from the log, has a turn to keep
+    // too: it is on the list from then on.
+    sweep::asked(&pool, &sig(4)).await.unwrap();
+    assert_eq!(
+        turns().await,
+        [
+            (sig(6), false),
+            (sig(5), true),
+            (sig(2), true),
+            (sig(4), true)
+        ]
+    );
+    // A delivery of one that is on the list leaves it where it is.
+    insert_as_any_writer(&pool, 5, 1, 11).await;
+    assert_eq!(turns().await[1], (sig(5), true));
+
+    // Settled, it is off the list; and written behind the checkpoint again,
+    // it is one nobody has asked after.
+    let settled = finalize(&pool, &tx(2, 11, vec![claimed(20, 0, 2, 30)])).await;
+    assert!(matches!(&settled, raffles::Settled::Recorded(r) if r.inserted == 0));
+    assert_eq!(
+        turns().await,
+        [(sig(6), false), (sig(5), true), (sig(4), true)]
+    );
+    assert!(matches!(
+        raffles::remove(&pool, &sig(5), Some(11)).await.unwrap(),
+        raffles::Removal::Removed(_)
+    ));
+    insert_as_any_writer(&pool, 5, 0, 11).await;
+    assert_eq!(
+        turns().await,
+        [(sig(6), false), (sig(5), false), (sig(4), true)]
+    );
+}

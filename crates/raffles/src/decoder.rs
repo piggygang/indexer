@@ -100,6 +100,11 @@ pub struct Decoded {
     pub events: Vec<DecodedEvent>,
     /// What it couldn't decode. Each is logged as well.
     pub skipped: Vec<Skipped>,
+    /// How many events the program emitted, those this release can't decode
+    /// included: one more than the last [`DecodedEvent::index`] there could
+    /// be. An index below it that [`Self::events`] lacks is an event this
+    /// release can't read; none at or past it exists in this transaction.
+    pub emitted: u32,
 }
 
 impl Decoded {
@@ -250,6 +255,7 @@ impl Decoder {
             };
             callers.push((invocation.stack_height, index));
         }
+        decoded.emitted = events;
         decoded
     }
 
@@ -647,6 +653,8 @@ mod tests {
             panic!("{decoded:?}")
         };
         assert_eq!((event.index, event.instruction), (1, None));
+        // Both were emitted, whatever this release makes of them.
+        assert_eq!(decoded.emitted, 2);
         assert_eq!(
             decoded.skipped[0].reason.to_string(),
             "unknown instruction 0102030405060708"
@@ -695,6 +703,7 @@ mod tests {
             panic!("{decoded:?}")
         };
         assert_eq!(event.index, 0);
+        assert_eq!(decoded.emitted, 1);
     }
 
     #[test]
